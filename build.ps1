@@ -125,6 +125,11 @@ $SrcHashItems = @(Get-ChildItem -LiteralPath $SrcDir -Filter '*.cs' |
         $fh = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$($_.Name):$fh"
     })
+$AppIconPath = Join-Path $SrcDir 'app.ico'
+if (Test-Path -LiteralPath $AppIconPath) {
+    $icoHash = (Get-FileHash -LiteralPath $AppIconPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $SrcHashItems += "app.ico:$icoHash"
+}
 $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
 try {
     $hashBytes = $sha256Alg.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($SrcHashItems -join "`n")))
@@ -179,6 +184,9 @@ if ($NeedCompileExe) {
         '/utf8output',
         "/out:$OutExe"
     )
+    if (Test-Path -LiteralPath $AppIconPath) {
+        $CscArgs += "/win32icon:$AppIconPath"
+    }
     foreach ($r in $Refs) {
         $CscArgs += "/reference:$r"
     }

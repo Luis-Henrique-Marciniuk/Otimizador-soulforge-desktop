@@ -45,6 +45,7 @@ namespace SoulForgeDesktop
         private bool _autoUpdateEnabled;
         private bool _assistantOn;
         private int _pendingCount;
+        private Icon _baseIcon;
         private Icon _currentIcon;
         private IntPtr _currentIconHandle;
         private TrayState _state;
@@ -145,6 +146,14 @@ namespace SoulForgeDesktop
             };
 
             _state = TrayState.Paused;
+            try
+            {
+                _baseIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch
+            {
+                _baseIcon = null;
+            }
             ApplyLanguage(_lang);
             SetState(TrayState.Paused, I18n.T(_lang, "tray.state.paused"));
         }
@@ -273,26 +282,26 @@ namespace SoulForgeDesktop
             switch (state)
             {
                 case TrayState.Running:
-                    badgeColor = Color.FromArgb(79, 214, 122);
+                    badgeColor = Color.FromArgb(52, 199, 123);   // #34C77B
                     break;
                 case TrayState.PendingApproval:
-                    badgeColor = Color.FromArgb(245, 185, 66);
+                    badgeColor = Color.FromArgb(245, 183, 59);   // #F5B73B
                     glyph = "!";
                     break;
                 case TrayState.Assistant:
-                    badgeColor = Color.FromArgb(79, 195, 247);
+                    badgeColor = Color.FromArgb(79, 195, 247);   // #4FC3F7
                     glyph = "A";
                     break;
                 case TrayState.SafetyStop:
-                    badgeColor = Color.FromArgb(224, 82, 79);
+                    badgeColor = Color.FromArgb(224, 82, 96);    // #E05260
                     glyph = "!";
                     break;
                 case TrayState.UpdateAvailable:
-                    badgeColor = Color.FromArgb(186, 122, 255);
+                    badgeColor = Color.FromArgb(255, 208, 102);  // #FFD066
                     glyph = "^";
                     break;
                 default:
-                    badgeColor = Color.FromArgb(150, 150, 165);
+                    badgeColor = Color.FromArgb(165, 160, 184);  // #A5A0B8
                     break;
             }
 
@@ -303,34 +312,50 @@ namespace SoulForgeDesktop
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.Clear(Color.Transparent);
 
-                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(28, 22, 42)))
+                    if (_baseIcon != null)
                     {
-                        g.FillEllipse(bg, 0, 0, 15, 15);
-                    }
-
-                    using (Pen border = new Pen(badgeColor, 1.5f))
-                    {
-                        g.DrawEllipse(border, 1, 1, 13, 13);
-                    }
-
-                    if (string.IsNullOrEmpty(glyph))
-                    {
+                        g.DrawIcon(_baseIcon, new Rectangle(0, 0, 16, 16));
+                        using (SolidBrush outline = new SolidBrush(Color.FromArgb(20, 18, 28)))
+                        {
+                            g.FillEllipse(outline, 8, 8, 8, 8);
+                        }
                         using (SolidBrush dot = new SolidBrush(badgeColor))
                         {
-                            g.FillEllipse(dot, 4, 4, 7, 7);
+                            g.FillEllipse(dot, 9, 9, 6, 6);
                         }
                     }
                     else
                     {
-                        using (Font font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel))
-                        using (SolidBrush textBrush = new SolidBrush(badgeColor))
+                        using (SolidBrush bg = new SolidBrush(Color.FromArgb(20, 18, 28)))
                         {
-                            StringFormat sf = new StringFormat();
-                            sf.Alignment = StringAlignment.Center;
-                            sf.LineAlignment = StringAlignment.Center;
-                            g.DrawString(glyph, font, textBrush, new RectangleF(0, 0, 16, 16), sf);
+                            g.FillEllipse(bg, 0, 0, 15, 15);
+                        }
+
+                        using (Pen border = new Pen(badgeColor, 1.5f))
+                        {
+                            g.DrawEllipse(border, 1, 1, 13, 13);
+                        }
+
+                        if (string.IsNullOrEmpty(glyph))
+                        {
+                            using (SolidBrush dot = new SolidBrush(badgeColor))
+                            {
+                                g.FillEllipse(dot, 4, 4, 7, 7);
+                            }
+                        }
+                        else
+                        {
+                            using (Font font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+                            using (SolidBrush textBrush = new SolidBrush(badgeColor))
+                            {
+                                StringFormat sf = new StringFormat();
+                                sf.Alignment = StringAlignment.Center;
+                                sf.LineAlignment = StringAlignment.Center;
+                                g.DrawString(glyph, font, textBrush, new RectangleF(0, 0, 16, 16), sf);
+                            }
                         }
                     }
                 }
@@ -395,6 +420,11 @@ namespace SoulForgeDesktop
             {
                 DestroyIcon(_currentIconHandle);
                 _currentIconHandle = IntPtr.Zero;
+            }
+            if (_baseIcon != null)
+            {
+                _baseIcon.Dispose();
+                _baseIcon = null;
             }
 
             _notifyIcon.Dispose();

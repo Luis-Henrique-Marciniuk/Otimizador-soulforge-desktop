@@ -54,6 +54,7 @@ namespace SoulForgeDesktop
 
         private readonly Font _uiFont;
         private readonly Font _uiBoldFont;
+        private Icon _appIcon;
 
         private string _lang;
         private bool _busy;
@@ -422,14 +423,19 @@ namespace SoulForgeDesktop
             Width = 1320;
             Height = 840;
             MinimumSize = new Size(820, 560);
-            BackColor = Color.FromArgb(18, 14, 28);
+            BackColor = Color.FromArgb(20, 18, 28);
             StartPosition = FormStartPosition.CenterScreen;
+            _appIcon = LoadAppIcon();
+            if (_appIcon != null)
+            {
+                Icon = _appIcon;
+            }
 
             // HUB superior único: abas de contas à esquerda + 5 controles essenciais à direita
             _hubBar = new Panel();
             _hubBar.Dock = DockStyle.Top;
             _hubBar.Height = 44;
-            _hubBar.BackColor = Color.FromArgb(20, 16, 32);
+            _hubBar.BackColor = Color.FromArgb(20, 18, 28);
             _hubBar.Padding = new Padding(8, 0, 4, 1);
             _hubBar.Paint += OnHubBarPaint;
 
@@ -561,7 +567,7 @@ namespace SoulForgeDesktop
 
             _contentHost = new Panel();
             _contentHost.Dock = DockStyle.Fill;
-            _contentHost.BackColor = Color.FromArgb(18, 14, 28);
+            _contentHost.BackColor = Color.FromArgb(20, 18, 28);
 
             Controls.Add(_contentHost);
             Controls.Add(_updateBanner);
@@ -613,10 +619,27 @@ namespace SoulForgeDesktop
 
         private void OnHubBarPaint(object sender, PaintEventArgs e)
         {
-            using (Pen pen = new Pen(Color.FromArgb(58, 46, 86), 1f))
+            using (Pen pen = new Pen(Color.FromArgb(46, 42, 64), 1f))
             {
                 e.Graphics.DrawLine(pen, 0, _hubBar.Height - 1, _hubBar.Width, _hubBar.Height - 1);
             }
+        }
+
+        private Icon LoadAppIcon()
+        {
+            try
+            {
+                Icon assoc = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (assoc != null) return assoc;
+            }
+            catch { }
+            try
+            {
+                string fallback = Path.Combine(_appDir, "app.ico");
+                if (File.Exists(fallback)) return new Icon(fallback);
+            }
+            catch { }
+            return null;
         }
 
         private AccountTabPage AddAccountTabControl(string profileName, bool isPrimary)
@@ -2084,6 +2107,11 @@ namespace SoulForgeDesktop
             _accountTabs.Clear();
             _toolTip.Dispose();
             _tray.Dispose();
+            if (_appIcon != null)
+            {
+                _appIcon.Dispose();
+                _appIcon = null;
+            }
             _uiFont.Dispose();
             _uiBoldFont.Dispose();
             base.OnFormClosed(e);
