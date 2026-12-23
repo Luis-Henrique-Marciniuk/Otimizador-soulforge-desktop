@@ -1,0 +1,55 @@
+name: Release Optimizer
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate manifest.json with SHA-256
+        id: manifest
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          FILE="optimizer.user.js"
+          OPT_VERSION=$(grep -m1 -oE "const VERSION = '[^']+'" "$FILE" | cut -d"'" -f2)
+          SHA256=$(sha256sum "$FILE" | awk '{print $1}')
+          SIZE=$(stat -c%s "$FILE")
+          CREATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          cat > manifest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "tag": "${TAG}",
+            "optimizerVersion": "${OPT_VERSION}",
+            "createdAt": "${CREATED_AT}",
+            "files": {
+              "optimizer.user.js": {
+                "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/optimizer.user.js",
+                "sha256": "${SHA256}",
+                "size": ${SIZE}
+              }
+            }
+          }
+          EOF
+
+          cat manifest.json
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            optimizer.user.js
+            manifest.json
+          generate_release_notes: true
