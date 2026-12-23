@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.2.0
+// @version      1.2.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.2.0'; // app/optimizer release version
+  const VERSION = '1.2.1'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -377,6 +377,21 @@
   let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false;
   const CROSS_ALLOW_UPGRADED_KEY = 'sfo.crossAllowUpgraded';
   const isCrossAllowUpgraded = () => lsGet(CROSS_ALLOW_UPGRADED_KEY, false) === true;
+  const AUTO_EQUIP_SWAP_KEY = 'sfo.autoEquipOnPartySwap';
+  const isAutoEquipOnPartySwap = () => lsGet(AUTO_EQUIP_SWAP_KEY, true) !== false;
+  const SFO_TIMERS = new Set();
+  const sfoInterval = (fn, ms) => {
+    const id = setInterval(() => { if (document.hidden) return; try { fn(); } catch (_) { /* keep loop alive */ } }, ms);
+    SFO_TIMERS.add(id);
+    return id;
+  };
+  let LAST_ROSTER_PUB_SIG = '';
+  const disposeSfoRuntime = () => {
+    for (const id of SFO_TIMERS) clearInterval(id);
+    SFO_TIMERS.clear();
+  };
+  window.addEventListener('pagehide', disposeSfoRuntime);
+  window.addEventListener('beforeunload', disposeSfoRuntime);
   const LANG_KEY = 'sfo.lang';
   const normalizeLang = (v) => (/^en/i.test(String(v || '')) ? 'en' : 'pt-BR');
   const getLang = () => normalizeLang(lsGet(LANG_KEY, (typeof window !== 'undefined' && window.__sfoLang) || 'pt-BR'));
@@ -747,7 +762,7 @@
   // Every game action the game refused (with its reason and the command), every optimizer crash and every caught
   // error, with what was being done and where the party was. The last CFG-free 200 entries; the same error again
   // within the last 10 entries is counted on its first entry instead of added. Read it with __sfoDebug.errors().
-  const ERR_KEY = 'sfOtim.errLog', ERR_MAX = 200;
+  const ERR_KEY = 'sfOtim.errLog', ERR_MAX = 100;
   // an error from the game's iframe or a worker isn't this page's Error: recognised by its shape
   function isErr(x) { return !!x && typeof x === 'object' && typeof x.message === 'string' && 'stack' in x; }
   function errText(e) {
@@ -3035,7 +3050,8 @@
   }
 
   // automatic forge history (kept in the browser, survives F5)
-  const FORGE_LOG = lsGet('sfOtim.forgeLog', []);
+  const FORGE_LOG_RAW = lsGet('sfOtim.forgeLog', []);
+  const FORGE_LOG = Array.isArray(FORGE_LOG_RAW) ? FORGE_LOG_RAW.slice(0, 50) : [];
   const forgeLogAdd = (msg) => {
     FORGE_LOG.unshift(`${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}: ${msg}`);
     FORGE_LOG.length = Math.min(FORGE_LOG.length, 50);
@@ -4112,11 +4128,18 @@
     const pane = (id, body) => (tab === id ? `<div class="pane" role="tabpanel" data-pane="${id}">${body}</div>` : '');
 
     // Shared localized cards across real tabs
+    const safeSection = (title, fn) => {
+      try { return fn() || ''; }
+      catch (err) {
+        try { log('render section', title, err); } catch (_) { /* ignore */ }
+        return `<div class="card warn"><div class="ch"><b>${esc(title)}</b></div><div class="muted small">${esc(L('Erro ao renderizar esta seção: ', 'Failed to render this section: ') + (err && err.message ? err.message : String(err)))}</div></div>`;
+      }
+    };
     const assistOn = isAssistantMode(), apvOn = isApprovalRequired();
-    const legLockOn = isFuseBondRuneOnlyLegendaryPlus();
+    const legLockOn = isFuseBondRuneOnlyLegendaryPlus(), autoEqOn = isAutoEquipOnPartySwap();
     const cPol = loadCleanPolicy();
     const recTabs = [['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]];
-    const apvCard = APPROVAL_QUEUE.length ? `<div class="card apv"><div class="ch"><b>${L(`Fila de Aprovação (${APPROVAL_QUEUE.length})`, `Approval Queue (${APPROVAL_QUEUE.length})`)}</b><span>${L('Revise antes de executar', 'Review before executing')}</span></div>`
+    const apvCard = safeSection(L('Fila de Aprovação', 'Approval Queue'), () => APPROVAL_QUEUE.length ? `<div class="card apv"><div class="ch"><b>${L(`Fila de Aprovação (${APPROVAL_QUEUE.length})`, `Approval Queue (${APPROVAL_QUEUE.length})`)}</b><span>${L('Revise antes de executar', 'Review before executing')}</span></div>`
       + `<div class="sfo-scroll">`
       + APPROVAL_QUEUE.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
         + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `${L('Custo', 'Cost')}: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
@@ -4125,30 +4148,34 @@
       + `</div>`
       + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Aprovar e Executar', 'Approve & Run')}</button>`
       + `<button class="b sm" data-act="apv-sel"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar só o selecionado', 'Run selected only')}</button>`
-      + `<button class="b sm" data-act="apv-cancel">${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>` : '';
+      + `<button class="b sm" data-act="apv-cancel">${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>` : '');
 
     // ---- Home: 1 main CTA + status + presets + approval queue
     if (tab === 'home') {
-      const rep = reportDay(), lastRun = advCfg('lastRun', 0), ql = questList(save), on = advCfg('quest', null);
+      const rep = legacyOn ? safeSection('Report', () => reportDay()) : null;
+      const lastRun = legacyOn ? advCfg('lastRun', 0) : 0;
+      const ql = legacyOn ? (() => { try { return questList(save); } catch (_) { return []; } })() : [];
+      const on = legacyOn ? advCfg('quest', null) : null;
       const offN = SET.filter((r) => !r[5] && !setOn(r[0])).length;
       const curPreset = lsGet(PRESET_KEY, ''), pObj = PRESETS[curPreset];
-      const heroCtaCard = `<div class="card"><div class="ch"><b>${L('Ação principal', 'Main action')}</b><span>[${esc(LOCAL_PROFILE())}]</span></div>`
+      const heroCtaCard = safeSection(L('Ação principal', 'Main action'), () => `<div class="card"><div class="ch"><b>${L('Ação principal', 'Main action')}</b><span>[${esc(LOCAL_PROFILE())}]</span></div>`
         + `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">`
         + `<span class="sfo-badge ${assistOn ? 'warn' : 'good'}">${L('Assistente', 'Assistant')}: ${assistOn ? 'ON' : 'OFF'}</span>`
         + `<span class="sfo-badge ${APPROVAL_QUEUE.length ? 'warn' : 'good'}">${L('Fila de Aprovação', 'Approval Queue')}: ${APPROVAL_QUEUE.length}</span>`
         + `<span class="sfo-badge ${legLockOn ? 'good' : 'bad'}">${L('Trava Lendário+', 'Legendary+ Guard')}: ${legLockOn ? 'ON' : 'OFF'}</span>`
         + `</div>`
         + `<div class="acts"><button class="b pri" data-act="improve-team"${IMPROVE_TEAM_BUSY ? ' disabled' : ''}>${ic('hammer')}${IMPROVE_TEAM_BUSY ? L('Planejando…', 'Planning…') : L('Melhorar o time', 'Improve Team')}</button>`
-        + `<button class="b sm" data-act="preview">${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}</button></div></div>`;
-      const presetCard = `<div class="card"><div class="ch"><b>${L('Presets de objetivo', 'Goal presets')}</b><span>${pObj ? esc(pObj.label) : L('Personalizado', 'Custom')}</span></div>`
+        + `<button class="b sm" data-act="preview">${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}</button></div></div>`);
+      const presetCard = safeSection(L('Presets de objetivo', 'Goal presets'), () => `<div class="card"><div class="ch"><b>${L('Presets de objetivo', 'Goal presets')}</b><span>${pObj ? esc(pObj.label) : L('Personalizado', 'Custom')}</span></div>`
         + `<div class="seg">${['rush', 'farm', 'boss'].map((id) => `<button data-preset="${id}" class="${curPreset === id ? 'on' : ''}" aria-pressed="${curPreset === id}">${esc(PRESETS[id].label)}</button>`).join('')}</div>`
-        + `<div class="muted small" style="margin-top:5px">${esc(pObj ? pObj.desc : L('Escolha um preset para aplicar pesos e foco em 1 clique.', 'Pick a preset to apply weights and focus in 1 click.'))}</div></div>`;
-      const modeCard = `<div class="card${assistOn ? ' assist' : ''}"><div class="ch"><b>${L('Segurança & Controle', 'Safety & Control')}</b><span>${assistOn ? L('Somente leitura', 'Read-only') : apvOn ? L('Aprovação obrigatória', 'Approval required') : L('Execução direta', 'Direct execution')}</span></div>`
+        + `<div class="muted small" style="margin-top:5px">${esc(pObj ? pObj.desc : L('Escolha um preset para aplicar pesos e foco em 1 clique.', 'Pick a preset to apply weights and focus in 1 click.'))}</div></div>`);
+      const modeCard = safeSection(L('Segurança & Controle', 'Safety & Control'), () => `<div class="card${assistOn ? ' assist' : ''}"><div class="ch"><b>${L('Segurança & Controle', 'Safety & Control')}</b><span>${assistOn ? L('Somente leitura', 'Read-only') : apvOn ? L('Aprovação obrigatória', 'Approval required') : L('Execução direta', 'Direct execution')}</span></div>`
         + `<div class="sfo-opts">`
         + `<label class="sw"><div><b>${L('Modo Assistente (apenas sugerir)', 'Assistant Mode (suggest only)')}</b><span>${L('Bloqueia todo envio ao jogo; apenas calcula e mostra recomendações.', 'Blocks all game commands; only computes and suggests.')}</span></div><input type="checkbox" class="tg" data-opt="assistant"${assistOn ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Pré-visualizar antes de agir automaticamente', 'Preview before acting automatically')}</b><span>${L('Coloca lotes automáticos na fila abaixo para você aprovar antes.', 'Queues batches below for review before executing.')}</span></div><input type="checkbox" class="tg" data-opt="approval"${apvOn ? ' checked' : ''}></label>`
+        + `<label class="sw"><div><b>${L('Auto-Equipe ao trocar de time', 'Auto-equip on party swap')}</b><span>${L('Equipa o melhor item livre após trocar o trio (respeita travas e sets).', 'Equips best free gear after swapping heroes (respects locks and sets).')}</span></div><input type="checkbox" class="tg" data-opt="autoEquipSwap"${autoEqOn ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Fusão Lendário+ só com Runa de Vínculo', 'Legendary+ fusion requires Bond Rune')}</b><span>${L(`Bloqueia fusões raridade 3+ sem runa_de_vinculo (${runes(save)} disp.).`, `Blocks rarity 3+ fusions without runa_de_vinculo (${runes(save)} avail.).`)}</span></div><input type="checkbox" class="tg" data-opt="fuseBond"${legLockOn ? ' checked' : ''}></label>`
-        + `</div></div>`;
+        + `</div></div>`);
       const assistCard = assistOn && ASSIST_LOG.length ? `<div class="card assist"><div class="ch"><b>${L(`Sugestões do Assistente (${ASSIST_LOG.length})`, `Assistant Suggestions (${ASSIST_LOG.length})`)}</b><button class="b sm" data-act="assist-clear">${L('Limpar', 'Clear')}</button></div><div class="sfo-scroll">`
         + ASSIST_LOG.slice(0, 12).map((a) => `<div class="d" style="padding:3px 0;border-top:1px solid #ffffff12"><b style="color:#7fd8ff">${esc(a.ts)} · ${esc(a.category)}</b> — ${esc(a.title)}${a.count > 1 ? ` (×${a.count})` : ''}${a.cost || a.gainTxt ? `<div class="muted">${esc([a.cost, a.gainTxt].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')
         + `</div></div>` : '';
@@ -4336,6 +4363,10 @@
         lsSet(APPROVAL_KEY, el.checked);
         setBtn(); render();
         setStatus(el.checked ? 'Aprovação obrigatória ativada antes de ações automáticas.' : 'Execução automática direta ativada.');
+      } else if (el.dataset.opt === 'autoEquipSwap') {
+        lsSet(AUTO_EQUIP_SWAP_KEY, el.checked);
+        setBtn(); render();
+        setStatus(el.checked ? L('Auto-Equipe ao trocar de time ativado.', 'Auto-equip on party swap enabled.') : L('Auto-Equipe ao trocar de time desativado.', 'Auto-equip on party swap disabled.'));
       } else if (el.dataset.opt === 'fuseBond') {
         lsSet(FUSE_BOND_LEG_KEY, el.checked);
         setBtn(); render();
@@ -4780,10 +4811,18 @@
 
   // draggable button: hold and drag it wherever you want; the position is saved
   const BTN_POS = 'sfOtim.btnPos';
-  const clampPos = (x, y) => [
-    Math.max(0, Math.min(window.innerWidth - btn.offsetWidth, x)),
-    Math.max(0, Math.min(window.innerHeight - btn.offsetHeight, y)),
-  ];
+  const clampPos = (x, y) => {
+    const vw = Math.max(320, window.innerWidth || 1280);
+    const vh = Math.max(240, window.innerHeight || 720);
+    const bw = Math.max(80, (btn && btn.offsetWidth) || 120);
+    const bh = Math.max(28, (btn && btn.offsetHeight) || 36);
+    const nx = Number.isFinite(Number(x)) ? Number(x) : vw - bw - 12;
+    const ny = Number.isFinite(Number(y)) ? Number(y) : vh - bh - 12;
+    return [
+      Math.max(4, Math.min(vw - bw - 4, nx)),
+      Math.max(4, Math.min(vh - bh - 4, ny)),
+    ];
+  };
   // panel and notice follow the button (they open upwards if it's on the bottom half of the screen)
   // ------------------------------------------------ boss simulator (real fight)
   // Runs the game's own combat engine (worker-*.js) in an isolated copy, with a copy of the
@@ -6170,31 +6209,46 @@
   setInterval(paintTac, 5000);
 
   const placeAround = () => {
+    const vw = Math.max(320, window.innerWidth || 1280);
+    const vh = Math.max(240, window.innerHeight || 720);
+    const boxW = Math.min(vw - 16, box.offsetWidth || 516);
     const r = btn.getBoundingClientRect();
-    const below = r.top < window.innerHeight / 2;
+    const btnValid = r && Number.isFinite(r.left) && Number.isFinite(r.top) && r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
+    if (!btnValid) {
+      // Fallback seguro: centraliza o painel dentro do viewport quando a âncora está corrompida/fora da tela
+      box.style.left = Math.max(8, Math.round((vw - boxW) / 2)) + 'px';
+      box.style.right = 'auto';
+      box.style.top = '48px';
+      box.style.bottom = 'auto';
+      box.style.maxHeight = Math.max(260, vh - 64) + 'px';
+      return;
+    }
+    const below = r.top < vh / 2;
     const tw = tac.offsetWidth || 200;
-    tac.style.top = r.top + 'px';
-    tac.style.left = (r.right + 6 + tw < window.innerWidth ? r.right + 6 : Math.max(4, r.left - tw - 6)) + 'px';
-    // the panel lines up with the left end of the whole bar (Optimizer + its buttons), not just the button
+    tac.style.top = Math.max(4, Math.min(vh - 40, r.top)) + 'px';
+    tac.style.left = (r.right + 6 + tw < vw ? r.right + 6 : Math.max(4, r.left - tw - 6)) + 'px';
     const barOn = tac.style.display !== 'none', tl = barOn ? parseFloat(tac.style.left) : r.left;
-    const left0 = Math.min(r.left, tl);
-    const boxW = box.offsetWidth || 452, boxLeft = Math.max(4, Math.min(window.innerWidth - boxW - 4, left0));
-    box.style.left = boxLeft + 'px'; box.style.right = 'auto';
-    if (below) { box.style.top = (r.bottom + 6) + 'px'; box.style.bottom = 'auto'; }
-    else { box.style.bottom = (window.innerHeight - r.top + 6) + 'px'; box.style.top = 'auto'; }
-    // painel com rolagem fluida e isolada (altura relativa ao viewport, nunca corta cabeçalho/rodapé)
-    box.style.maxHeight = Math.min(window.innerHeight - 24, Math.max(260, below ? window.innerHeight - r.bottom - 12 : r.top - 12)) + 'px';
-    // notices never cover the panel: beside it when it's open (the side with room), else where the panel would be
+    const left0 = Number.isFinite(tl) ? Math.min(r.left, tl) : r.left;
+    const boxLeft = Math.max(8, Math.min(vw - boxW - 8, left0));
+    box.style.left = Math.round(boxLeft) + 'px'; box.style.right = 'auto';
+    if (below) { box.style.top = Math.max(8, Math.round(r.bottom + 6)) + 'px'; box.style.bottom = 'auto'; }
+    else { box.style.bottom = Math.max(8, Math.round(vh - r.top + 6)) + 'px'; box.style.top = 'auto'; }
+    box.style.maxHeight = Math.min(vh - 24, Math.max(260, below ? vh - r.bottom - 12 : r.top - 12)) + 'px';
     const note = document.getElementById('sfo-note');
     if (note) {
       const nw = note.offsetWidth || 420, open = box.style.display !== 'none';
       let nl = boxLeft;
-      if (open) nl = boxLeft + boxW + 8 + nw <= window.innerWidth ? boxLeft + boxW + 8 : Math.max(4, boxLeft - nw - 8);
-      note.style.left = Math.max(4, Math.min(window.innerWidth - nw - 4, nl)) + 'px'; note.style.right = 'auto';
+      if (open) nl = boxLeft + boxW + 8 + nw <= vw ? boxLeft + boxW + 8 : Math.max(4, boxLeft - nw - 8);
+      note.style.left = Math.max(4, Math.min(vw - nw - 4, nl)) + 'px'; note.style.right = 'auto';
       if (below) { note.style.top = (r.bottom + 6) + 'px'; note.style.bottom = 'auto'; }
-      else { note.style.bottom = (window.innerHeight - r.top + 6) + 'px'; note.style.top = 'auto'; }
+      else { note.style.bottom = (vh - r.top + 6) + 'px'; note.style.top = 'auto'; }
     }
-  };  window.addEventListener('resize', () => { try { posStat(); } catch (_) { /* not ready */ } });
+  };
+  let RESIZE_DEBOUNCE = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(RESIZE_DEBOUNCE);
+    RESIZE_DEBOUNCE = setTimeout(() => { try { placeBtn(); posStat(); if (box.style.display !== 'none') render(); } catch (_) { /* not ready */ } }, 150);
+  });
   // the game's top-right row (social icons, Pass, Souls): the button's home
   // at the Camp the game hides that row: the button keeps its last spot (same window size) instead of dropping onto the
   // game's bottom bar
@@ -6215,7 +6269,17 @@
     if (k !== ANCHOR_KEY) { ANCHOR_KEY = k; placeBtn(); posStat(); }
   }, 3000);
   const placeBtn = () => {
+    const vw = Math.max(320, window.innerWidth || 1280);
+    const vh = Math.max(240, window.innerHeight || 720);
     let p = lsGet(BTN_POS, null);
+    if (p && (typeof p !== 'object' || !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < -20 || p.y < -20 || p.x > vw - 20 || p.y > vh - 20)) {
+      localStorage.removeItem(BTN_POS);
+      p = null;
+    }
+    if (LAST_A && (!Number.isFinite(LAST_A.right) || !Number.isFinite(LAST_A.bottom) || LAST_A.right < 0 || LAST_A.bottom < 0 || LAST_A.right > vw + 40 || LAST_A.bottom > vh + 40)) {
+      localStorage.removeItem('sfo.lastAnchor');
+      LAST_A = null;
+    }
     { const a = hudAnchor(), eye = document.getElementById('sfo-rbtn'), gw = btn.offsetWidth + (eye ? eye.offsetWidth + 7 : 0); // a spot next to home counts as home
       if (p && a && Math.hypot(p.x - (a.right - gw), p.y - (a.bottom + 5)) < 60) { localStorage.removeItem(BTN_POS); p = null; } }
     if (p && typeof p.x === 'number') {
@@ -6223,14 +6287,13 @@
       btn.style.left = x + 'px'; btn.style.top = y + 'px'; btn.style.bottom = 'auto'; btn.style.right = 'auto';
     placeRender(); // the eye button travels with it
     } else if (hudAnchor()) {
-      // default: tucked under the game's top-right row (Pass, Souls), right-aligned with it, in the gap above the
-      // Report card: it never covers the game's own buttons and follows them when the window changes size
       const a = hudAnchor(), eye = document.getElementById('sfo-rbtn'), gw = btn.offsetWidth + (eye ? eye.offsetWidth + 7 : 0);
-      btn.style.left = Math.round(Math.max(4, a.right - gw)) + 'px'; btn.style.top = Math.round(a.bottom + 5) + 'px'; btn.style.bottom = 'auto'; btn.style.right = 'auto';
+      btn.style.left = Math.round(Math.max(4, Math.min(vw - gw - 4, a.right - gw))) + 'px';
+      btn.style.top = Math.round(Math.max(4, Math.min(vh - 40, a.bottom + 5))) + 'px';
+      btn.style.bottom = 'auto'; btn.style.right = 'auto';
     } else {
-      // default: bottom-right corner (bottom-left holds the game's chat), with the whole bar on screen
       const barW = btn.offsetWidth + 6 + (tac.offsetWidth || 200);
-      const [x, y] = clampPos(window.innerWidth - barW - 12, window.innerHeight - btn.offsetHeight - 12);
+      const [x, y] = clampPos(vw - barW - 12, vh - btn.offsetHeight - 12);
       btn.style.left = x + 'px'; btn.style.top = y + 'px'; btn.style.bottom = 'auto'; btn.style.right = 'auto';
     placeRender(); // the eye button travels with it
     }
@@ -6238,7 +6301,6 @@
     if (typeof placeRender === 'function') placeRender();
   };
   placeBtn();
-  window.addEventListener('resize', () => { placeBtn(); if (box.style.display !== 'none' && box.style.display) { render(); } });
   let drag = null, dragged = false;
   let downOnSt = false; // pointer capture retargets the click, so where the press began is noted here
   btn.addEventListener('pointerdown', (e) => {
@@ -6288,9 +6350,15 @@
     if (GUARD.reason) { const was = resumeGuard(); setBtn(); notify('Resumed after the safety stop (' + was + ').'); }
     const open = box.style.display === 'none';
     box.style.display = open ? 'flex' : 'none';
-    tac.style.display = (open && isLegacyAuto()) ? 'flex' : 'none'; // legacy tactics bar hidden unless legacy mode is enabled
-    posStat();
-    if (open) { placeAround(); render(); }
+    tac.style.display = (open && isLegacyAuto()) ? 'flex' : 'none';
+    try { posStat(); } catch (_) { /* ignore */ }
+    if (open) {
+      try { render(); } catch (err) {
+        box.innerHTML = `<div class="hd"><h3>${ICON_SWORDS}Optimizer</h3><button class="x" data-act="x">${ICON_X}</button></div><div class="card warn"><b>${L('Erro ao abrir painel', 'Error opening panel')}</b><div class="muted small">${esc(err && err.message ? err.message : String(err))}</div></div>`;
+        const xb = box.querySelector('[data-act="x"]'); if (xb) xb.onclick = () => { box.style.display = 'none'; };
+      }
+      try { placeAround(); } catch (_) { /* ignore */ }
+    }
   });
 
   // for testing in the console: __sfoDebug.runOptimize()
@@ -6387,7 +6455,7 @@
   };
   const DIFF_EN = { Normal: 'Normal', 'Difícil': 'Hard', Inferno: 'Inferno' };
   const diffName = (d) => (d ? DIFF_EN[d.name] || d.name : '');
-  const mapName = (m) => tr((GAME.MAPS[m] || {}).name || m);
+  const mapName = (m) => tr(((GAME && GAME.MAPS && GAME.MAPS[m]) || {}).name || m);
   let TRAVEL = null, DGN = null, GROW = null, ADV_RUNNING = false;
   const isTownNow = () => { const st = store() && store().getState(); const m = st && GAME && GAME.MAPS[st.mapId]; return !!(m && m.town); };
   // an action the game allows only in town or the Camp (the list grows with updates: crafting and material trades
@@ -9425,7 +9493,39 @@
   const swapText = (f) => f.inc.map((h, i) => `${f.out[i].name} → ${h.name}`).join(', ');
   /** Same as "Use this lineup", without the question: undo snapshot, swap, move pets, re-fit gear, free points. */
   /** Troca atômica de party por UIDs vivos: revalida heroes+roster no instante da execução, elimina erros stale. */
-  async function applyPartyAtomic(targetUids, fallbackLineup, status) {
+  function planBestFreeEquipmentForParty(save, roles, focus) {
+    const sv = save || liveSave();
+    if (!sv || !GAME || !GAME.B) return { changes: [], equipped: [], skipped: [] };
+    const { inUseUids } = collectBusyItemUids(sv);
+    const rosterEq = new Set();
+    for (const h of (sv.roster || [])) {
+      for (const it of Object.values((h && h.equipment) || {})) if (it && it.uid != null) rosterEq.add(it.uid);
+    }
+    const pol = loadCleanPolicy();
+    const keepSets = new Set((pol.keepSetIds || []).map((x) => String(x || '').toLowerCase()));
+    let rawPlan = { changes: [] };
+    try { rawPlan = optimize(sv, roles || loadRoles(), focus || lsGet(LS.focus, 'caca')) || { changes: [] }; }
+    catch (e) { return { changes: [], equipped: [], skipped: [{ reason: e && e.message ? e.message : String(e) }] }; }
+    const changes = [], equipped = [], skipped = [];
+    for (const c of (rawPlan.changes || [])) {
+      const it = c && c.to;
+      if (!it || it.uid == null) continue;
+      const d = GAME.B[it.defId] || {};
+      const label = stripTags(itemName(it));
+      if (rosterEq.has(it.uid)) { skipped.push({ uid: it.uid, name: label, reason: 'equipado no roster' }); continue; }
+      if (it.locked || it.bound || isVisualOrSkin(it) || it.ascendOffer) { skipped.push({ uid: it.uid, name: label, reason: 'locked/bound/skin/oferta' }); continue; }
+      if (inUseUids.has(it.uid)) { skipped.push({ uid: it.uid, name: label, reason: 'em uso (reforja/expedição/run)' }); continue; }
+      if (c.from && GAME.B[c.from.defId] && GAME.B[c.from.defId].setId && (pol.preserveSets || keepSets.has(String(GAME.B[c.from.defId].setId).toLowerCase())) && !d.setId) {
+        skipped.push({ uid: it.uid, name: label, reason: 'preservando set equipado' });
+        continue;
+      }
+      const hero = (sv.heroes || [])[c.hero];
+      changes.push(c);
+      equipped.push(`${hero ? hero.name : 'Herói'}: ${label} (${SLOT_NAME[c.slot] || c.slot})`);
+    }
+    return { changes, equipped, skipped };
+  }
+  async function applyPartyAtomic(targetUids, fallbackLineup, status, opts) {
     const say = typeof status === 'function' ? status : () => {};
     if (!Array.isArray(targetUids) || !targetUids.length) {
       if (fallbackLineup && fallbackLineup.inc) return await applyParty(fallbackLineup, say);
@@ -9498,7 +9598,41 @@
         }
       }
     }
-    return { unchanged: false, swapped };
+    let autoEquipSummary = '';
+    if (isAutoEquipOnPartySwap() && !(opts && opts.skipAutoEquip)) {
+      const liveNow = liveSave();
+      const eqPlan = planBestFreeEquipmentForParty(liveNow, loadRoles(), lsGet(LS.focus, 'caca'));
+      if (eqPlan.changes.length) {
+        if (isAssistantMode()) {
+          recordAssistantSuggestion('Auto-Equipe', `${eqPlan.changes.length} item(ns) livre(s) após troca`, eqPlan.equipped.slice(0, 6), '0 ouro', 'melhor equipamento livre');
+          autoEquipSummary = `auto-equip sugerido (${eqPlan.changes.length})`;
+        } else if (isApprovalRequired() && !APPROVAL_RUNNING) {
+          queueApprovalItem({
+            category: 'auto_equip_swap',
+            categoryLabel: L('Auto-Equipe', 'Auto-Equip'),
+            title: L(`Equipar ${eqPlan.changes.length} item(ns) livre(s)`, `Equip ${eqPlan.changes.length} free item(s)`),
+            details: [...eqPlan.equipped.slice(0, 6), ...eqPlan.skipped.slice(0, 3).map((sk) => `Pulado: ${sk.name || sk.uid} (${sk.reason})`)],
+            cost: '0 ouro',
+            gainTxt: L('melhor gear livre', 'best free gear'),
+            execute: async () => {
+              await apply({ changes: eqPlan.changes }, setStatus);
+              const msg = `Auto-Equipe: ${eqPlan.equipped.length} equipado(s)${eqPlan.skipped.length ? `, ${eqPlan.skipped.length} pulado(s)` : ''}`;
+              forgeLogAdd(msg);
+              return msg;
+            },
+          });
+          autoEquipSummary = `auto-equip na fila (${eqPlan.changes.length})`;
+        } else {
+          await apply({ changes: eqPlan.changes }, say);
+          autoEquipSummary = `auto-equip: ${eqPlan.equipped.length} equipado(s)${eqPlan.skipped.length ? `, ${eqPlan.skipped.length} pulado(s)` : ''}`;
+          forgeLogAdd(autoEquipSummary);
+        }
+      } else if (eqPlan.skipped.length) {
+        autoEquipSummary = `auto-equip: 0 aplicado(s), ${eqPlan.skipped.length} pulado(s)`;
+        forgeLogAdd(autoEquipSummary);
+      }
+    }
+    return { unchanged: false, swapped, autoEquipSummary };
   }
   async function swapLineup(f, say) {
     const targetUids = (f && f.vs && Array.isArray(f.vs.heroes))
@@ -11507,10 +11641,14 @@
     return res;
   }
   function publishRosterSnapshot() {
+    if (document.hidden) return false;
     const sv = liveSave();
     if (!sv || !GAME) return false;
     const snap = buildLocalRosterSnapshot(sv);
     if (!snap) return false;
+    const sig = `${snap.profile}|${snap.bagUpgrades.map((x) => x.uid + ':' + x.score).join(',')}|${snap.wantedSlots.map((x) => x.heroUid + ':' + x.slot + ':' + x.currentScore).join(',')}`;
+    if (sig === LAST_ROSTER_PUB_SIG) return false;
+    LAST_ROSTER_PUB_SIG = sig;
     postDesktop('roster_sync_publish', { snapshot: snap });
     return true;
   }
@@ -11593,7 +11731,7 @@
     });
   }
   setTimeout(() => { try { notifyDesktopApproval(); } catch (_) { /* idle */ } }, 4000);
-  setInterval(() => { try { if (liveSave() && GAME) publishRosterSnapshot(); } catch (_) { /* idle */ } }, 30000);
+  sfoInterval(() => { if (liveSave() && GAME) publishRosterSnapshot(); }, 30000);
 
   async function planImproveTeam(mode = REC_MODE) {
     await loadGame(setStatus);
@@ -11641,17 +11779,19 @@
       const execute = async () => {
         const done = [];
         if (p.topTeam && !p.topTeam.cur && p.topTeam.targetUids && p.topTeam.targetUids.length) {
-          await applyPartyAtomic(p.topTeam.targetUids, p.topTeam.f || { names: p.topTeam.names }, setStatus);
-          done.push(`Party: ${p.topTeam.names.join(', ')}`);
+          const ap = await applyPartyAtomic(p.topTeam.targetUids, p.topTeam.f || { names: p.topTeam.names }, setStatus);
+          done.push(`Party: ${p.topTeam.names.join(', ')}${ap && ap.autoEquipSummary ? ' (' + ap.autoEquipSummary + ')' : ''}`);
           await sleep(250);
+        } else {
+          const optNow = runOptimize();
+          if (optNow.changes && optNow.changes.length) {
+            await apply(optNow, setStatus);
+            done.push(`${optNow.changes.length} gear`);
+          }
         }
-        const optNow = runOptimize();
-        if (optNow.changes && optNow.changes.length) {
-          await apply(optNow, setStatus);
-          done.push(`${optNow.changes.length} gear`);
-        }
-        if (optNow.skills && optNow.skills.some((x) => x.freePlan)) {
-          await applyFreeSkills(optNow, setStatus);
+        const optSk = runOptimize();
+        if (optSk.skills && optSk.skills.some((x) => x.freePlan)) {
+          await applyFreeSkills(optSk, setStatus);
           done.push('skills livres');
         }
         const fpNow = planForge(liveSave(), loadRoles(), mode === 'wb' ? 'chefe' : 'caca');
@@ -11956,7 +12096,7 @@
     }
   }
 
-  window.__sfoDebug = { VERSION, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, loadCleanPolicy, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);

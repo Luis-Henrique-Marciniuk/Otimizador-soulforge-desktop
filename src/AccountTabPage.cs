@@ -572,6 +572,14 @@ namespace SoulForgeDesktop
             {
                 if (_webView != null)
                 {
+                    try
+                    {
+                        if (_webView.CoreWebView2 != null)
+                        {
+                            _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+                        }
+                    }
+                    catch { }
                     try { _webView.Dispose(); } catch { }
                 }
                 if (_secondaryMutex != null)

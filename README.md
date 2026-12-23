@@ -1,173 +1,144 @@
 # Otimizador SoulForge Desktop
 
-[Português](#pt-br) | [English](#en)
+[![.NET Framework](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?style=flat-square)](https://dotnet.microsoft.com/)
+[![WebView2](https://img.shields.io/badge/Microsoft-WebView2-0078D4?style=flat-square)](https://developer.microsoft.com/microsoft-edge/webview2/)
+[![Architecture](https://img.shields.io/badge/Local--First-No%20Telemetry-2EA043?style=flat-square)](#pt-br)
+[![Languages](https://img.shields.io/badge/i18n-PT--BR%20%7C%20EN-F3B54A?style=flat-square)](#en)
+[![Latest Release](https://img.shields.io/github/v/release/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop?style=flat-square&label=Release)](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest)
 
-> **Download recomendado / Recommended download:** baixe o **asset compilado na aba Releases** ([releases/latest](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest)) — **`OtimizadorSoulForge-vX.Y.Z-win-x64.zip`** (pacote mínimo com `.exe`, `optimizer.user.js` e DLLs do WebView2) ou o **`OtimizadorSoulForge.exe`** avulso caso as DLLs do WebView2 já estejam na sua pasta.
+[Português](#pt-br) | [English](#en) | [GitHub About & Topics](#github-about)
+
+### Download direto (1 clique) / Direct download (1 click)
+
+> **Baixar agora / Download now:** [**OtimizadorSoulForge-win-x64.zip (latest)**](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest/download/OtimizadorSoulForge-win-x64.zip)
 >
-> **Não** use o botão verde **`Code -> Download ZIP`** se você quer apenas rodar o aplicativo (aquele ZIP contém apenas código-fonte).
+> Extraia o `.zip` em qualquer pasta e abra **`OtimizadorSoulForge.exe`**. Ele já vem com o script e as DLLs do WebView2, e atualiza o `optimizer.user.js` automaticamente via GitHub Releases.
+> *(Não use o botão verde **`Code -> Download ZIP`** para rodar o app — ele contém apenas o código-fonte.)*
 
 ---
 
 <a id="pt-br"></a>
 ## Português
 
-Aplicativo desktop Windows **100% local** (sem telemetria, sem analytics e sem sincronização em nuvem) para **SoulForge Idle**, combinando um shell nativo em **C# (.NET Framework 4.8 + Microsoft WebView2)** com o userscript **`optimizer.user.js`**.
+Aplicativo desktop Windows **100% local-first** (sem telemetria, sem analytics, sem sincronização em nuvem) para **SoulForge Idle**, combinando um shell nativo em **C# (.NET Framework 4.8 + Microsoft WebView2)** com o userscript **`optimizer.user.js`**.
 
 > Endpoints externos permitidos apenas:
 > - `https://jogar.soulforgeidle.com/` (o jogo)
-> - Releases oficiais do repositório configurado em `update-source.txt` (`Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop`)
+> - Releases oficiais de `Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop`
 
-### Principais Recursos
+### Arquitetura Executiva
 
-1. **Multi-conta simultânea (abas estilo navegador e CLI)**
-   - Abra várias contas em paralelo na mesma janela usando o botão **`+`** (abas como `default`, `alt1`, `conta2`) ou em janelas separadas.
-   - Sessão, cookies e `localStorage` totalmente isolados por perfil em:
-     `%USERPROFILE%\.soulforge-desktop\profiles\<conta>\webview2`
-   - Registro local de perfis em `%USERPROFILE%\.soulforge-desktop\profiles.json`, mutex por perfil e foco automático via Win32 (`RegisterWindowMessage` + `PostMessage`) quando a conta já está aberta.
-   - Também suporta linha de comando: `OtimizadorSoulForge.exe --profile <conta>` (ou `--account <conta>`).
+```text
++-------------------------------------------------------------------+
+|  OtimizadorSoulForge.exe (.NET Framework 4.8 + WinForms)          |
+|  - HUB superior em linha única: abas [default][alt1][+]           |
+|    + Recarregar | Auto-Update: ON/OFF | PT-BR/EN | Fila: N | Sair |
+|  - TrayIconManager (Diagnóstico/Avançado + Tooltip dinâmico)      |
+|  - Updater.cs (SemVer estrito + validação SHA-256 + no-cache)     |
++---------------------------------+---------------------------------+
+                                  | IPC (WebMessageReceived / PostWebMessageAsJson)
++---------------------------------v---------------------------------+
+|  AccountTabPage (WebView2 isolado por perfil)                     |
+|  %USERPROFILE%\.soulforge-desktop\profiles\<conta>\webview2       |
+|  + optimizer.user.js (5 abas, Fila de Aprovação, i18n PT-BR/EN)   |
++---------------------------------+---------------------------------+
+                                  | Mutex local + escrita atômica
++---------------------------------v---------------------------------+
+|  CrossAccountBus (%USERPROFILE%\.soulforge-desktop\shared\)       |
+|  roster-sync.json (somente snapshots não-sensíveis, itens livres) |
++-------------------------------------------------------------------+
+```
 
-2. **HUB superior enxuto em linha única**
-   - **Esquerda**: abas das contas abertas (`default`, `alt1`, ... com indicador de status, barra dourada na aba ativa e `×` nas abas extras) + botão **`+`** (botão direito abre o Gerenciador de Contas).
-   - **Direita**: apenas 5 controles claros — **`Recarregar`**, **`Auto-Update: ON/OFF`**, **`PT-BR / EN`**, **`Fila: N`** (tooltip com resumo e clique para focar a Fila de Aprovação) e **`Sair`**.
-   - Recursos avançados/técnicos (**Verificar atualização**, **Revalidar SHA-256 da release** e **Abrir pasta**) ficam organizados no menu da **bandeja do Windows → `Diagnóstico / Avançado`**.
+### Decisões Técnicas
 
-3. **5 abas internas no painel do Optimizer**
-   Scroll vertical isolado por aba (`overflow-y: auto`, `min-height: 0`, `overscroll-behavior: contain`):
-   - **Home**: ação principal (**Melhorar o time**), badges de estado (**Modo Assistente**, **Fila de Aprovação**, **Trava Lendário+**), presets (`Rush de Mapa`, `Farm de Baús/Ouro`, `Preparação de Boss`), controles de segurança e atividade recente.
-   - **Heróis & Times**: Top 3 para **Farm**, **World Boss** e **Profundezas** com dados vivos do jogo (reações, combos, bônus de grupo, **Brecha +60%/6s** com teto de 4% no dano próprio da reação, e **resistência aplicada no dano líquido** sem ocultar heróis do pódio). Inclui comparativo `(ATUAL)` vs `#1`, skills recomendadas e diagnóstico do que melhorar em cada herói.
-   - **Market**: `buildMarketShoppingList(save, mode)` cruzando carências do trio (`runa_de_vinculo`, `semente_de_traco`, `pergaminho_de_tecnica`, `tomo_de_tecnica`, `conversor_elemental`, `u_transbordar`, armas atrasadas e ofertas vivas da Mara), ordenado por **ganho estimado / custo**.
-   - **Troca (Contas)**: barramento local em `%USERPROFILE%\.soulforge-desktop\shared\roster-sync.json` (somente snapshots não-sensíveis). Permite sugerir/enfileirar para correio **apenas itens livres** da mochila — bloqueia itens equipados (`heroes` ou `roster`), `locked`, `bound`, `visual/skin`, `smithReforge`, expedições/runs, sets/únicas protegidos e, por padrão, itens upados (`refine > 0` ou `stars > 0`).
-   - **Forja & Masmorras**: planos com aprovação para Masmorras (`Biblioteca`, `Forja`, `Ninho`, `Profundezas`), Ferreiro completo (refino, ascensão ★ e reforja), Artesã Nima / Mestre Ferrão e **Limpeza Seletiva de Mochila** (`sfo.cleanPolicy`).
+| Tema | Decisão | Por quê |
+| --- | --- | --- |
+| **Isolamento multi-conta** | `--profile <conta>` + mutex por perfil + pasta `profiles\<conta>\webview2` | Rodar `default`, `alt1`, etc. em paralelo na mesma janela (abas) ou em janelas distintas sem colisão de sessão/cookies/`localStorage`. |
+| **Troca atômica + Auto-Equipe** | `applyPartyAtomic` + `sfo.autoEquipOnPartySwap` | Revalida `heroes`, `roster` e `uid`s vivos no momento da execução, eliminando erros de party *stale*, e equipa automaticamente o melhor item livre (respeitando `locked`, `bound`, sets protegidos e `Fila de Aprovação`). |
+| **Ranking vivo de times** | Cálculo bruto vs líquido (reações, grupo, **Brecha +60%/6s** com teto de 4% no proc e resistência elemental) | Nunca esconde heróis resistentes do Top 3: aplica a penalidade diretamente no dano líquido e exibe o alerta explícito junto do comparativo `(ATUAL)` vs `#1`. |
+| **Troca entre contas segura** | Barramento local `roster-sync.json` com whitelist + `isItemFreeForCrossSwap` | Nunca sugere ou envia itens equipados (`heroes`/`roster`), `locked`, `bound`, skins, `smithReforge`, expedições/runs, sets/únicas protegidos ou upados por padrão. |
+| **Updater anti-falso-alerta** | Fonte única `VERSION` → `src/GeneratedVersion.cs` + SemVer + SHA-256 | Check silencioso só alerta quando `remoteVersion > localVersion`; divergência de hash na mesma versão fica exposta em `HashDiffersSameVersion` para ação manual na bandeja. |
+| **Leveza (CPU/RAM/disco)** | `sfoInterval` pausado em aba oculta, resize com debounce, ring buffers (`FORGE_LOG <= 50`, `ERR_MAX <= 100`), snapshot de contas deduplicado e limpeza de `.old`/logs > 7 dias | Evita loops ociosos em WebView2 ocultos, regravações desnecessárias em disco e acúmulo de artefatos temporários. |
 
-4. **Segurança e controle manual**
-   - **`LEGACY_AUTO = false`** por padrão: automações legadas em segundo plano ficam desativadas.
-   - **Modo Assistente (somente leitura)**: bloqueia todo comando ao jogo e apenas calcula/exibe sugestões.
-   - **Fila de Aprovação obrigatória**: ações em lote (incluindo troca de party via **`applyPartyAtomic`**, forja, limpeza, compras e correio) só executam após aprovação explícita.
-   - **`applyPartyAtomic`**: revalida `heroes` + `roster` + `uid`s vivos no momento da execução para evitar erros de party desatualizada.
-   - **Fusão Lendário+ protegida**: `sfo.fuseBondRuneOnlyLegendaryPlus` (padrão `true`) bloqueia fusões `rarity >= 3` sem `runa_de_vinculo`.
-   - **Limpeza Seletiva (`sfo.cleanPolicy`)**: raridade máxima configurável, apenas itens não usados e preservação de conjuntos/únicas.
+### Screenshots / GIFs (opcional)
 
-5. **Idioma PT-BR e EN**
-   - Alternância rápida na barra superior, na bandeja e no cabeçalho do `optimizer.user.js`.
-   - Persistido por perfil em `%USERPROFILE%\.soulforge-desktop\profiles\<conta>\lang.txt` e sincronizado entre C# e userscript.
+<details>
+<summary>Ver espaço reservado para prints do HUB e do painel (<code>docs/assets/</code>)</summary>
 
-6. **SemVer + Anti-falso-alerta no `Updater.cs`**
-   - Fonte única de versão em **`VERSION`** (`X.Y.Z`), propagada para **`src/GeneratedVersion.cs`** pelo `build.ps1`.
-   - A verificação silenciosa de boot/timer só marca `UpdateAvailable = true` quando `remoteVersion > localVersion` (SemVer).
-   - Se `remoteVersion == localVersion` com hash diferente, expõe `HashDiffersSameVersion = true` sem disparar falso alerta (ressincronização manual em **`Diagnóstico / Avançado → Revalidar SHA-256 da release`**).
-   - Sempre valida o **SHA-256** antes de substituir o `optimizer.user.js` local (com backup `.bak` em caso de falha).
+- `docs/assets/hub-multiconta.png` — HUB superior enxuto com abas `default` e `alt1`
+- `docs/assets/painel-times.png` — Aba **Heróis & Times** com Top 3, reações, Brecha e alerta de resistência
+- `docs/assets/fila-aprovacao.png` — **Fila de Aprovação** e Modo Assistente
 
-### Como compilar localmente
+</details>
+
+### Segurança e Controles
+
+- **`LEGACY_AUTO = false`** por padrão (automações legadas em segundo plano desligadas).
+- **Modo Assistente (read-only)**: bloqueia envio de comandos ao jogo.
+- **Fila de Aprovação**: revisão explícita antes de trocar party, equipar em lote, forjar, limpar mochila, comprar ou enviar correio.
+- **Limpeza Seletiva (`sfo.cleanPolicy`)**: raridade máxima, somente itens não usados e preservação de sets/únicas.
+- **Fusão Lendário+**: bloqueia raridade `>= 3` sem `runa_de_vinculo` quando ativo.
+
+### Compilação local
 
 Requisitos: Windows 10/11, .NET Framework 4.8 e **Microsoft Edge WebView2 Runtime**.
 
 ```powershell
-# Validar sintaxe do userscript
 node --check optimizer.user.js
-
-# Compilar e gerar dist\OtimizadorSoulForge.exe + pacote mínimo .zip
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-
-# Abrir conta padrão ou específica via CLI
 .\dist\OtimizadorSoulForge.exe
-.\dist\OtimizadorSoulForge.exe --profile alt1
 ```
 
-O `build.ps1` gera em `dist\` o pacote mínimo **`OtimizadorSoulForge-vX.Y.Z-win-x64.zip`**, contendo **apenas**:
-- `OtimizadorSoulForge.exe`
-- `optimizer.user.js`
-- `Microsoft.Web.WebView2.Core.dll`
-- `Microsoft.Web.WebView2.WinForms.dll`
-- `WebView2Loader.dll`
+O `build.ps1` gera `dist\OtimizadorSoulForge-vX.Y.Z-win-x64.zip` contendo apenas os 5 arquivos necessários em runtime (`OtimizadorSoulForge.exe`, `optimizer.user.js`, `Microsoft.Web.WebView2.Core.dll`, `Microsoft.Web.WebView2.WinForms.dll`, `WebView2Loader.dll`).
 
-### Publicação de Releases (SemVer)
+### Aviso legal
 
-Use o atalho **`publicar.bat`** ou rode via PowerShell:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-release.ps1 -Bump auto -DryRun
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-release.ps1 -Bump auto -Message "feat: ..." -Push
-```
+Ferramenta auxiliar independente, de uso pessoal/educacional e **sem afiliação oficial** com os desenvolvedores de **SoulForge Idle**. Use por sua conta e risco e respeite os termos do jogo.
 
 ---
 
 <a id="en"></a>
 ## English
 
-A **100% local** Windows desktop application (no telemetry, no analytics, no cloud sync) for **SoulForge Idle**, pairing a native **C# (.NET Framework 4.8 + Microsoft WebView2)** shell with the **`optimizer.user.js`** userscript.
+A **100% local-first** Windows desktop app (no telemetry, no analytics, no cloud sync) for **SoulForge Idle**, pairing a native **C# (.NET Framework 4.8 + Microsoft WebView2)** shell with the **`optimizer.user.js`** userscript.
 
 > Only allowed external endpoints:
 > - `https://jogar.soulforgeidle.com/` (the game)
-> - Official releases from the repository configured in `update-source.txt` (`Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop`)
+> - Official releases from `Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop`
 
-### Key Features
+### Technical Decisions
 
-1. **Simultaneous multi-account (browser-style tabs & CLI)**
-   - Run multiple accounts in parallel inside one window via the **`+`** button (`default`, `alt1`, `acc2`) or in separate windows.
-   - Fully isolated session, cookies, and `localStorage` per profile under:
-     `%USERPROFILE%\.soulforge-desktop\profiles\<account>\webview2`
-   - Local profile registry in `%USERPROFILE%\.soulforge-desktop\profiles.json`, per-profile mutex, and automatic Win32 window focus (`RegisterWindowMessage` + `PostMessage`).
-   - CLI support: `OtimizadorSoulForge.exe --profile <account>` (or `--account <account>`).
+| Area | Decision | Rationale |
+| --- | --- | --- |
+| **Multi-account isolation** | `--profile <account>` + per-profile mutex + `profiles\<account>\webview2` | Run `default`, `alt1`, etc. side-by-side in browser-style tabs or separate windows with zero session/cookie/`localStorage` collision. |
+| **Atomic swap + Auto-Equip** | `applyPartyAtomic` + `sfo.autoEquipOnPartySwap` | Revalidates live `heroes`, `roster`, and `uid`s right before swapping to eliminate stale-party errors, then equips the best free gear (respecting locks, bound items, protected sets, and the Approval Queue). |
+| **Live-data team ranking** | Gross vs net damage (reactions, group bonus, **Breach +60%/6s** capped at 4% proc, elemental resistance) | Keeps resistant heroes visible in the Top 3 while penalizing net damage and showing explicit resistance badges alongside `(CURRENT)` vs `#1`. |
+| **Safe cross-account swap** | Local `roster-sync.json` bus + `isItemFreeForCrossSwap` | Never suggests or mails equipped (`heroes`/`roster`), `locked`, `bound`, skin, `smithReforge`, expedition/run, protected set/unique, or upgraded items by default. |
+| **Anti-false-alert updater** | Single source `VERSION` → `src/GeneratedVersion.cs` + SemVer + SHA-256 | Silent checks trigger `UpdateAvailable` strictly when `remoteVersion > localVersion`; same-version hash mismatches surface via `HashDiffersSameVersion` in the tray. |
+| **Resource hygiene** | Hidden-tab interval gating, debounced resize, bounded ring buffers, deduplicated bus writes, `.old`/stale log cleanup | Cuts idle CPU/RAM usage across multiple WebView2 tabs and avoids unnecessary disk churn. |
 
-2. **Minimal single-row top HUB**
-   - **Left**: open account tab chips (`default`, `alt1`, ... with status dot, gold active indicator, and `×` close button on secondary tabs) + **`+`** button (right-click opens Account Manager).
-   - **Right**: only 5 essential controls — **`Reload`**, **`Auto-Update: ON/OFF`**, **`PT-BR / EN`**, **`Queue: N`** (tooltip with pending summary; click focuses the Approval Queue), and **`Exit`**.
-   - Advanced tools (**Check for updates**, **Revalidate release SHA-256**, and **Open folder**) live in the Windows tray menu under **`Diagnostics / Advanced`**.
+### Screenshots / GIFs (optional)
 
-3. **5 real internal Optimizer tabs**
-   Isolated vertical scrolling per tab (`overflow-y: auto`, `min-height: 0`, `overscroll-behavior: contain`):
-   - **Home**: single main CTA (**Improve Team**), status badges (**Assistant Mode**, **Approval Queue**, **Legendary+ Guard**), presets (`Map Rush`, `Chest/Gold Farm`, `Boss Prep`), safety toggles, and recent activity.
-   - **Heroes & Teams**: Top 3 for **Farm**, **World Boss**, and **Depths** using live game data (reactions, combos, group bonus, **Breach +60%/6s** with 4% proc cap, and **elemental resistance applied to net damage** without hiding heroes from the podium). Includes `(CURRENT)` vs `#1` comparison, skill recommendations, and per-hero improvement tips.
-   - **Market**: `buildMarketShoppingList(save, mode)` matching trio gaps (`runa_de_vinculo`, `semente_de_traco`, `pergaminho_de_tecnica`, `tomo_de_tecnica`, `conversor_elemental`, `u_transbordar`, outdated weapons, and live Mara offers), sorted by **estimated gain / cost**.
-   - **Account Swap**: local IPC bus at `%USERPROFILE%\.soulforge-desktop\shared\roster-sync.json` (non-sensitive snapshots only). Only **free bag items** can be suggested or queued for mail — blocks equipped items (`heroes` or `roster`), `locked`, `bound`, `visual/skin`, `smithReforge`, expeditions/runs, protected sets/uniques, and upgraded items (`refine > 0` or `stars > 0`) by default.
-   - **Forge & Dungeons**: approval-gated plans for Dungeons (`Library`, `Forge`, `Nest`, `Depths`), full Blacksmith (refine, ★ ascension, reforge), Nima / Ferrao crafting, and **Selective Bag Cleanup** (`sfo.cleanPolicy`).
+<details>
+<summary>Reserved slots for screenshots in <code>docs/assets/</code></summary>
 
-4. **Safety & Manual Control**
-   - **`LEGACY_AUTO = false`** by default: legacy background automations stay disabled.
-   - **Assistant Mode (read-only)**: blocks all outgoing game commands and only computes suggestions.
-   - **Mandatory Approval Queue**: batch actions (including party swaps via **`applyPartyAtomic`**, forge, cleanup, market buys, and mail) execute only after explicit user approval.
-   - **`applyPartyAtomic`**: revalidates live `heroes` + `roster` + `uid`s right before swapping to eliminate stale-party errors.
-   - **Legendary+ fusion guard**: `sfo.fuseBondRuneOnlyLegendaryPlus` (default `true`) blocks `rarity >= 3` fusions without `runa_de_vinculo`.
-   - **Selective Cleanup (`sfo.cleanPolicy`)**: max rarity cap, unused-only filter, and set/unique preservation.
+- `docs/assets/hub-multiconta.png` — Minimal single-row HUB with `default` and `alt1` tabs
+- `docs/assets/painel-times.png` — **Heroes & Teams** tab with Top 3, reactions, Breach, and resistance badges
+- `docs/assets/fila-aprovacao.png` — **Approval Queue** and Assistant Mode
 
-5. **PT-BR & EN Localization**
-   - Instant toggle in the top HUB, tray menu, and `optimizer.user.js` header.
-   - Persisted per profile in `%USERPROFILE%\.soulforge-desktop\profiles\<account>\lang.txt` and synced across C# and JS.
+</details>
 
-6. **SemVer + Anti-False-Alert `Updater.cs`**
-   - Single version source in **`VERSION`** (`X.Y.Z`), compiled into **`src/GeneratedVersion.cs`** by `build.ps1`.
-   - Silent boot/timer checks set `UpdateAvailable = true` strictly when `remoteVersion > localVersion` (SemVer).
-   - When `remoteVersion == localVersion` with a differing hash, `HashDiffersSameVersion = true` is exposed without firing a false alert (manual resync via tray **`Diagnostics / Advanced → Revalidate release SHA-256`**).
-   - Always validates **SHA-256** before replacing local `optimizer.user.js` (with `.bak` rollback on error).
+### Disclaimer
 
-### Local Build
+Independent, unofficial auxiliary tool with **no official affiliation** with SoulForge Idle. Use responsibly and at your own discretion.
 
-Requirements: Windows 10/11, .NET Framework 4.8, and **Microsoft Edge WebView2 Runtime**.
+---
 
-```powershell
-# Validate userscript syntax
-node --check optimizer.user.js
+<a id="github-about"></a>
+## GitHub About & Topics (copy & paste)
 
-# Build dist\OtimizadorSoulForge.exe + minimal release .zip
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+**About (short description):**
+> Local-first Windows desktop shell (.NET Framework 4.8 + WebView2) and userscript optimizer for SoulForge Idle — multi-account tabs, live net-damage team ranking, atomic party swap, approval queue, PT-BR/EN, and SHA-256 SemVer updater.
 
-# Launch default or named profile
-.\dist\OtimizadorSoulForge.exe
-.\dist\OtimizadorSoulForge.exe --profile alt1
-```
-
-`build.ps1` outputs the minimal **`OtimizadorSoulForge-vX.Y.Z-win-x64.zip`** in `dist\`, containing **only**:
-- `OtimizadorSoulForge.exe`
-- `optimizer.user.js`
-- `Microsoft.Web.WebView2.Core.dll`
-- `Microsoft.Web.WebView2.WinForms.dll`
-- `WebView2Loader.dll`
-
-### Publishing Releases (SemVer)
-
-Use **`publicar.bat`** or run via PowerShell:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-release.ps1 -Bump auto -DryRun
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-release.ps1 -Bump auto -Message "feat: ..." -Push
-```
+**Recommended Topics:**
+`soulforge-idle` `csharp` `dotnet-framework` `webview2` `winforms` `userscript` `javascript` `multi-account` `local-first` `windows-desktop` `semver` `sha256` `i18n` `automation-assistant`

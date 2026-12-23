@@ -3,6 +3,6 @@ namespace SoulForgeDesktop
 {
     public static class GeneratedVersion
     {
-        public const string AppVersion = "1.2.0";
+        public const string AppVersion = "1.2.1";
     }
 }

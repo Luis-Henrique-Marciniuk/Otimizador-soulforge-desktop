@@ -927,12 +927,42 @@ namespace SoulForgeDesktop
 
         private void CleanupOldExecutable()
         {
+            DateTime nowUtc = DateTime.UtcNow;
             try
             {
-                string oldPath = Path.Combine(_appDir, "OtimizadorSoulForge.exe.old");
-                if (File.Exists(oldPath))
+                string[] oldFiles = Directory.GetFiles(_appDir, "OtimizadorSoulForge.exe*.old");
+                for (int i = 0; i < oldFiles.Length; i++)
                 {
-                    File.Delete(oldPath);
+                    try { File.Delete(oldFiles[i]); } catch { }
+                }
+
+                string[] staleAppFiles = new string[] { "optimizer.user.js.tmp", "optimizer.user.js.bak" };
+                for (int i = 0; i < staleAppFiles.Length; i++)
+                {
+                    string path = Path.Combine(_appDir, staleAppFiles[i]);
+                    if (File.Exists(path) && (nowUtc - File.GetLastWriteTimeUtc(path)).TotalHours > 24)
+                    {
+                        try { File.Delete(path); } catch { }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string profilesRoot = Path.Combine(ProfileManager.GetRootDir(), "profiles");
+                if (Directory.Exists(profilesRoot))
+                {
+                    string[] logs = Directory.GetFiles(profilesRoot, "*.log", SearchOption.AllDirectories);
+                    for (int i = 0; i < logs.Length; i++)
+                    {
+                        if ((nowUtc - File.GetLastWriteTimeUtc(logs[i])).TotalDays > 7)
+                        {
+                            try { File.Delete(logs[i]); } catch { }
+                        }
+                    }
                 }
             }
             catch

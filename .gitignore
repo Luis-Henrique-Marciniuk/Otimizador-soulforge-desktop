@@ -1,4 +1,4 @@
-﻿dist/
+dist/
 release-out/
 release-build/
 .packages/
@@ -8,6 +8,10 @@ assets/
 *.exe
 *.dll
 *.zip
+*.pdb
+*.xml
+*.tmp
+*.bak
 bug-report-*.md
 tabs-*.txt
 *.log
