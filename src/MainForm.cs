@@ -1366,7 +1366,21 @@ namespace SoulForgeDesktop
             _reloadDebounceTimer.Start();
         }
 
-        private void OnReloadDebounceTick(object sender, EventArgs e)
+        private static bool IsMajorShellUpgrade(string remoteVersion, string localVersion)
+        {
+            string r = (remoteVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+            string l = (localVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+            string[] rp = r.Split('.');
+            string[] lp = l.Split('.');
+            int rMaj, lMaj;
+            if (rp.Length >= 1 && lp.Length >= 1 && int.TryParse(rp[0], out rMaj) && int.TryParse(lp[0], out lMaj))
+            {
+                return rMaj > lMaj;
+            }
+            return false;
+        }
+
+        private async void OnReloadDebounceTick(object sender, EventArgs e)
         {
             _reloadDebounceTimer.Stop();
             if (_suppressWatcher || _busy || IsDisposed || _allowExit)
@@ -1407,8 +1421,33 @@ namespace SoulForgeDesktop
                 return;
             }
 
-            ShowScriptUpdateBanner(Updater.ExtractLocalScriptVersion(scriptPath));
-            _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.Format(_lang, "upd.banner.ready", _pendingUpdateVersion), ToolTipIcon.Info);
+            string ver = Updater.ExtractLocalScriptVersion(scriptPath);
+            if (AnyTabApprovalRunning())
+            {
+                _pendingReloadWhenIdle = true;
+                ShowScriptUpdateBanner(ver);
+                _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.Format(_lang, "upd.banner.waitingQueue", _pendingUpdateVersion), ToolTipIcon.Info);
+                return;
+            }
+
+            SetBusy(true);
+            try
+            {
+                _pendingScriptReload = false;
+                _pendingReloadWhenIdle = false;
+                _deferredReloadTimer.Stop();
+                await ReloadAllTabsAsync();
+                RefreshUpdateBanner();
+                _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.T(_lang, "msg.scriptReloaded"), ToolTipIcon.Info);
+            }
+            catch
+            {
+                ShowScriptUpdateBanner(ver);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
 
         private async void OnAutoUpdateTimerTick(object sender, EventArgs e)
@@ -1457,7 +1496,7 @@ namespace SoulForgeDesktop
                         return;
                     }
 
-                    if (result.Success && result.BinaryUpdateAvailable)
+                    if (result.Success && result.BinaryUpdateAvailable && IsMajorShellUpgrade(result.RemoteVersion, Updater.AppVersion))
                     {
                         ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
                     }
@@ -1467,12 +1506,36 @@ namespace SoulForgeDesktop
                         string ver = !string.IsNullOrEmpty(result.RemoteVersion)
                             ? ("v" + result.RemoteVersion.TrimStart('v', 'V'))
                             : result.RemoteOptimizerVersion;
-                        ShowScriptUpdateBanner(ver);
                         RestoreSteadyTrayState();
-                        _tray.ShowBalloon(
-                            I18n.T(_lang, "msg.autoUpdTitle"),
-                            I18n.Format(_lang, "upd.banner.ready", ver),
-                            ToolTipIcon.Info);
+                        if (AnyTabApprovalRunning())
+                        {
+                            _pendingReloadWhenIdle = true;
+                            ShowScriptUpdateBanner(ver);
+                            _tray.ShowBalloon(
+                                I18n.T(_lang, "msg.autoUpdTitle"),
+                                I18n.Format(_lang, "upd.banner.waitingQueue", ver),
+                                ToolTipIcon.Info);
+                        }
+                        else
+                        {
+                            SetBusy(true);
+                            try
+                            {
+                                _pendingScriptReload = false;
+                                _pendingReloadWhenIdle = false;
+                                _deferredReloadTimer.Stop();
+                                await ReloadAllTabsAsync();
+                                RefreshUpdateBanner();
+                                _tray.ShowBalloon(
+                                    I18n.T(_lang, "msg.autoUpdTitle"),
+                                    I18n.T(_lang, "msg.scriptReloaded"),
+                                    ToolTipIcon.Info);
+                            }
+                            finally
+                            {
+                                SetBusy(false);
+                            }
+                        }
                     }
                     return;
                 }
@@ -1483,7 +1546,7 @@ namespace SoulForgeDesktop
                     return;
                 }
 
-                if (avail != null && avail.Success && avail.BinaryUpdateAvailable)
+                if (avail != null && avail.Success && avail.BinaryUpdateAvailable && IsMajorShellUpgrade(avail.RemoteVersion, Updater.AppVersion))
                 {
                     ShowBinaryUpdateBanner(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
                 }

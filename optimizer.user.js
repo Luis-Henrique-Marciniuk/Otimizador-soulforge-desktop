@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.4.0
+// @version      1.4.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.4.0'; // app/optimizer release version
+  const VERSION = '1.4.1'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1257,7 +1257,17 @@
     const validSlots = new Set([
       ...(Array.isArray(typeof SLOTS !== 'undefined' ? SLOTS : null) ? SLOTS : []),
       'weapon', 'offhand', 'armor', 'helm', 'head_top', 'head_mid', 'head_low', 'cloak', 'gloves', 'shoes', 'boots', 'accessory', 'accessory2', 'ring', 'amulet', 'necklace', 'belt', 'pet',
+      'visual', 'skin', 'cosmetic', 'costume', 'wings', 'aura', 'mount', 'head_visual', 'weapon_visual',
     ]);
+    if (g && g.B && typeof g.B === 'object') {
+      try {
+        for (const d of Object.values(g.B)) {
+          if (d && typeof d.slot === 'string' && d.slot.length >= 1 && d.slot.length <= 32) {
+            validSlots.add(d.slot);
+          }
+        }
+      } catch (_) { /* ignore catalog scan errors */ }
+    }
     const prevSnap = loadDriftSnapshot();
     const moduleKeys = {};
 
@@ -6382,12 +6392,13 @@
     if (!sim.scoreReady) sim.scoreReady = (async () => {
       const src = sfoMain.toString(), a = src.indexOf('  // <score-core>'), b = src.indexOf('  // </score-core>');
       if (a < 0 || b < a) return false;
-      const code = `self.__sfoG=${sim.scoreGame};self.__sfoSc=(()=>{'use strict';let CFG=null,MOVE_E=null,STG={};const GAME=self.__sfoG;`
+      const code = `self.__sfoG=${sim.scoreGame};self.__sfoSc=(()=>{'use strict';let CFG=null,BALANCE_CONFIG=null,MOVE_E=null,STG={};const GAME=self.__sfoG;`
         + `const SLOTS=${JSON.stringify(SLOTS)},LS={roles:''};const log=()=>{},lsGet=(k,d)=>d,store=()=>({getState:()=>({stage:STG})}),yieldNow=()=>Promise.resolve();`
-        + `const isMelee=${isMelee.toString()};const moveE=${moveE.toString()};\n${src.slice(a, b)}\n`
+        + `const isMelee=${isMelee.toString()};const moveE=${moveE.toString()};`
+        + `const getClassCap=${getClassCap.toString()};const effectiveStatCap=${effectiveStatCap.toString()};const isHeroMagic=${isHeroMagic.toString()};const computeHeroWastedStatPenalty=${computeHeroWastedStatPenalty.toString()};\n${src.slice(a, b)}\n`
         + `const C=new Map();return{`
         + `ctx:(id,x,e)=>{C.set(id,{e,s:null,x});return 1},`
-        + `score:async(id,lu)=>{const c=C.get(id);CFG=c.e.CFG;MOVE_E=c.e.MOVE_E;STG=c.e.STG;`
+        + `score:async(id,lu)=>{const c=C.get(id);CFG=c.e.CFG;BALANCE_CONFIG=c.e.BALANCE_CONFIG;MOVE_E=c.e.MOVE_E;STG=c.e.STG;`
         + `if(!c.s)c.s=makeScorer(c.x.save,c.x.roles,c.x.focus,c.x.opts,c.x.save.heroes,new Set(c.x.save.heroes.map((h)=>h.uid)),true);`
         + `const{vs,...light}=await c.s.score(lu);light.uids=vs.heroes.map((h)=>h.uid);return light},clear:(id)=>{C.delete(id);return 1}}})();1`;
       try { await Promise.all(sim.calls.map((c) => c(code, 60000))); return true; } catch (e) { log('scoring workers', e); return false; }
@@ -6400,7 +6411,7 @@
     const st = (store() && store().getState().stage) || {};
     // each batch has its own context in the workers (a self-test and a plan can overlap: neither touches the other's)
     const id = ++SCORE_ID;
-    const env = JSON.stringify({ CFG, MOVE_E, STG: { mapId: st.mapId, level: st.level } }), ctx = JSON.stringify({ save, roles, focus, opts });
+    const env = JSON.stringify({ CFG, BALANCE_CONFIG, MOVE_E, STG: { mapId: st.mapId, level: st.level } }), ctx = JSON.stringify({ save, roles, focus, opts });
     await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.ctx(${id},${ctx},${env})`, 120000)));
     const out = new Array(lus.length).fill(null); let next = 0;
     await Promise.all(sim.calls.map(async (c) => {
@@ -12958,7 +12969,11 @@
   }
 
   // ================================================================== v1.1.3+: Melhorar o Time, Cross-Account Bus, Market Shopping List, Masmorras/Ferreiro/Nima/Ferrão
-  const isVisualOrSkin = (it) => !!(it && (it.costume || /^traje|skin|visual/i.test(String(it.defId || ''))));
+  const isVisualOrSkin = (it) => !!(it && (
+    it.costume
+    || /^traje|skin|visual/i.test(String(it.defId || ''))
+    || String(it.slot || (GAME && GAME.B && GAME.B[it.defId] && GAME.B[it.defId].slot) || '').toLowerCase() === 'visual'
+  ));
   const quickItemPower = (it) => {
     if (!it || !GAME || !GAME.B || !GAME.B[it.defId]) return 0;
     const d = GAME.B[it.defId];
