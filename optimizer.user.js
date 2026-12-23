@@ -329,6 +329,227 @@
   };
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
   const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+  // --------------------------------------------------- desktop bridge (WebView2, 100% local)
+  const postDesktop = (type, payload) => {
+    try {
+      const wv = window.chrome && window.chrome.webview;
+      if (wv && typeof wv.postMessage === 'function') {
+        wv.postMessage(JSON.stringify(Object.assign({ source: 'sfo', type }, payload || {})));
+      }
+    } catch (_) { /* running outside WebView2 */ }
+  };
+  // --------------------------------------------------- goal presets, assistant mode & approval queue
+  const PRESET_KEY = 'sfo.preset', ASSISTANT_KEY = 'sfo.assistantMode', APPROVAL_KEY = 'sfo.approvalRequired';
+  const CFG_BASE = {
+    survWeight: Object.assign({}, CFG.survWeight),
+    survWeightHealed: Object.assign({}, CFG.survWeightHealed),
+    toughW: CFG.toughW,
+    dropWeight: CFG.dropWeight,
+    chestWeight: CFG.chestWeight,
+    dropGold: CFG.dropGold,
+    travelBossWin: CFG.travelBossWin,
+    pushTryWin: CFG.pushTryWin,
+    safeMaxDeathsH: CFG.safeMaxDeathsH,
+  };
+  const PRESETS = {
+    rush: {
+      id: 'rush',
+      label: 'Rush de Mapa',
+      desc: 'Prioriza XP e avançar bosses rápido (menos peso em baús e drops).',
+      focus: 'caca',
+      switches: { travel: true, chestFarm: false },
+      cfg: {
+        survWeight: { dps: 0.10, tank: 1, heal: 0.10 },
+        survWeightHealed: { dps: 0.05 },
+        toughW: 0.15,
+        dropWeight: 0.15,
+        chestWeight: 0.15,
+        travelBossWin: 0.85,
+        pushTryWin: 0.35,
+      },
+    },
+    farm: {
+      id: 'farm',
+      label: 'Farm de Baús/Ouro',
+      desc: 'Prioriza abates/h, baús de herói e drops/ouro em estágios seguros.',
+      focus: 'caca',
+      switches: { travel: true, chestFarm: true },
+      cfg: {
+        survWeight: { dps: 0.08, tank: 0.9, heal: 0.10 },
+        survWeightHealed: { dps: 0.04 },
+        toughW: 0.12,
+        dropWeight: 0.65,
+        chestWeight: 0.70,
+        dropGold: 4000,
+        travelBossWin: 0.95,
+        pushTryWin: 0.55,
+      },
+    },
+    boss: {
+      id: 'boss',
+      label: 'Preparação de Boss',
+      desc: 'Prioriza sobrevivência e dano single-target (sem AoE).',
+      focus: 'chefe',
+      switches: { chestFarm: false },
+      cfg: {
+        survWeight: { dps: 0.28, tank: 1.5, heal: 0.25 },
+        survWeightHealed: { dps: 0.15 },
+        toughW: 0.30,
+        dropWeight: 0.05,
+        chestWeight: 0.25,
+        travelBossWin: 0.90,
+        pushTryWin: 0.40,
+      },
+    },
+  };
+  const isAssistantMode = () => !!lsGet(ASSISTANT_KEY, false);
+  const isApprovalRequired = () => lsGet(APPROVAL_KEY, true) !== false;
+  const APPROVAL_QUEUE = [];
+  let APPROVAL_RUNNING = false;
+  const APPROVAL_SKIP_UNTIL = {};
+  const ASSIST_LOG = [];
+  let APPROVAL_SEQ = 0, LAST_DESK_SIG = '';
+  const fmtGold = (n) => Math.round(n || 0).toLocaleString('en-US');
+  const stripTags = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim();
+  const isSkippedNow = (cat) => (APPROVAL_SKIP_UNTIL[cat] || 0) > Date.now();
+  function applyPreset(id, silent) {
+    CFG.survWeight = Object.assign({}, CFG_BASE.survWeight);
+    CFG.survWeightHealed = Object.assign({}, CFG_BASE.survWeightHealed);
+    CFG.toughW = CFG_BASE.toughW;
+    CFG.dropWeight = CFG_BASE.dropWeight;
+    CFG.chestWeight = CFG_BASE.chestWeight;
+    CFG.dropGold = CFG_BASE.dropGold;
+    CFG.travelBossWin = CFG_BASE.travelBossWin;
+    CFG.pushTryWin = CFG_BASE.pushTryWin;
+    CFG.safeMaxDeathsH = CFG_BASE.safeMaxDeathsH;
+    const p = PRESETS[id];
+    if (!p) {
+      if (!silent) lsSet(PRESET_KEY, '');
+      return false;
+    }
+    if (p.cfg.survWeight) CFG.survWeight = Object.assign({}, p.cfg.survWeight);
+    if (p.cfg.survWeightHealed) CFG.survWeightHealed = Object.assign({}, p.cfg.survWeightHealed);
+    for (const k of ['toughW', 'dropWeight', 'chestWeight', 'dropGold', 'travelBossWin', 'pushTryWin', 'safeMaxDeathsH']) {
+      if (k in p.cfg) CFG[k] = p.cfg[k];
+    }
+    if (!silent) {
+      lsSet(PRESET_KEY, p.id);
+      lsSet(LS.focus, p.focus);
+      if (p.switches) {
+        for (const [sw, val] of Object.entries(p.switches)) {
+          if (SET_BY[sw]) settingSet(SET_BY[sw][1], !!val);
+        }
+      }
+      PLAN = null; FORGE = null; LAST_SIG = '';
+      try { setBtn(); if (box && box.style.display !== 'none') render(); setStatus(`Preset ativado: ${p.label}.`); } catch (_) { /* UI not ready */ }
+    }
+    return true;
+  }
+  applyPreset(lsGet(PRESET_KEY, ''), true);
+  function recordAssistantSuggestion(category, title, details, cost, gainTxt) {
+    const key = category + '|' + title;
+    const ts = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const prev = ASSIST_LOG[0];
+    if (prev && prev.key === key && prev.cost === (cost || '') && prev.gainTxt === (gainTxt || '')) {
+      prev.ts = ts;
+      prev.count = (prev.count || 1) + 1;
+    } else {
+      ASSIST_LOG.unshift({ key, ts, category, title, details: Array.isArray(details) ? details.slice(0, 6) : (details ? [String(details)] : []), cost: cost || '', gainTxt: gainTxt || '', count: 1 });
+      if (ASSIST_LOG.length > 25) ASSIST_LOG.length = 25;
+      postDesktop('assistant_suggestion', { count: ASSIST_LOG.length, title, cost: cost || '', gain: gainTxt || '' });
+    }
+    try { if (box && box.style.display !== 'none' && lsGet('sfOtim.tab', 'home') === 'home') render(); } catch (_) { /* UI not ready */ }
+  }
+  function notifyDesktopApproval() {
+    const n = APPROVAL_QUEUE.length;
+    if (!n) { postDesktop('approval_pending', { count: 0, title: '', summary: '', items: [] }); return; }
+    const summary = APPROVAL_QUEUE.map((q) => q.title).slice(0, 3).join(' · ');
+    postDesktop('approval_pending', {
+      count: n,
+      title: `${n} ação(ões) pronta(s) para revisar`,
+      summary,
+      items: APPROVAL_QUEUE.slice(0, 6).map((q) => ({ category: q.categoryLabel || q.category, title: q.title, cost: q.cost || '', gain: q.gainTxt || '' })),
+    });
+  }
+  function queueApprovalItem(item) {
+    if (!item || !item.title) return false;
+    if (isAssistantMode()) {
+      recordAssistantSuggestion(item.categoryLabel || item.category || 'Ação', item.title, item.details || [], item.cost || '', item.gainTxt || '');
+      return false;
+    }
+    if (isSkippedNow(item.category)) return false;
+    const entry = {
+      id: 'apv-' + (++APPROVAL_SEQ),
+      category: item.category || 'misc',
+      categoryLabel: item.categoryLabel || item.category || 'Ação',
+      title: item.title,
+      details: Array.isArray(item.details) ? item.details.slice(0, 8) : (item.details ? [String(item.details)] : []),
+      cost: item.cost || '',
+      gainTxt: item.gainTxt || '',
+      selected: true,
+      createdAt: Date.now(),
+      execute: typeof item.execute === 'function' ? item.execute : null,
+    };
+    const idx = APPROVAL_QUEUE.findIndex((q) => q.category === entry.category);
+    if (idx >= 0) APPROVAL_QUEUE[idx] = entry;
+    else APPROVAL_QUEUE.push(entry);
+    try { setBtn(); if (box && box.style.display !== 'none' && lsGet('sfOtim.tab', 'home') === 'home') render(); } catch (_) { /* UI not ready */ }
+    notifyDesktopApproval();
+    return true;
+  }
+  function cancelApprovalQueue() {
+    const now = Date.now();
+    for (const q of APPROVAL_QUEUE) APPROVAL_SKIP_UNTIL[q.category] = now + 10 * 60 * 1000;
+    APPROVAL_QUEUE.length = 0;
+    try { setBtn(); if (box && box.style.display !== 'none') render(); setStatus('Fila de aprovação cancelada (pula por 10 min).'); } catch (_) { /* UI not ready */ }
+    notifyDesktopApproval();
+  }
+  async function runApprovalBatch(onlySelected) {
+    if (isAssistantMode()) {
+      try { setStatus('Modo Assistente está ativo (somente leitura). Desative-o para executar as ações.'); } catch (_) { /* UI not ready */ }
+      return;
+    }
+    if (APPROVAL_RUNNING || BUSY) {
+      try { setStatus('Aguarde a tarefa atual terminar antes de aprovar a fila.'); } catch (_) { /* UI not ready */ }
+      return;
+    }
+    const todo = APPROVAL_QUEUE.filter((q) => !onlySelected || q.selected);
+    if (!todo.length) {
+      try { setStatus('Nenhuma ação selecionada na fila.'); } catch (_) { /* UI not ready */ }
+      return;
+    }
+    APPROVAL_RUNNING = true;
+    BUSY = true;
+    const ranIds = new Set(), done = [], errs = [];
+    try {
+      for (const q of todo) {
+        if (!q.execute) { ranIds.add(q.id); continue; }
+        try {
+          setStatus(`Executando: ${q.title}…`);
+          const res = await q.execute();
+          ranIds.add(q.id);
+          done.push(res || q.title);
+        } catch (e) {
+          errs.push(`${q.title}: ${e && e.message ? e.message : String(e)}`);
+        }
+      }
+      for (let i = APPROVAL_QUEUE.length - 1; i >= 0; i--) {
+        if (ranIds.has(APPROVAL_QUEUE[i].id)) APPROVAL_QUEUE.splice(i, 1);
+      }
+      LAST_SIG = '';
+      PLAN = null;
+      FORGE = null;
+      const msg = (done.length ? `Executado (${done.length}): ${done.join(' · ')}` : '')
+        + (errs.length ? `${done.length ? ' | ' : ''}Erros: ${errs.join(' · ')}` : '');
+      if (msg) { forgeLogAdd(msg); notify(msg); }
+      try { setStatus(msg || 'Nenhuma ação executada.'); } catch (_) { /* UI not ready */ }
+    } finally {
+      APPROVAL_RUNNING = false;
+      BUSY = false;
+      notifyDesktopApproval();
+      try { setBtn(); if (box && box.style.display !== 'none') render(); } catch (_) { /* UI not ready */ }
+    }
+  }
   // ---------------------------------------------------------------- settings (one list: the panel, the defaults and
   // the cloud copy all read it). Each switch keeps its old storage key, so every rule reads it the way it always has.
   // [id, storage key, group, label, one-line description, parent switch (shown under it, only while it is on)]
@@ -554,8 +775,13 @@
     log('safety stop:', reason);
     onGuardTrip(reason);
   }
-  function resumeGuard() { const was = GUARD.reason; GUARD.reason = ''; GUARD.fails = 0; GUARD.times = []; return was; }
+  function resumeGuard() { const was = GUARD.reason; GUARD.reason = ''; GUARD.fails = 0; GUARD.times = []; postDesktop('status', { state: isAssistantMode() ? 'assistant' : 'running', text: 'retomado' }); return was; }
   async function guardedSend(st, cmd) {
+    if (isAssistantMode()) {
+      const ctype = cmd && cmd.type ? cmd.type : 'comando';
+      recordAssistantSuggestion('Assistente (bloqueado)', `Comando bloqueado: ${ctype}`, [JSON.stringify(cmd || {}).slice(0, 140)], '', '');
+      return { assistantBlocked: true, error: 'Modo Assistente (somente leitura): comando bloqueado' };
+    }
     const why = pausedWhy();
     if (why) return { error: 'paused: ' + why };
     const now = Date.now();
@@ -615,6 +841,11 @@
   };
   /** Every game command, in the one lane; the guard is checked when its turn comes (the queue may have waited). */
   const gameSend = (cmd) => {
+    if (isAssistantMode()) {
+      const ctype = cmd && cmd.type ? cmd.type : 'comando';
+      recordAssistantSuggestion('Assistente (bloqueado)', `Comando bloqueado: ${ctype}`, [JSON.stringify(cmd || {}).slice(0, 140)], '', '');
+      return Promise.resolve({ assistantBlocked: true, error: 'Modo Assistente (somente leitura): comando bloqueado' });
+    }
     // a command the game never answers (socket lost, page half-reloaded) times out after CMD_TIMEOUT_MS instead of
     // holding the lane, and every routine behind it, forever; the safety net counts it as a failure
     const run = CMD_LANE.then(() => { const why = cmdBlocked(cmd); if (why) return { error: why };
@@ -656,6 +887,10 @@
   const INC_FIGHT = /^inc\.(start|create|join)$/;
   /** One Incursion request, in the command lane (the game sends no reply: the room store shows the result). */
   const incSend = (type, body = {}) => {
+    if (isAssistantMode()) {
+      recordAssistantSuggestion('Assistente (bloqueado)', `Incursão bloqueada: ${type}`, [JSON.stringify(body || {}).slice(0, 140)], '', '');
+      return Promise.resolve({ assistantBlocked: true, error: 'Modo Assistente (somente leitura): comando bloqueado' });
+    }
     const run = CMD_LANE.then(() => {
       if (!INC_W) return { error: 'the game has not opened its server channel yet' };
       if (INC_FIGHT.test(type) && (fightOn() || fightStarting())) return { error: 'in a dungeon' };
@@ -3222,7 +3457,21 @@
   #sfo .card.empty{display:flex;gap:10px;align-items:flex-start;border-image:none;border:1px dashed color-mix(in srgb,var(--sf-accent) 45%,transparent);background:color-mix(in srgb,var(--sf-accent) 6%,var(--sf-panel2))}
   #sfo .card.empty>svg.sfo-i{color:var(--sf-accent);width:20px;height:20px;margin-top:1px}
   #sfo .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--sf-faint);vertical-align:1px}#sfo .dot.on{background:var(--sf-good)}
-  #sfo .partyres:empty,#sfo .bmres:empty,#sfo .slres:empty,#sfo .advres:empty{display:none}`;
+  #sfo .partyres:empty,#sfo .bmres:empty,#sfo .slres:empty,#sfo .advres:empty{display:none}
+  #sfo .card.apv{border-image:none;border:1px solid color-mix(in srgb,var(--sf-accent) 60%,transparent);background:color-mix(in srgb,var(--sf-accent) 8%,var(--sf-panel2))}
+  #sfo .card.assist{border-image:none;border:1px solid #4fc3f788;background:#4fc3f712}
+  #sfo .apv-item{display:flex;align-items:flex-start;gap:8px;padding:6px 0}
+  #sfo .apv-item + .apv-item{border-top:1px solid #ffffff12}
+  #sfo .apv-item input[type=checkbox]{margin-top:3px;accent-color:var(--sf-accent);flex:none}
+  #sfo .apv-item .m{flex:1;min-width:0}
+  #sfo .apv-item .d{font-size:11.5px;color:var(--sf-muted);line-height:1.35;margin-top:2px;word-break:break-word}
+  #sfo .apv-tag{font-size:10.5px;font-weight:800;text-transform:uppercase;color:var(--sf-accent);letter-spacing:.3px}
+  #sfo .badge-assist{font-size:10px;font-weight:800;padding:2px 6px;border-radius:6px;background:#4fc3f722;color:#7fd8ff;border:1px solid #4fc3f766;margin-left:2px}
+  #sfo .sfo-opts{display:flex;flex-direction:column;gap:4px}
+  #sfo .sfo-opts .sw{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0}
+  #sfo .sfo-opts .sw + .sw{border-top:1px solid #ffffff0f}
+  #sfo .sfo-opts .sw b{display:block;font-size:12.5px}
+  #sfo .sfo-opts .sw span{display:block;font-size:11.5px;color:var(--sf-muted)}`;
   const style = document.createElement('style');
   // hidden until you're signed in and the game has loaded your save (sign-in screen, loading screen: nothing shows)
   style.textContent = css + '\nhtml:not(.sfo-in) #sfo-btn,html:not(.sfo-in) #sfo-rbtn,html:not(.sfo-in) #sfo-tac,html:not(.sfo-in) #sfo,html:not(.sfo-in) #sfo-note{display:none!important}';
@@ -3327,9 +3576,12 @@
   btn.appendChild(verTag);
   btn.appendChild(rbtn);
   const setBtn = (extra) => {
+    const assist = isAssistantMode(), pend = APPROVAL_QUEUE.length;
     // a safety pause outranks everything else on the button ("stopped" also flags it in the desktop app's tray)
     if (!extra && GUARD.reason) extra = 'stopped: ' + GUARD.reason.slice(0, 48);
     else if (!extra && window.__sfdPause) extra = 'paused (open in another window)';
+    else if (!extra && pend) extra = `${pend} pendente(s)`;
+    else if (!extra && assist) extra = 'assistente (read-only)';
     else if (!extra && autoPaused()) extra = 'auto paused';
     { const t = 'Optimizer' + (extra ? ` · ${extra}` : ''); if (btnLabel.textContent !== t) btnLabel.textContent = t; } // unchanged text: no DOM write (it runs every 5 s)
     // the star shows the state: twinkles while automatic play is on, spins while it's working, still when paused
@@ -3338,12 +3590,16 @@
     btn.classList.toggle('sfo-work', live && !!window.__sfoWork);
     const stopped = !!(GUARD.reason || window.__sfdPause), st = stopped ? 'stop' : live ? 'play' : 'pause';
     if (stIcon.dataset.s !== st) { stIcon.dataset.s = st; stIcon.innerHTML = st === 'stop' ? ST_STOP : st === 'play' ? ST_PLAY : ST_PAUSE; }
-    const tt = stopped ? 'Stopped: ' + (GUARD.reason || 'open in another window') + '. Click to resume.' : live ? (window.__sfoWork ? 'Automatic play is on and working now. Click to pause it.' : 'Automatic play is on. Click to pause it.') : 'Automatic play is paused. Click to resume.';
+    const tt = stopped ? 'Stopped: ' + (GUARD.reason || 'open in another window') + '. Click to resume.' : pend ? `${pend} ação(ões) aguardando aprovação.` : assist ? 'Modo Assistente ativo (somente leitura).' : live ? (window.__sfoWork ? 'Automatic play is on and working now. Click to pause it.' : 'Automatic play is on. Click to pause it.') : 'Automatic play is paused. Click to resume.';
     if (stIcon.title !== tt) stIcon.title = tt;
-    btn.title = 'Click: open · Drag: move · Alt+click: back to the corner' + '\n' + 'Auto-optimize: ' + (lsGet(LS.auto, true) ? 'on' : 'off') + ' · Auto-forge: ' + (lsGet(LS.autoForge, false) ? 'on' : 'off');
+    btn.title = 'Click: open · Drag: move · Alt+click: back to the corner' + '\n' + 'Auto-optimize: ' + (lsGet(LS.auto, true) ? 'on' : 'off') + ' · Auto-forge: ' + (lsGet(LS.autoForge, false) ? 'on' : 'off') + (assist ? '\nModo Assistente: ON (read-only)' : '');
+    const deskState = stopped ? 'stopped' : pend ? 'pending' : assist ? 'assistant' : live ? 'running' : 'paused';
+    const deskText = stopped ? (GUARD.reason || 'paused') : pend ? `${pend} ação(ões) pendente(s)` : assist ? 'Modo Assistente ativo' : live ? 'Monitorando' : 'Pausado';
+    const sig = deskState + '|' + deskText;
+    if (sig !== LAST_DESK_SIG) { LAST_DESK_SIG = sig; postDesktop('status', { state: deskState, text: deskText }); }
   };
   setBtn();
-  onGuardTrip = (reason) => { setBtn(); notify('Safety stop: ' + reason + '. Automatic work is paused; click Optimizer to resume.'); };
+  onGuardTrip = (reason) => { setBtn(); notify('Safety stop: ' + reason + '. Automatic work is paused; click Optimizer to resume.'); postDesktop('safety_stop', { reason }); };
   window.addEventListener('sfd-pause', () => setBtn());
 
   let PLAN = null, BUSY = false, FORGE = null;
@@ -3680,7 +3936,7 @@
     // the Advisor's views read this: the open tab decides which one draws
     lsSet('sfOtim.growView', tab === 'world' ? worldV : heroV === 'party' ? 'fuse' : heroV);
     const paused = autoPaused();
-    let html = `<div class="hd"><h3>${ICON_SWORDS}Optimizer<span class="ver">v${VERSION}</span></h3>`
+    let html = `<div class="hd"><h3>${ICON_SWORDS}Optimizer<span class="ver">v${VERSION}</span>${isAssistantMode() ? '<span class="badge-assist">Assistente</span>' : ''}</h3>`
       + `<button class="pill${paused ? '' : ' on'}" data-act="pause" title="${paused ? 'Automatic play is paused. Click to resume.' : 'Automatic play is on. Click to pause everything.'}">${paused ? ic('play') : '<span class="dot on" aria-hidden="true"></span>'}${paused ? 'Paused' : 'Running'}</button>`
       + (creator ? `<button class="x${tab === 'users' ? ' on' : ''}" data-act="userstab" title="Who uses the app (only you see this)" aria-label="Who uses the app">${ic('users')}</button>` : '')
       + `<button class="x" data-act="x" title="Close" aria-label="Close">${ICON_X}</button></div>`
@@ -3692,7 +3948,29 @@
     if (tab === 'home') {
       const rep = reportDay(), lastRun = advCfg('lastRun', 0), ql = questList(save), on = advCfg('quest', null);
       const offN = SET.filter((r) => !r[5] && !setOn(r[0])).length;
-      html += pane('home', (anyAuto() ? '' : `<div class="card empty">${ic('sparkles')}<div><b>Nothing runs on its own yet</b><div class="muted">Pick what the optimizer should do in Automation.</div><div class="acts" style="margin-top:6px"><button class="b pri sm" data-goto="auto">${ic('sliders')}Open Automation</button></div></div></div>`)
+      const curPreset = lsGet(PRESET_KEY, ''), pObj = PRESETS[curPreset];
+      const assistOn = isAssistantMode(), apvOn = isApprovalRequired();
+      const presetCard = `<div class="card"><div class="ch"><b>Presets de objetivo</b><span>${pObj ? esc(pObj.label) : 'Personalizado'}</span></div>`
+        + `<div class="seg">${['rush', 'farm', 'boss'].map((id) => `<button data-preset="${id}" class="${curPreset === id ? 'on' : ''}" aria-pressed="${curPreset === id}">${esc(PRESETS[id].label)}</button>`).join('')}</div>`
+        + `<div class="muted small" style="margin-top:5px">${esc(pObj ? pObj.desc : 'Escolha um preset para aplicar pesos e foco em 1 clique.')}</div></div>`;
+      const modeCard = `<div class="card${assistOn ? ' assist' : ''}"><div class="ch"><b>Segurança & Controle</b><span>${assistOn ? 'Somente leitura' : apvOn ? 'Aprovação obrigatória' : 'Execução direta'}</span></div>`
+        + `<div class="sfo-opts">`
+        + `<label class="sw"><div><b>Modo Assistente (apenas sugerir)</b><span>Bloqueia todo envio ao jogo; apenas calcula e mostra recomendações.</span></div><input type="checkbox" class="tg" data-opt="assistant"${assistOn ? ' checked' : ''}></label>`
+        + `<label class="sw"><div><b>Pré-visualizar antes de agir automaticamente</b><span>Coloca lotes automáticos na fila abaixo para você aprovar antes.</span></div><input type="checkbox" class="tg" data-opt="approval"${apvOn ? ' checked' : ''}></label>`
+        + `</div><div class="acts" style="margin-top:6px"><button class="b sm" data-act="preview">${ic('list')}Pré-visualizar ações</button></div></div>`;
+      const apvCard = APPROVAL_QUEUE.length ? `<div class="card apv"><div class="ch"><b>Fila de Aprovação (${APPROVAL_QUEUE.length})</b><span>Revise antes de executar</span></div>`
+        + APPROVAL_QUEUE.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
+          + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `Custo: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `Ganho est.: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
+          + (q.details && q.details.length ? `<div class="d">${q.details.map(esc).join('<br>')}</div>` : '')
+          + `</div></div>`).join('')
+        + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${assistOn ? ' disabled title="Desative o Modo Assistente para executar"' : ''}>Aprovar e Executar</button>`
+        + `<button class="b sm" data-act="apv-sel"${assistOn ? ' disabled title="Desative o Modo Assistente para executar"' : ''}>Executar só o selecionado</button>`
+        + `<button class="b sm" data-act="apv-cancel">Cancelar / Pular desta vez</button></div></div>` : '';
+      const assistCard = assistOn && ASSIST_LOG.length ? `<div class="card assist"><div class="ch"><b>Sugestões do Assistente (${ASSIST_LOG.length})</b><button class="b sm" data-act="assist-clear">Limpar</button></div>`
+        + ASSIST_LOG.slice(0, 6).map((a) => `<div class="d" style="padding:3px 0;border-top:1px solid #ffffff12"><b style="color:#7fd8ff">${esc(a.ts)} · ${esc(a.category)}</b> — ${esc(a.title)}${a.count > 1 ? ` (×${a.count})` : ''}${a.cost || a.gainTxt ? `<div class="muted">${esc([a.cost, a.gainTxt].filter(Boolean).join(' · '))}</div>` : ''}</div>`).join('')
+        + `</div>` : '';
+      html += pane('home', presetCard + modeCard + apvCard + assistCard
+        + (anyAuto() ? '' : `<div class="card empty">${ic('sparkles')}<div><b>Nothing runs on its own yet</b><div class="muted">Pick what the optimizer should do in Automation.</div><div class="acts" style="margin-top:6px"><button class="b pri sm" data-goto="auto">${ic('sliders')}Open Automation</button></div></div></div>`)
         + `<div class="card"><div class="ch"><b>Improve now</b><span>${lastRun ? 'last check ' + ago(lastRun) : 'not checked yet'}</span></div>`
         + `<div class="acts"><button class="b pri" data-act="all" title="Gear, free points, refine, ★ and reforge, only where the team gets stronger. Keeps ${CFG.forgeReserve.toLocaleString('en-US')} gold in reserve.">${ic('hammer')}Improve gear</button>`
         + `<button class="b" data-act="adv" title="Runs every automation that is on, right now (2–8 min)">${ic('play')}Check now</button>`
@@ -3754,9 +4032,31 @@
     act('users', () => { USERS = null; render(); cloudUsers().then((u) => { USERS = u; USERS_ERR = ''; }, (e) => { USERS_ERR = e.message; }).then(() => render()); });
     act('all', doAll); act('cl', doClean); act('adv', () => advisorCycle(true)); act('undo', doUndo);
     act('pt', doPartyPlan); act('sl', doSellPlan);
+    act('preview', () => previewPendingActions());
+    act('apv-all', () => runApprovalBatch(false));
+    act('apv-sel', () => runApprovalBatch(true));
+    act('apv-cancel', () => cancelApprovalQueue());
+    act('assist-clear', () => { ASSIST_LOG.length = 0; render(); });
+    box.querySelectorAll('[data-preset]').forEach((b) => { b.onclick = () => applyPreset(b.dataset.preset, false); });
+    box.querySelectorAll('input[data-opt]').forEach((el) => el.addEventListener('change', () => {
+      if (el.dataset.opt === 'assistant') {
+        lsSet(ASSISTANT_KEY, el.checked);
+        setBtn(); render();
+        setStatus(el.checked ? 'Modo Assistente ativado (somente leitura): nenhum comando será enviado.' : 'Modo Assistente desativado.');
+      } else if (el.dataset.opt === 'approval') {
+        lsSet(APPROVAL_KEY, el.checked);
+        setBtn(); render();
+        setStatus(el.checked ? 'Aprovação obrigatória ativada antes de ações automáticas.' : 'Execução automática direta ativada.');
+      }
+    }));
+    box.querySelectorAll('input[data-apv-chk]').forEach((el) => el.addEventListener('change', () => {
+      const q = APPROVAL_QUEUE.find((x) => x.id === el.dataset.apvChk);
+      if (q) q.selected = el.checked;
+    }));
     act('bm', async () => {
       if (BUSY) return;
       BUSY = true;
+    BUSY = true;
       try {
         setStatus('Opening Mara to download the listings…');
         try { await bmPeek(); } catch (e) { /* uses the last list */ }
@@ -3821,6 +4121,7 @@
       const epics = p.junk.filter((j) => j.r >= 2).length;
       if (!(await askOk(`Clear ${p.junk.length} item(s) that can never help the team? ${sell ? 'They are sold for gold (you have plenty of Dust)' : `They are dismantled into ~${p.dust} Tempering Dust (Dust is short)`}${epics ? `; ${epics} Epic+ are transmuted for Ascension Stones in town or at the Camp` : ''}. Keeps ${p.kept}: anything the optimizer would use, possible upgrades, ★ copies, refine-transfer sources and locked items. This can't be undone.\n\nE.g.: ${ex}`))) return;
       BUSY = true;
+    BUSY = true;
       const r = await runClean(setStatus);
       PLAN = null; FORGE = null; render();
       setStatus(cleanMsg(r)); if (r.done) { forgeLogAdd(cleanMsg(r)); notify(cleanMsg(r)); closeBox(); }
@@ -3845,6 +4146,7 @@
     const sig = sigOf(s);
     if (sig === LAST_SIG) return; // nothing changed since the last check
     BUSY = true;
+    BUSY = true;
     try {
       await loadGame(() => {});
       const plan = runOptimize();
@@ -3854,21 +4156,44 @@
         plan.changes = j.changes;
       }
       if (plan.changes.length && plan.gain >= CFG.autoMinGain) {
-        setBtn('applying…');
-        const skipped = await apply(plan, () => {});
-        log('auto applied', plan.changes.length, 'swap(s)', skipped.length ? skipped : '');
-        setBtn();
-        if (box.style.display !== 'none') { PLAN = null; render(); setStatus(`Auto: ${plan.changes.length} swap(s) applied.`); }
-        notify(`${plan.changes.length} gear swap(s) (+${((Math.exp(plan.gain) - 1) * 100).toFixed(1)}%).`);
+        const hs = (liveSave() || {}).heroes || [];
+        const details = plan.changes.map((c) => `${(hs[c.hero] || {}).name || ('Herói #' + (c.hero + 1))} (${SLOT_NAME[c.slot] || c.slot}): ${stripTags(itemName(c.from))} → ${stripTags(itemName(c.to))}`);
+        const gainTxt = `+${((Math.exp(plan.gain) - 1) * 100).toFixed(1)}%`;
+        if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+          queueApprovalItem({
+            category: 'gear',
+            categoryLabel: 'Equipamento',
+            title: `${plan.changes.length} troca(s) de gear`,
+            details,
+            cost: '0 ouro',
+            gainTxt,
+            execute: async () => {
+              const skipped = await apply(plan, setStatus);
+              LAST_SIG = sigOf(liveSave());
+              return `Gear: ${plan.changes.length} troca(s) (${gainTxt})${skipped.length ? ' · ignoradas: ' + skipped.length : ''}`;
+            },
+          });
+        } else {
+          setBtn('applying…');
+          const skipped = await apply(plan, () => {});
+          log('auto applied', plan.changes.length, 'swap(s)', skipped.length ? skipped : '');
+          setBtn();
+          if (box.style.display !== 'none') { PLAN = null; render(); setStatus(`Auto: ${plan.changes.length} swap(s) applied.`); }
+          notify(`${plan.changes.length} gear swap(s) (${gainTxt}).`);
+        }
       }
       // free points cost nothing: auto mode always assigns them (reset only via the button)
       const sp = runOptimize();
       if ((sp.skills || []).some((k) => k.freePlan)) {
-        const sk = await applyFreeSkills(sp, () => {});
-        log('auto assigned skill points', sk.length ? sk : '');
-        notify('skill points assigned.');
+        if (isAssistantMode()) {
+          recordAssistantSuggestion('Skills', 'Atribuir pontos de skill grátis', [], '0 ouro', '');
+        } else if (!isApprovalRequired() || APPROVAL_RUNNING) {
+          const sk = await applyFreeSkills(sp, () => {});
+          log('auto assigned skill points', sk.length ? sk : '');
+          notify('skill points assigned.');
+        }
       }
-      LAST_SIG = sigOf(liveSave());
+      if (!isAssistantMode() && (!isApprovalRequired() || APPROVAL_RUNNING)) LAST_SIG = sigOf(liveSave());
     } catch (e) {
       console.error('[Optimizer] auto', e);
       setBtn('error: ' + e.message.slice(0, 40));
@@ -3910,12 +4235,20 @@
       const s = liveSave();
       if (!manual && !BUSY && lsGet(LS.autoClean, true) && bagCap(s) - s.bag.length < CFG.bmBagLow) {
         BUSY = true;
+    BUSY = true;
         try {
           const cr = await runClean(doing, Infinity, true);
           if (cr.done) { const t = cleanMsg(cr) + ' (during the dungeon run)'; forgeLogAdd(t); log('automatic forge', t); }
         } catch (e) { log('bag in a dungeon', e); }
         finally { BUSY = false; }
       }
+      return;
+    }
+    if (isAssistantMode() || (!manual && isApprovalRequired() && !APPROVAL_RUNNING)) {
+      BUSY = true;
+      try {
+        await queueImprovePreview(manual ? setStatus : () => {});
+      } finally { BUSY = false; }
       return;
     }
     BUSY = true;
@@ -3989,6 +4322,107 @@
       BUSY = false;
     }
   }
+  async function queueImprovePreview(say) {
+    const sv = liveSave();
+    if (!sv) return 0;
+    const roles = loadRoles(), focus = lsGet(LS.focus, 'caca');
+    let added = 0;
+    try {
+      const plan = runOptimize();
+      if (plan && plan.changes && plan.changes.length && plan.gain >= CFG.autoMinGain) {
+        const hs = sv.heroes || [];
+        const details = plan.changes.map((c) => `${(hs[c.hero] || {}).name || ('Herói #' + (c.hero + 1))} (${SLOT_NAME[c.slot] || c.slot}): ${stripTags(itemName(c.from))} → ${stripTags(itemName(c.to))}`);
+        const gainTxt = `+${((Math.exp(plan.gain) - 1) * 100).toFixed(1)}%`;
+        if (queueApprovalItem({
+          category: 'gear', categoryLabel: 'Equipamento',
+          title: `${plan.changes.length} troca(s) de gear`,
+          details, cost: '0 ouro', gainTxt,
+          execute: async () => {
+            const sk = await apply(plan, setStatus);
+            LAST_SIG = sigOf(liveSave());
+            return `Gear: ${plan.changes.length} troca(s) (${gainTxt})${sk.length ? ' · ignoradas: ' + sk.length : ''}`;
+          },
+        })) added++;
+      }
+    } catch (e) { log('preview gear', e); }
+    try {
+      const tr = (await planTransfer(sv, roles, focus)).best;
+      if (tr) {
+        const gainTxt = `+${((Math.exp(tr.gain) - 1) * 100).toFixed(1)}%`;
+        const det = `${tr.from ? stripTags(itemName(tr.from)) : 'item'} → ${tr.to ? stripTags(itemName(tr.to)) : 'item'}`;
+        if (queueApprovalItem({
+          category: 'transfer', categoryLabel: 'Transferência',
+          title: 'Transferir refino/★',
+          details: [det], cost: '0 ouro', gainTxt,
+          execute: async () => { const r = await runTransfer(setStatus); return `Transfer: ${r.done.length} feita(s)`; },
+        })) added++;
+      }
+    } catch (e) { log('preview transfer', e); }
+    try {
+      const fp = planForge(sv, roles, focus);
+      if (fp && (fp.acts.length || fp.swaps.length) && fp.gain >= CFG.forgeAutoMinGain) {
+        const gainTxt = `+${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`;
+        const costParts = [];
+        if (fp.spend && fp.spend.gold) costParts.push(`${fmtGold(fp.spend.gold)} ouro`);
+        if (fp.spend && fp.spend.ore) costParts.push(`${fp.spend.ore} minério`);
+        if (fp.spend && fp.spend.gems) costParts.push(`${fp.spend.gems} gemas`);
+        const details = [
+          ...fp.swaps.map((x) => `Troca: ${stripTags(x.label || x.name || x.uid || 'item')}`),
+          ...fp.acts.map((a) => `${a.kind || a.type || 'Ação'}: ${stripTags(a.hero || '')} ${stripTags(a.name || a.slot || '')}`),
+        ];
+        if (queueApprovalItem({
+          category: 'forge', categoryLabel: 'Forja / Refino / ★',
+          title: `${fp.swaps.length + fp.acts.length} ação(ões) na forja`,
+          details, cost: costParts.join(' · ') || 'recursos locais', gainTxt,
+          execute: async () => { const r = await runForge(fp, setStatus); return `Forja: ${forgeDone(r.done)} (${gainTxt})`; },
+        })) added++;
+      }
+    } catch (e) { log('preview forge', e); }
+    try {
+      const rf = reforgeNext(sv, focus);
+      if (rf) {
+        const cost = `${fmtGold(rf.cost.gold)} ouro · ${rf.cost.dust} Dust`;
+        const gainTxt = `~+${((Math.exp(rf.exp) - 1) * 100).toFixed(2)}%`;
+        if (queueApprovalItem({
+          category: 'reforge', categoryLabel: 'Reforge',
+          title: `Reforge em ${rf.hero}: ${rf.name}`,
+          details: [`Intervalo de roll: ${rf.range[0]}–${rf.range[1]}`],
+          cost, gainTxt,
+          execute: async () => reforgeMsg(await runReforge(setStatus, focus)),
+        })) added++;
+      }
+    } catch (e) { log('preview reforge', e); }
+    try {
+      if (lsGet(LS.autoClean, true)) {
+        const cp = planClean(sv, roles);
+        if (cp && cp.junk && cp.junk.length) {
+          const sell = ((sv.materials || {}).po_de_forja || 0) >= CFG.cleanSellDust;
+          if (queueApprovalItem({
+            category: 'clean', categoryLabel: 'Limpeza de Mochila',
+            title: `${cp.junk.length} item(ns) para ${sell ? 'vender' : 'desmontar'}`,
+            details: cp.junk.slice(0, 6).map((j) => stripTags(j.name || j.uid)),
+            cost: `${cp.kept || 0} item(ns) mantido(s)`, gainTxt: sell ? 'ouro' : 'Dust/pedras',
+            execute: async () => cleanMsg(await runClean(setStatus, CFG.cleanMaxPerRun)),
+          })) added++;
+        }
+      }
+    } catch (e) { log('preview clean', e); }
+    if (say && added) say(`${added} categoria(s) adicionada(s) para revisão.`);
+    return added;
+  }
+  async function previewPendingActions() {
+    if (BUSY) return;
+    BUSY = true;
+    try {
+      await loadGame(setStatus);
+      setStatus('Calculando pré-visualização (somente leitura)…');
+      const added = await queueImprovePreview(setStatus);
+      if (!added) setStatus('Nenhuma ação pendente recomendada neste momento.');
+      if (box && box.style.display !== 'none') render();
+    } catch (e) {
+      setStatus('Erro ao pré-visualizar: ' + (e && e.message ? e.message : String(e)));
+    } finally { BUSY = false; }
+  }
   async function doAll() { if (!BUSY) await improveAll({ manual: true }); }
   (async () => {
     for (let i = 0; i < 120 && !liveSave(); i++) await sleep(1000); // wait for the game to connect
@@ -4018,6 +4452,7 @@
       whenFree('bag', async () => {
         const s2 = liveSave(); if (!s2 || bagCap(s2) - s2.bag.length >= CFG.bmBagLow) return;
         BUSY = true;
+    BUSY = true;
         try { const cr = await runClean(doing, Infinity, !!s2.dungeon); if (cr.done || cr.errs.length) { const t = cleanMsg(cr) + ' (the bag was nearly full)'; forgeLogAdd(t); log('bag watch', t); } }
         catch (e) { log('bag watch', e); } finally { BUSY = false; doing(''); }
       });
@@ -4658,6 +5093,7 @@
   async function doPartyPlan() {
     if (BUSY) return;
     BUSY = true;
+    BUSY = true;
     const out = box.querySelector('.partyres');
     try {
       const save = clone(liveSave());
@@ -4727,6 +5163,7 @@
     const warn = (f.sims.length ? `\n\n${f.sims.map((s) => `${s.name} is level ${s.from}`).join(', ')}: the party will be weaker until they level up (the plan assumed level ${PARTY.level}).` : '')
       + (f.invest && f.invest.length ? `\n\nThe plan also assumed ${f.invest.map((x) => `${x.item} at +${x.refine}`).join(', ')}; that refining is not done by this button.` : '');
     if (!(await askOk(`Swap ${swaps}? The outgoing heroes' gear goes to the bag, their pets move to the new heroes, then gear is re-fitted.${warn}`))) return;
+    BUSY = true;
     BUSY = true;
     try {
       undoSnap('party change'); await applyParty(f, setStatus);
@@ -4975,11 +5412,30 @@
           continue;
         }
         const souls = o.currency === 'souls';
+        const cost = `${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'}`;
+        if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+          queueApprovalItem({
+            category: 'market_frag', categoryLabel: 'Mercado (Fragmento)',
+            title: `Comprar fragmento de ${h.name} (${fname})`,
+            details: [`Preço: ${cost}`],
+            cost, gainTxt: 'Habilita Trial de evolução',
+            execute: async () => {
+              const p2 = {};
+              if (!(await bmPlace(p2))) throw new Error('não foi possível acessar a cidade/acampamento');
+              try {
+                const rr = await gameSend({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
+                if (rr && rr.error) throw new Error(gameMsg(rr.error));
+                if (souls) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); }
+                return `Fragmento comprado: ${h.name} (${cost})`;
+              } finally { await bmPlaceDone(p2); }
+            },
+          });
+          continue;
+        }
         if (!(await bmPlace(pl))) break; // in a dungeon (or the Camp/town out of reach): the next scan tries again
         const r = await gameSend({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
         if (souls && !(r && r.error)) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); } // counts toward "Spent today"
-        const cost = `${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'}`;
         const msg = r && r.error ? `Market: couldn't buy ${h.name}'s fragment (${gameMsg(r.error)})`
           : `Market: bought ${h.name}'s class fragment (${fname}) for ${cost}: evolution Trial on the next pass`;
         forgeLogAdd(msg); doing(msg); if (!(r && r.error)) notify(msg);
@@ -5010,6 +5466,7 @@
       const slotsTaken = new Set();
       const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {}), soulsDay = sd.day === day ? sd.n || 0 : 0;
       let soulsLeft = Math.min(soulsFree(), Math.max(0, soulsBudget() - soulsDay)); // save.cash = Souls, less what the game holds
+      const queuedBuys = [];
       for (const x of ranked) {
         const o = x.o, souls = o.currency === 'souls';
         if (!o.marketId || o.mine || (o.currency !== 'gold' && !souls)) continue;
@@ -5017,6 +5474,12 @@
         if (souls && (o.price > soulsLeft || o.price > upSoulsMax())) continue; // Souls: within what's left of the day's budget, the Souls the game lets you spend, and the per-upgrade cap
         const need = (souls ? 0 : o.price) + (x.forge ? x.forge.gold || 0 : 0); // gold this buy takes (price and its forge)
         if (need > budget || (!(x.forge && x.forge.copy) && x.gain < bmMinGain(souls)) || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain (any for a ★ copy), one per slot
+        if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+          budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
+          if (souls) soulsLeft -= o.price;
+          queuedBuys.push(x);
+          continue;
+        }
         if (!(await bmPlace(pl))) break; // in a dungeon (or the Camp/town out of reach): the next scan tries again
         budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
         const r = await gameSend({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
@@ -5027,6 +5490,34 @@
           : `Market: bought ${itemName(o.item).replace(/<[^>]+>/g, '')} for ${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'} → ${x.hero} (+${(x.gain * 100).toFixed(1)}%)`;
         forgeLogAdd(msg); setStatus(msg);
         if (!(r && r.error)) { PLAN = null; LAST_SIG = ''; } // the gear optimizer equips it on its next pass
+      }
+      if (queuedBuys.length) {
+        let gSum = 0, sSum = 0;
+        for (const qx of queuedBuys) { if (qx.o.currency === 'souls') sSum += qx.o.price; else gSum += qx.o.price; }
+        const costTxt = [gSum ? `${fmtGold(gSum)} ouro` : '', sSum ? `${fmtGold(sSum)} Souls` : ''].filter(Boolean).join(' + ');
+        const details = queuedBuys.map((qx) => `${stripTags(itemName(qx.o.item))} → ${qx.hero} (${fmtGold(qx.o.price)} ${qx.o.currency === 'souls' ? 'Souls' : 'ouro'}, +${(qx.gain * 100).toFixed(1)}%)`);
+        queueApprovalItem({
+          category: 'market_buy', categoryLabel: 'Mercado (Compra)',
+          title: `Comprar ${queuedBuys.length} upgrade(s) na Mara`,
+          details, cost: costTxt || '0', gainTxt: `até +${(Math.max(...queuedBuys.map((q) => q.gain)) * 100).toFixed(1)}%`,
+          execute: async () => {
+            const p2 = {};
+            let bought = 0;
+            try {
+              if (!(await bmPlace(p2))) throw new Error('não foi possível acessar a cidade/acampamento');
+              for (const qx of queuedBuys) {
+                const oo = qx.o, sls = oo.currency === 'souls';
+                const rr = await gameSend({ type: 'bmBuy', offer: { price: oo.price, currency: oo.currency, marketId: oo.marketId } });
+                if (!(rr && rr.error)) {
+                  bought++;
+                  if (sls) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + oo.price }); }
+                }
+              }
+            } finally { await bmPlaceDone(p2); }
+            PLAN = null; LAST_SIG = '';
+            return `Mercado: ${bought}/${queuedBuys.length} compra(s) concluída(s)`;
+          },
+        });
       }
     } finally { await bmPlaceDone(pl); BM_BUYING = false; }
   }
@@ -5165,6 +5656,7 @@
   async function doSellPlan() {
     if (BUSY) return;
     BUSY = true;
+    BUSY = true;
     try {
       SELL = await sellPlan(setStatus); renderSell();
       setStatus(SELL.rows.length ? `${SELL.rows.length} item(s) to sell. Review it, then click List.` : 'Nothing to sell: every Rare+ item has a use.');
@@ -5202,6 +5694,7 @@
     if (!pick.length) { setStatus('No item ticked.'); return; }
     if (!SELL.free) { setStatus('No free slot at Mara: wait for a sale or remove a listing.'); return; }
     const go = pick.slice(0, SELL.free);
+    BUSY = true;
     BUSY = true;
     const S = store(), done = [], errs = [];
     try {
@@ -7159,6 +7652,21 @@
     lsSet('sfo.bmFragOurs', fo.filter((f) => live.has(f.id)).slice(-30));
   }
   async function autoSell(say, extra = [], out = {}, stay = false) {
+    if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+      try {
+        const sp = await sellPlan(say || (() => {}), extra, true);
+        if (sp && sp.rows && sp.rows.length) {
+          queueApprovalItem({
+            category: 'market_sell', categoryLabel: 'Mercado (Venda)',
+            title: `Anunciar ${sp.rows.length} item(ns) na Mara`,
+            details: sp.rows.slice(0, 6).map((r) => `${stripTags(itemName(r.it))} — ${fmtGold(r.price)} ${r.cur === 'souls' ? 'Souls' : 'ouro'}`),
+            cost: 'taxa Mara 10%', gainTxt: `${sp.rows.length} anúncio(s)`,
+            execute: async () => await autoSell(setStatus, extra, out, stay),
+          });
+        }
+      } catch (e) { log('preview sell', e); }
+      return '';
+    }
     if (!(await bmOpen())) return '';
     const S = store(), done = [], now = Date.now();
     const ours = new Set(lsGet('sfo.bmOurs', [])), rp = lsGet('sfo.bmReprice', {});
@@ -8457,6 +8965,7 @@
     if (!u || BUSY) return;
     if (!(await askOk(`Put back the party and gear from before "${u.what}" (${new Date(u.t).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })})? Gold already spent on the forge doesn't come back. Automatic gear swaps pause for 6 h so they don't redo it.`))) return;
     BUSY = true;
+    BUSY = true;
     try {
       const skipped = await restoreSnap(u, setStatus);
       if (CAMP_BY_US) { await leaveCamp(); CAMP_BY_US = false; }
@@ -8580,6 +9089,16 @@
   const swapText = (f) => f.inc.map((h, i) => `${f.out[i].name} → ${h.name}`).join(', ');
   /** Same as "Use this lineup", without the question: undo snapshot, swap, move pets, re-fit gear, free points. */
   async function swapLineup(f, say) {
+    if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+      queueApprovalItem({
+        category: 'party', categoryLabel: 'Party',
+        title: `Trocar lineup: ${swapText(f)}`,
+        details: [f.hunt ? `XP/h simulado: ${fmtK(f.hunt.xph)}` : ''].filter(Boolean),
+        cost: '0 ouro', gainTxt: f.gain ? `+${(f.gain * 100).toFixed(1)}%` : 'lineup mais forte',
+        execute: async () => { await swapLineup(f, setStatus); return `Party alterada: ${swapText(f)}`; },
+      });
+      return;
+    }
     undoSnap('lineup change');
     await applyParty(f, say);
     await sleep(500);
@@ -9075,6 +9594,19 @@
         const dpsF = ([k, f]) => k === 'hero' && isDps(s2.heroes.find((h) => h.uid === f.uid) || (s2.roster || []).find((h) => h.uid === f.uid));
         const cand = benefitOrder([...GROW.heroes.map((f) => ['hero', f]), ...GROW.pets.map((f) => ['pet', f])].filter(([k, f]) => fuseWorth(f, s2) && !(k === 'hero' && immHold(s2, f.rarity) && !f.protect)), (x) => x[1].ev, dpsF)[0];
         if (!cand) break;
+        if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
+          const [fk, ff] = cand;
+          const costTxt = [ff.cost ? `${fmtGold(ff.cost)} ouro` : '', ff.protect ? `${(ff.rarity || 0) + 1} Bond Rune(s)` : ''].filter(Boolean).join(' · ') || 'sem custo';
+          const partners = (ff.partners || []).map((p) => p.name || p.uid).join(', ');
+          queueApprovalItem({
+            category: 'fusion', categoryLabel: 'Fusão',
+            title: `Fundir ${fk === 'pet' ? 'pet' : 'herói'} ${ff.name || ff.uid}`,
+            details: [partners ? `Parceiros: ${partners}` : ''].filter(Boolean),
+            cost: costTxt, gainTxt: ff.ev ? `+${(ff.ev * 100).toFixed(1)}% esperado` : '',
+            execute: async () => await doFuse(fk, ff, setStatus),
+          });
+          break;
+        }
         let ok = true;
         try { parts.push(await doFuse(cand[0], cand[1], say)); } catch (e) { parts.push('Fusion skipped: ' + gameMsg(e.message)); ok = false; }
         await waitUntil(() => liveSave() !== s2, 5); // the next plan reads the save after this fusion
@@ -9664,7 +10196,8 @@
     // game's preview only, with the last plans). After the full check's turn (3.103.30): it used to start first and
     // take the work lock, so a run that stayed at Bruna (full bag) could keep the full check (which frees the bag) out
     if (setOn('expeditions') && !BUSY && !ADV_RUNNING && !PUSH_BUSY && expDue(s)) {
-      BUSY = true; window.__sfoWork = true;
+      BUSY = true;
+    BUSY = true; window.__sfoWork = true;
       const parts = [];
       expRun(parts, () => {}).catch((e) => log('expeditions', e)).finally(() => { BUSY = false; window.__sfoWork = false; parts.forEach((p) => forgeLogAdd(p)); });
       return;

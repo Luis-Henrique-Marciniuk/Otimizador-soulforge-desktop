@@ -14,6 +14,7 @@ namespace SoulForgeDesktop
     {
         public bool Success { get; set; }
         public bool Updated { get; set; }
+        public bool UpdateAvailable { get; set; }
         public string Message { get; set; }
         public string RemoteVersion { get; set; }
         public string RemoteOptimizerVersion { get; set; }
@@ -43,22 +44,38 @@ namespace SoulForgeDesktop
             return client;
         }
 
-        public static Task<UpdateResult> CheckAndUpdateAsync()
+        public static Task<UpdateResult> CheckAvailableAsync()
         {
-            return CheckAndUpdateAsync(AppDomain.CurrentDomain.BaseDirectory);
+            return CheckAvailableAsync(AppDomain.CurrentDomain.BaseDirectory);
         }
 
-        public static async Task<UpdateResult> CheckAndUpdateAsync(string appDir)
+        private sealed class ManifestFetchResult
         {
+            public UpdateResult Error;
+            public string Repo;
+            public string RemoteVersion;
+            public string RemoteOptimizerVersion;
+            public string ScriptUrl;
+            public string RemoteSha256;
+            public string LocalPath;
+            public string LocalSha256;
+        }
+
+        private static async Task<ManifestFetchResult> FetchAndValidateManifestAsync(string appDir)
+        {
+            ManifestFetchResult res = new ManifestFetchResult();
+
             if (string.IsNullOrEmpty(appDir) || !Directory.Exists(appDir))
             {
-                return Fail("Diretório do aplicativo inválido.");
+                res.Error = Fail("Diretório do aplicativo inválido.");
+                return res;
             }
 
             string sourcePath = Path.Combine(appDir, UpdateSourceFileName);
             if (!File.Exists(sourcePath))
             {
-                return Fail("Arquivo update-source.txt não encontrado em: " + sourcePath);
+                res.Error = Fail("Arquivo update-source.txt não encontrado em: " + sourcePath);
+                return res;
             }
 
             string repo;
@@ -68,12 +85,14 @@ namespace SoulForgeDesktop
             }
             catch (Exception ex)
             {
-                return Fail("Não foi possível ler update-source.txt: " + ex.Message);
+                res.Error = Fail("Não foi possível ler update-source.txt: " + ex.Message);
+                return res;
             }
 
             if (!RepoSlugRegex.IsMatch(repo))
             {
-                return Fail("Formato inválido em update-source.txt. Esperado: owner/repo.");
+                res.Error = Fail("Formato inválido em update-source.txt. Esperado: owner/repo.");
+                return res;
             }
 
             string manifestUrl = string.Format(
@@ -87,7 +106,8 @@ namespace SoulForgeDesktop
             }
             catch (Exception ex)
             {
-                return Fail("Falha ao baixar manifest.json:\r\n" + manifestUrl + "\r\n\r\n" + ex.Message);
+                res.Error = Fail("Falha ao baixar manifest.json:\r\n" + manifestUrl + "\r\n\r\n" + ex.Message);
+                return res;
             }
 
             string remoteVersion;
@@ -98,11 +118,76 @@ namespace SoulForgeDesktop
 
             if (!TryParseManifest(manifestJson, repo, out remoteVersion, out remoteOptVersion, out scriptUrl, out remoteSha, out parseError))
             {
-                return Fail("manifest.json inválido: " + parseError);
+                res.Error = Fail("manifest.json inválido: " + parseError);
+                return res;
             }
 
             string localPath = Path.Combine(appDir, ScriptFileName);
             string localSha = File.Exists(localPath) ? ComputeSha256(localPath) : string.Empty;
+
+            res.Repo = repo;
+            res.RemoteVersion = remoteVersion;
+            res.RemoteOptimizerVersion = remoteOptVersion;
+            res.ScriptUrl = scriptUrl;
+            res.RemoteSha256 = remoteSha;
+            res.LocalPath = localPath;
+            res.LocalSha256 = localSha;
+            return res;
+        }
+
+        public static async Task<UpdateResult> CheckAvailableAsync(string appDir)
+        {
+            ManifestFetchResult fetch = await FetchAndValidateManifestAsync(appDir).ConfigureAwait(false);
+            if (fetch.Error != null)
+            {
+                return fetch.Error;
+            }
+
+            bool available = string.IsNullOrEmpty(fetch.LocalSha256) ||
+                             !string.Equals(fetch.LocalSha256, fetch.RemoteSha256, StringComparison.OrdinalIgnoreCase);
+
+            return new UpdateResult
+            {
+                Success = true,
+                Updated = false,
+                UpdateAvailable = available,
+                RemoteVersion = fetch.RemoteVersion,
+                RemoteOptimizerVersion = fetch.RemoteOptimizerVersion,
+                LocalSha256 = fetch.LocalSha256,
+                RemoteSha256 = fetch.RemoteSha256,
+                Message = available
+                    ? string.Format(
+                        "Atualização disponível!\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nNovo SHA-256: {2}",
+                        string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion,
+                        string.IsNullOrEmpty(fetch.RemoteOptimizerVersion) ? "(não informada)" : fetch.RemoteOptimizerVersion,
+                        fetch.RemoteSha256)
+                    : string.Format(
+                        "Você já está na versão mais recente.\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nSHA-256: {2}",
+                        string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion,
+                        string.IsNullOrEmpty(fetch.RemoteOptimizerVersion) ? "(não informada)" : fetch.RemoteOptimizerVersion,
+                        fetch.LocalSha256)
+            };
+        }
+
+        public static Task<UpdateResult> CheckAndUpdateAsync()
+        {
+            return CheckAndUpdateAsync(AppDomain.CurrentDomain.BaseDirectory);
+        }
+
+        public static async Task<UpdateResult> CheckAndUpdateAsync(string appDir)
+        {
+            ManifestFetchResult fetch = await FetchAndValidateManifestAsync(appDir).ConfigureAwait(false);
+            if (fetch.Error != null)
+            {
+                return fetch.Error;
+            }
+
+            string remoteVersion = fetch.RemoteVersion;
+            string remoteOptVersion = fetch.RemoteOptimizerVersion;
+            string scriptUrl = fetch.ScriptUrl;
+            string remoteSha = fetch.RemoteSha256;
+            string localPath = fetch.LocalPath;
+            string localSha = fetch.LocalSha256;
 
             if (!string.IsNullOrEmpty(localSha) &&
                 string.Equals(localSha, remoteSha, StringComparison.OrdinalIgnoreCase))
@@ -111,6 +196,7 @@ namespace SoulForgeDesktop
                 {
                     Success = true,
                     Updated = false,
+                    UpdateAvailable = false,
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
                     LocalSha256 = localSha,
