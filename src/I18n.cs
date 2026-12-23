@@ -1,0 +1,268 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace SoulForgeDesktop
+{
+    public static class I18n
+    {
+        public const string LangPtBr = "pt-BR";
+        public const string LangEn = "en";
+
+        private static readonly Dictionary<string, string> PtBr = BuildPtBr();
+        private static readonly Dictionary<string, string> En = BuildEn();
+
+        public static string Normalize(string lang)
+        {
+            if (!string.IsNullOrEmpty(lang) && lang.Trim().StartsWith("en", StringComparison.OrdinalIgnoreCase))
+            {
+                return LangEn;
+            }
+            return LangPtBr;
+        }
+
+        public static bool IsEnglish(string lang)
+        {
+            return string.Equals(Normalize(lang), LangEn, StringComparison.Ordinal);
+        }
+
+        public static string GetLangFilePath(string profile)
+        {
+            return Path.Combine(ProfileManager.GetProfileDataDir(profile), "lang.txt");
+        }
+
+        public static string LoadProfileLang(string profile)
+        {
+            try
+            {
+                string path = GetLangFilePath(profile);
+                if (!File.Exists(path))
+                {
+                    return LangPtBr;
+                }
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                return Normalize(raw);
+            }
+            catch
+            {
+                return LangPtBr;
+            }
+        }
+
+        public static string SaveProfileLang(string profile, string lang)
+        {
+            string normalized = Normalize(lang);
+            try
+            {
+                string dir = ProfileManager.GetProfileDataDir(profile);
+                if (!Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                File.WriteAllText(GetLangFilePath(profile), normalized, new UTF8Encoding(false));
+            }
+            catch
+            {
+                // Ignora falha ao persistir preferência de idioma
+            }
+            return normalized;
+        }
+
+        public static string T(string lang, string key)
+        {
+            Dictionary<string, string> table = IsEnglish(lang) ? En : PtBr;
+            string value;
+            if (table.TryGetValue(key, out value))
+            {
+                return value;
+            }
+            if (PtBr.TryGetValue(key, out value))
+            {
+                return value;
+            }
+            return key;
+        }
+
+        public static string Format(string lang, string key, params object[] args)
+        {
+            return string.Format(T(lang, key), args);
+        }
+
+        private static Dictionary<string, string> BuildPtBr()
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal);
+            d["btn.accounts"] = "Contas";
+            d["tip.accounts"] = "Abrir, alternar ou gerenciar várias contas (em abas ou janelas separadas)";
+            d["tip.profile"] = "Conta ativa nesta aba. Clique para gerenciar contas.";
+            d["btn.reload"] = "Recarregar";
+            d["tip.reload"] = "Recarrega o jogo e o script do Optimizer nesta aba";
+            d["btn.update"] = "Atualizar";
+            d["tip.update"] = "Procura uma nova versão oficial do Optimizer no GitHub";
+            d["btn.revalidate"] = "Revalidar SHA-256";
+            d["tip.revalidate"] = "Conferir integridade do script (avançado)";
+            d["btn.autoupdate.on"] = "✓ Auto-Update: ON";
+            d["btn.autoupdate.off"] = "✕ Auto-Update: OFF";
+            d["tip.autoupdate"] = "Baixa e aplica automaticamente novas versões mais recentes";
+            d["btn.lang"] = "🌐 PT-BR";
+            d["tip.lang"] = "Alternar idioma entre PT-BR e EN";
+            d["btn.folder"] = "Pasta";
+            d["tip.folder"] = "Abre a pasta local do aplicativo";
+            d["btn.exit"] = "Sair";
+            d["tip.exit"] = "Fecha o aplicativo completamente";
+            d["badge.assistant.on"] = "Assistente: ON";
+            d["badge.assistant.off"] = "Assistente: OFF";
+            d["badge.pending.zero"] = "Fila: 0";
+            d["badge.pending.n"] = "Fila: {0} pendente(s)";
+            d["tip.addtab"] = "Abrir outra conta em nova aba (+)";
+
+            d["tray.show"] = "Mostrar janela";
+            d["tray.accounts"] = "Gerenciar contas...";
+            d["tray.reload"] = "Recarregar jogo + script";
+            d["tray.update"] = "Verificar atualização";
+            d["tray.revalidate"] = "Revalidar SHA-256 da release";
+            d["tray.autoupdate.on"] = "Atualização automática: ON";
+            d["tray.autoupdate.off"] = "Atualização automática: OFF";
+            d["tray.lang"] = "Idioma: PT-BR (mudar para EN)";
+            d["tray.folder"] = "Abrir pasta";
+            d["tray.exit"] = "Sair";
+            d["tray.assistant.on"] = "Modo Assistente: ON (somente leitura)";
+            d["tray.assistant.off"] = "Modo Assistente: OFF";
+            d["tray.pending"] = "Fila de Aprovação: {0} pendente(s)";
+            d["tray.state.running"] = "Rodando";
+            d["tray.state.paused"] = "Pausado";
+            d["tray.state.assistant"] = "Assistente (read-only)";
+            d["tray.state.stopped"] = "Parada de segurança";
+            d["tray.state.update"] = "Atualização disponível";
+            d["tray.minimized.title"] = "SoulForge Desktop";
+            d["tray.minimized.body"] = "O app continua rodando na bandeja. Use 'Sair' no menu da bandeja para encerrar.";
+
+            d["acct.title"] = "Gerenciar Contas — SoulForge Desktop";
+            d["acct.info"] = "Cada conta tem login e dados isolados (pasta própria) e pode rodar em abas ou janelas:";
+            d["acct.open"] = "Aberta";
+            d["acct.closed"] = "Fechada";
+            d["acct.current"] = "(atual)";
+            d["acct.openTabs"] = "Abrir em aba(s)";
+            d["acct.openWin"] = "Nova janela";
+            d["acct.remove"] = "Remover";
+            d["acct.newLabel"] = "Nova conta (ex.: alt1, conta2, farm):";
+            d["acct.addOpen"] = "Adicionar && Abrir";
+            d["acct.pickOne"] = "Marque ou selecione pelo menos uma conta.";
+            d["acct.noRemoveDefault"] = "O perfil 'default' não pode ser removido.";
+            d["acct.alreadyOtherWin"] = "A conta '{0}' já está aberta em outra janela. Ela foi colocada em foco.";
+            d["acct.quickTitle"] = "Nova aba de conta";
+            d["acct.quickPrompt"] = "Escolha uma conta salva ou digite um nome novo:";
+            d["acct.openBtn"] = "Abrir aba";
+            d["acct.cancelBtn"] = "Cancelar";
+
+            d["msg.updateTitle"] = "SoulForge Desktop - Atualização";
+            d["msg.shaTitle"] = "SoulForge Desktop - Revalidar SHA-256";
+            d["msg.reloadAfterUpd"] = "Deseja recarregar esta aba agora para usar o novo optimizer.user.js?";
+            d["msg.reloadAfterSha"] = "Deseja recarregar esta aba agora para usar o optimizer.user.js ressincronizado?";
+            d["msg.shaDiffPrompt"] = "Mesma versão (v{0}), mas o SHA-256 local difere da release publicada.\r\n\r\nLocal:  {1}\r\nRemoto: {2}\r\n\r\nDeseja baixar e ressincronizar com a release publicada agora?";
+            d["msg.shaNewerPrompt"] = "Há uma release mais nova disponível (v{0}).\r\n\r\nDeseja baixar e atualizar agora?";
+            d["msg.wv2Missing"] = "O Microsoft Edge WebView2 Runtime não foi encontrado neste PC.\r\nInstale o WebView2 Runtime para abrir o SoulForge Desktop.";
+            d["msg.scriptReloaded"] = "optimizer.user.js atualizado no disco e recarregado nas abas abertas.";
+            d["msg.autoUpdTitle"] = "Atualização automática";
+            d["msg.autoUpdOn"] = "Ativada: novas versões SemVer do optimizer.user.js serão aplicadas automaticamente.";
+            d["msg.autoUpdOff"] = "Desativada: você será apenas notificado quando houver versão SemVer mais nova.";
+            d["msg.updApplied"] = "optimizer.user.js atualizado para {0} e recarregado automaticamente.";
+            d["msg.updAvail"] = "Nova versão encontrada ({0}). Use 'Atualizar' para instalar.";
+            d["msg.pendingTitle"] = "{0} ação(ões) pronta(s) para revisar";
+            d["msg.pendingBody"] = "Abra a janela para revisar e aprovar.";
+            d["msg.safetyTitle"] = "Parada de segurança";
+            d["msg.assistTitle"] = "Sugestão do Assistente";
+            d["msg.error"] = "Erro";
+            d["msg.warning"] = "Aviso";
+            return d;
+        }
+
+        private static Dictionary<string, string> BuildEn()
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal);
+            d["btn.accounts"] = "Accounts";
+            d["tip.accounts"] = "Open, switch, or manage multiple accounts (as tabs or separate windows)";
+            d["tip.profile"] = "Active account in this tab. Click to manage accounts.";
+            d["btn.reload"] = "Reload";
+            d["tip.reload"] = "Reload the game and the Optimizer script in this tab";
+            d["btn.update"] = "Update";
+            d["tip.update"] = "Check for a newer official Optimizer release on GitHub";
+            d["btn.revalidate"] = "Revalidate SHA-256";
+            d["tip.revalidate"] = "Check script integrity (advanced)";
+            d["btn.autoupdate.on"] = "✓ Auto-Update: ON";
+            d["btn.autoupdate.off"] = "✕ Auto-Update: OFF";
+            d["tip.autoupdate"] = "Automatically download and apply newer SemVer releases";
+            d["btn.lang"] = "🌐 EN";
+            d["tip.lang"] = "Switch language between PT-BR and EN";
+            d["btn.folder"] = "Folder";
+            d["tip.folder"] = "Open the local application folder";
+            d["btn.exit"] = "Exit";
+            d["tip.exit"] = "Close the application completely";
+            d["badge.assistant.on"] = "Assistant: ON";
+            d["badge.assistant.off"] = "Assistant: OFF";
+            d["badge.pending.zero"] = "Queue: 0";
+            d["badge.pending.n"] = "Queue: {0} pending";
+            d["tip.addtab"] = "Open another account in a new tab (+)";
+
+            d["tray.show"] = "Show window";
+            d["tray.accounts"] = "Manage accounts...";
+            d["tray.reload"] = "Reload game + script";
+            d["tray.update"] = "Check for updates";
+            d["tray.revalidate"] = "Revalidate release SHA-256";
+            d["tray.autoupdate.on"] = "Auto-Update: ON";
+            d["tray.autoupdate.off"] = "Auto-Update: OFF";
+            d["tray.lang"] = "Language: EN (switch to PT-BR)";
+            d["tray.folder"] = "Open folder";
+            d["tray.exit"] = "Exit";
+            d["tray.assistant.on"] = "Assistant Mode: ON (read-only)";
+            d["tray.assistant.off"] = "Assistant Mode: OFF";
+            d["tray.pending"] = "Approval Queue: {0} pending";
+            d["tray.state.running"] = "Running";
+            d["tray.state.paused"] = "Paused";
+            d["tray.state.assistant"] = "Assistant (read-only)";
+            d["tray.state.stopped"] = "Safety stop";
+            d["tray.state.update"] = "Update available";
+            d["tray.minimized.title"] = "SoulForge Desktop";
+            d["tray.minimized.body"] = "Still running in the system tray. Use 'Exit' in the tray menu to quit.";
+
+            d["acct.title"] = "Manage Accounts — SoulForge Desktop";
+            d["acct.info"] = "Each account has isolated login/data and can run in browser tabs or windows:";
+            d["acct.open"] = "Open";
+            d["acct.closed"] = "Closed";
+            d["acct.current"] = "(current)";
+            d["acct.openTabs"] = "Open in tab(s)";
+            d["acct.openWin"] = "New window";
+            d["acct.remove"] = "Remove";
+            d["acct.newLabel"] = "New account (e.g., alt1, acc2, farm):";
+            d["acct.addOpen"] = "Add && Open";
+            d["acct.pickOne"] = "Check or select at least one account.";
+            d["acct.noRemoveDefault"] = "The 'default' profile cannot be removed.";
+            d["acct.alreadyOtherWin"] = "Account '{0}' is already open in another window. It has been brought to focus.";
+            d["acct.quickTitle"] = "New account tab";
+            d["acct.quickPrompt"] = "Pick a saved account or type a new name:";
+            d["acct.openBtn"] = "Open tab";
+            d["acct.cancelBtn"] = "Cancel";
+
+            d["msg.updateTitle"] = "SoulForge Desktop - Update";
+            d["msg.shaTitle"] = "SoulForge Desktop - Revalidate SHA-256";
+            d["msg.reloadAfterUpd"] = "Reload this tab now to use the new optimizer.user.js?";
+            d["msg.reloadAfterSha"] = "Reload this tab now to use the resynchronized optimizer.user.js?";
+            d["msg.shaDiffPrompt"] = "Same version (v{0}), but the local SHA-256 differs from the published release.\r\n\r\nLocal:  {1}\r\nRemote: {2}\r\n\r\nDownload and resynchronize with the published release now?";
+            d["msg.shaNewerPrompt"] = "A newer release is available (v{0}).\r\n\r\nDownload and update now?";
+            d["msg.wv2Missing"] = "Microsoft Edge WebView2 Runtime was not found on this PC.\r\nInstall WebView2 Runtime to run SoulForge Desktop.";
+            d["msg.scriptReloaded"] = "optimizer.user.js updated on disk and reloaded across open tabs.";
+            d["msg.autoUpdTitle"] = "Auto-Update";
+            d["msg.autoUpdOn"] = "Enabled: newer SemVer releases of optimizer.user.js will be applied automatically.";
+            d["msg.autoUpdOff"] = "Disabled: you will only be notified when a newer SemVer release is available.";
+            d["msg.updApplied"] = "optimizer.user.js updated to {0} and reloaded automatically.";
+            d["msg.updAvail"] = "New version found ({0}). Use 'Update' to install.";
+            d["msg.pendingTitle"] = "{0} action(s) ready to review";
+            d["msg.pendingBody"] = "Open the window to review and approve.";
+            d["msg.safetyTitle"] = "Safety stop";
+            d["msg.assistTitle"] = "Assistant suggestion";
+            d["msg.error"] = "Error";
+            d["msg.warning"] = "Warning";
+            return d;
+        }
+    }
+}

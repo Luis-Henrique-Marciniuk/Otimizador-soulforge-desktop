@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -15,7 +16,9 @@ namespace SoulForgeDesktop
         public bool Success { get; set; }
         public bool Updated { get; set; }
         public bool UpdateAvailable { get; set; }
+        public bool HashDiffersSameVersion { get; set; }
         public string Message { get; set; }
+        public string LocalVersion { get; set; }
         public string RemoteVersion { get; set; }
         public string RemoteOptimizerVersion { get; set; }
         public string LocalSha256 { get; set; }
@@ -24,15 +27,21 @@ namespace SoulForgeDesktop
 
     public static class Updater
     {
-        public const string AppVersion = "1.1.1";
+        public const string AppVersion = GeneratedVersion.AppVersion;
         private const string ScriptFileName = "optimizer.user.js";
         private const string UpdateSourceFileName = "update-source.txt";
+
+        private static readonly Regex LocalVersionRegex =
+            new Regex("const\\s+VERSION\\s*=\\s*'([^']+)'", RegexOptions.Compiled);
 
         private static readonly Regex RepoSlugRegex =
             new Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
 
         private static readonly Regex Sha256Regex =
             new Regex("^[0-9a-fA-F]{64}$", RegexOptions.Compiled);
+
+        private static readonly Regex SemVerRegex =
+            new Regex("^\\d+\\.\\d+\\.\\d+$", RegexOptions.Compiled);
 
         private static readonly HttpClient Http = CreateHttpClient();
 
@@ -41,6 +50,11 @@ namespace SoulForgeDesktop
             HttpClient client = new HttpClient();
             client.Timeout = TimeSpan.FromSeconds(30);
             client.DefaultRequestHeaders.UserAgent.ParseAdd("OtimizadorSoulForgeDesktop/" + AppVersion);
+            client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue
+            {
+                NoCache = true,
+                NoStore = true
+            };
             return client;
         }
 
@@ -143,38 +157,90 @@ namespace SoulForgeDesktop
                 return fetch.Error;
             }
 
-            bool available = string.IsNullOrEmpty(fetch.LocalSha256) ||
-                             !string.Equals(fetch.LocalSha256, fetch.RemoteSha256, StringComparison.OrdinalIgnoreCase);
+            bool hasLocalFile = File.Exists(fetch.LocalPath);
+            string localVersion = ExtractLocalScriptVersion(fetch.LocalPath);
+            string effectiveLocalVersion = !string.IsNullOrEmpty(localVersion)
+                ? localVersion
+                : (hasLocalFile ? AppVersion : string.Empty);
+
+            bool shaDiffers = string.IsNullOrEmpty(fetch.LocalSha256) ||
+                              !string.Equals(fetch.LocalSha256, fetch.RemoteSha256, StringComparison.OrdinalIgnoreCase);
+
+            int cmp;
+            if (!hasLocalFile)
+            {
+                cmp = 1;
+            }
+            else if (!string.IsNullOrEmpty(fetch.RemoteVersion) && !string.IsNullOrEmpty(effectiveLocalVersion))
+            {
+                cmp = CompareVersions(fetch.RemoteVersion, effectiveLocalVersion);
+            }
+            else
+            {
+                cmp = 0;
+            }
+
+            bool available = !hasLocalFile || (cmp > 0 && shaDiffers);
+            bool hashDiffersSameVersion = hasLocalFile && shaDiffers && cmp == 0;
+
+            string message;
+            if (available)
+            {
+                message = string.Format(
+                    "Atualização disponível!\r\n\r\nRelease: v{0}\r\nLocal: {1}\r\nNovo SHA-256: {2}",
+                    string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion.TrimStart('v', 'V'),
+                    string.IsNullOrEmpty(effectiveLocalVersion) ? "(ausente)" : ("v" + effectiveLocalVersion.TrimStart('v', 'V')),
+                    fetch.RemoteSha256);
+            }
+            else if (hashDiffersSameVersion)
+            {
+                message = string.Format(
+                    "Mesma versão (v{0}), mas o SHA-256 local difere da release publicada.\r\n\r\nLocal: {1}\r\nRemoto: {2}\r\n\r\nUse 'Revalidar SHA-256 da release' para ressincronizar manualmente.",
+                    effectiveLocalVersion.TrimStart('v', 'V'),
+                    fetch.LocalSha256,
+                    fetch.RemoteSha256);
+            }
+            else if (cmp < 0)
+            {
+                message = string.Format(
+                    "Versão local está à frente da release publicada (local v{0}, remota v{1}).",
+                    effectiveLocalVersion.TrimStart('v', 'V'),
+                    fetch.RemoteVersion.TrimStart('v', 'V'));
+            }
+            else
+            {
+                message = string.Format(
+                    "Você já está na versão mais recente.\r\n\r\nRelease: v{0}\r\nSHA-256: {1}",
+                    string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion.TrimStart('v', 'V'),
+                    fetch.LocalSha256);
+            }
 
             return new UpdateResult
             {
                 Success = true,
                 Updated = false,
                 UpdateAvailable = available,
+                HashDiffersSameVersion = hashDiffersSameVersion,
+                LocalVersion = effectiveLocalVersion,
                 RemoteVersion = fetch.RemoteVersion,
                 RemoteOptimizerVersion = fetch.RemoteOptimizerVersion,
                 LocalSha256 = fetch.LocalSha256,
                 RemoteSha256 = fetch.RemoteSha256,
-                Message = available
-                    ? string.Format(
-                        "Atualização disponível!\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nNovo SHA-256: {2}",
-                        string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion,
-                        string.IsNullOrEmpty(fetch.RemoteOptimizerVersion) ? "(não informada)" : fetch.RemoteOptimizerVersion,
-                        fetch.RemoteSha256)
-                    : string.Format(
-                        "Você já está na versão mais recente.\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nSHA-256: {2}",
-                        string.IsNullOrEmpty(fetch.RemoteVersion) ? "(não informada)" : fetch.RemoteVersion,
-                        string.IsNullOrEmpty(fetch.RemoteOptimizerVersion) ? "(não informada)" : fetch.RemoteOptimizerVersion,
-                        fetch.LocalSha256)
+                Message = message
             };
         }
 
         public static Task<UpdateResult> CheckAndUpdateAsync()
         {
-            return CheckAndUpdateAsync(AppDomain.CurrentDomain.BaseDirectory);
+            return CheckAndUpdateAsync(AppDomain.CurrentDomain.BaseDirectory, false);
         }
 
-        public static async Task<UpdateResult> CheckAndUpdateAsync(string appDir)
+        public static Task<UpdateResult> CheckAndUpdateAsync(string appDir)
+        {
+            return CheckAndUpdateAsync(appDir, false);
+        }
+
+        public static async Task<UpdateResult> CheckAndUpdateAsync(string appDir, bool requireNewerVersion)
         {
             ManifestFetchResult fetch = await FetchAndValidateManifestAsync(appDir).ConfigureAwait(false);
             if (fetch.Error != null)
@@ -189,6 +255,11 @@ namespace SoulForgeDesktop
             string localPath = fetch.LocalPath;
             string localSha = fetch.LocalSha256;
 
+            string localVersion = ExtractLocalScriptVersion(localPath);
+            string effectiveLocalVersion = !string.IsNullOrEmpty(localVersion)
+                ? localVersion
+                : (File.Exists(localPath) ? AppVersion : string.Empty);
+
             if (!string.IsNullOrEmpty(localSha) &&
                 string.Equals(localSha, remoteSha, StringComparison.OrdinalIgnoreCase))
             {
@@ -197,16 +268,50 @@ namespace SoulForgeDesktop
                     Success = true,
                     Updated = false,
                     UpdateAvailable = false,
+                    HashDiffersSameVersion = false,
+                    LocalVersion = effectiveLocalVersion,
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
                     LocalSha256 = localSha,
                     RemoteSha256 = remoteSha,
                     Message = string.Format(
-                        "Você já está na versão mais recente.\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nSHA-256: {2}",
-                        string.IsNullOrEmpty(remoteVersion) ? "(não informada)" : remoteVersion,
-                        string.IsNullOrEmpty(remoteOptVersion) ? "(não informada)" : remoteOptVersion,
+                        "Você já está na versão mais recente.\r\n\r\nRelease: v{0}\r\nSHA-256: {1}",
+                        string.IsNullOrEmpty(remoteVersion) ? "(não informada)" : remoteVersion.TrimStart('v', 'V'),
                         localSha)
                 };
+            }
+
+            if (requireNewerVersion && File.Exists(localPath))
+            {
+                if (!string.IsNullOrEmpty(effectiveLocalVersion) && !string.IsNullOrEmpty(remoteVersion))
+                {
+                    int cmp = CompareVersions(remoteVersion, effectiveLocalVersion);
+                    if (cmp <= 0)
+                    {
+                        bool sameVersionDiffHash = cmp == 0;
+                        return new UpdateResult
+                        {
+                            Success = true,
+                            Updated = false,
+                            UpdateAvailable = false,
+                            HashDiffersSameVersion = sameVersionDiffHash,
+                            LocalVersion = effectiveLocalVersion,
+                            RemoteVersion = remoteVersion,
+                            RemoteOptimizerVersion = remoteOptVersion,
+                            LocalSha256 = localSha,
+                            RemoteSha256 = remoteSha,
+                            Message = sameVersionDiffHash
+                                ? string.Format(
+                                    "Nenhuma versão mais nova no GitHub (local v{0}, remota v{1}).\r\nO SHA-256 local difere da release publicada; use 'Revalidar SHA-256 da release' se quiser ressincronizar.",
+                                    effectiveLocalVersion.TrimStart('v', 'V'),
+                                    remoteVersion.TrimStart('v', 'V'))
+                                : string.Format(
+                                    "Nenhuma versão mais nova no GitHub (local v{0}, remota v{1}).",
+                                    effectiveLocalVersion.TrimStart('v', 'V'),
+                                    remoteVersion.TrimStart('v', 'V'))
+                        };
+                    }
+                }
             }
 
             string tempPath = localPath + ".tmp";
@@ -318,6 +423,69 @@ namespace SoulForgeDesktop
             }
         }
 
+        public static string ExtractLocalScriptVersion(string filePath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+                {
+                    return string.Empty;
+                }
+                string content = File.ReadAllText(filePath, Encoding.UTF8);
+                Match m = LocalVersionRegex.Match(content);
+                if (m.Success)
+                {
+                    return m.Groups[1].Value.Trim();
+                }
+            }
+            catch
+            {
+                // Ignora erro de leitura
+            }
+            return string.Empty;
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            int[] pa = ParseVersionParts(a);
+            int[] pb = ParseVersionParts(b);
+            int max = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < max; i++)
+            {
+                int va = i < pa.Length ? pa[i] : 0;
+                int vb = i < pb.Length ? pb[i] : 0;
+                if (va != vb)
+                {
+                    return va.CompareTo(vb);
+                }
+            }
+            return 0;
+        }
+
+        private static int[] ParseVersionParts(string v)
+        {
+            if (string.IsNullOrEmpty(v))
+            {
+                return new int[0];
+            }
+            string clean = v.Trim().TrimStart('v', 'V');
+            string[] tokens = clean.Split('.');
+            List<int> parts = new List<int>(tokens.Length);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                int n;
+                if (int.TryParse(tokens[i], out n))
+                {
+                    parts.Add(n);
+                }
+                else
+                {
+                    parts.Add(0);
+                }
+            }
+            return parts.ToArray();
+        }
+
         public static string ComputeSha256(string filePath)
         {
             using (FileStream stream = File.OpenRead(filePath))
@@ -368,6 +536,14 @@ namespace SoulForgeDesktop
 
             version = ReadString(root, "version");
             optimizerVersion = ReadString(root, "optimizerVersion");
+
+            string cleanManifestVersion = version.TrimStart('v', 'V');
+            if (string.IsNullOrEmpty(cleanManifestVersion) || !SemVerRegex.IsMatch(cleanManifestVersion))
+            {
+                error = "Campo 'version' ausente ou fora do formato SemVer X.Y.Z.";
+                return false;
+            }
+            version = cleanManifestVersion;
 
             object filesObj;
             if (!root.TryGetValue("files", out filesObj))

@@ -25,41 +25,101 @@ namespace SoulForgeDesktop
 
         private readonly NotifyIcon _notifyIcon;
         private readonly ContextMenuStrip _menu;
+        private readonly ToolStripMenuItem _headerItem;
+        private readonly ToolStripMenuItem _assistantStatusItem;
+        private readonly ToolStripMenuItem _pendingStatusItem;
+        private readonly ToolStripMenuItem _showItem;
+        private readonly ToolStripMenuItem _accountsItem;
+        private readonly ToolStripMenuItem _reloadItem;
+        private readonly ToolStripMenuItem _updateItem;
+        private readonly ToolStripMenuItem _revalidateShaItem;
+        private readonly ToolStripMenuItem _autoUpdateItem;
+        private readonly ToolStripMenuItem _langItem;
+        private readonly ToolStripMenuItem _openFolderItem;
+        private readonly ToolStripMenuItem _exitItem;
+
+        private string _profileName;
+        private string _lang;
+        private bool _autoUpdateEnabled;
+        private bool _assistantOn;
+        private int _pendingCount;
         private Icon _currentIcon;
         private IntPtr _currentIconHandle;
         private TrayState _state;
         private bool _disposed;
 
         public TrayIconManager(
+            string profileName,
+            string lang,
             Action onShowWindow,
+            Action onManageAccounts,
             Action onReload,
             Action onCheckUpdate,
+            Action onRevalidateSha,
+            Action onToggleAutoUpdate,
+            bool autoUpdateEnabled,
+            Action onToggleLanguage,
             Action onOpenFolder,
             Action onExit)
         {
+            _profileName = string.IsNullOrEmpty(profileName) ? "default" : profileName;
+            _lang = I18n.Normalize(lang);
+            _autoUpdateEnabled = autoUpdateEnabled;
             _menu = new ContextMenuStrip();
 
-            ToolStripMenuItem showItem = new ToolStripMenuItem("Mostrar janela");
-            showItem.Click += delegate { if (onShowWindow != null) onShowWindow(); };
+            _headerItem = new ToolStripMenuItem();
+            _headerItem.Enabled = false;
+            _headerItem.Font = new Font(_menu.Font, FontStyle.Bold);
 
-            ToolStripMenuItem reloadItem = new ToolStripMenuItem("Recarregar jogo + script");
-            reloadItem.Click += delegate { if (onReload != null) onReload(); };
+            _assistantStatusItem = new ToolStripMenuItem();
+            _assistantStatusItem.Enabled = false;
 
-            ToolStripMenuItem updateItem = new ToolStripMenuItem("Verificar atualização");
-            updateItem.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
+            _pendingStatusItem = new ToolStripMenuItem();
+            _pendingStatusItem.Enabled = false;
 
-            ToolStripMenuItem openFolderItem = new ToolStripMenuItem("Abrir pasta");
-            openFolderItem.Click += delegate { if (onOpenFolder != null) onOpenFolder(); };
+            _showItem = new ToolStripMenuItem();
+            _showItem.Click += delegate { if (onShowWindow != null) onShowWindow(); };
 
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("Sair");
-            exitItem.Click += delegate { if (onExit != null) onExit(); };
+            _accountsItem = new ToolStripMenuItem();
+            _accountsItem.Click += delegate { if (onManageAccounts != null) onManageAccounts(); };
 
-            _menu.Items.Add(showItem);
-            _menu.Items.Add(reloadItem);
-            _menu.Items.Add(updateItem);
-            _menu.Items.Add(openFolderItem);
+            _reloadItem = new ToolStripMenuItem();
+            _reloadItem.Click += delegate { if (onReload != null) onReload(); };
+
+            _updateItem = new ToolStripMenuItem();
+            _updateItem.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
+
+            _revalidateShaItem = new ToolStripMenuItem();
+            _revalidateShaItem.Click += delegate { if (onRevalidateSha != null) onRevalidateSha(); };
+
+            _autoUpdateItem = new ToolStripMenuItem();
+            _autoUpdateItem.CheckOnClick = false;
+            _autoUpdateItem.Checked = autoUpdateEnabled;
+            _autoUpdateItem.Click += delegate { if (onToggleAutoUpdate != null) onToggleAutoUpdate(); };
+
+            _langItem = new ToolStripMenuItem();
+            _langItem.Click += delegate { if (onToggleLanguage != null) onToggleLanguage(); };
+
+            _openFolderItem = new ToolStripMenuItem();
+            _openFolderItem.Click += delegate { if (onOpenFolder != null) onOpenFolder(); };
+
+            _exitItem = new ToolStripMenuItem();
+            _exitItem.Click += delegate { if (onExit != null) onExit(); };
+
+            _menu.Items.Add(_headerItem);
+            _menu.Items.Add(_assistantStatusItem);
+            _menu.Items.Add(_pendingStatusItem);
             _menu.Items.Add(new ToolStripSeparator());
-            _menu.Items.Add(exitItem);
+            _menu.Items.Add(_showItem);
+            _menu.Items.Add(_accountsItem);
+            _menu.Items.Add(_reloadItem);
+            _menu.Items.Add(_updateItem);
+            _menu.Items.Add(_revalidateShaItem);
+            _menu.Items.Add(_autoUpdateItem);
+            _menu.Items.Add(_langItem);
+            _menu.Items.Add(_openFolderItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_exitItem);
 
             _notifyIcon = new NotifyIcon();
             _notifyIcon.ContextMenuStrip = _menu;
@@ -76,12 +136,67 @@ namespace SoulForgeDesktop
             };
 
             _state = TrayState.Paused;
-            SetState(TrayState.Paused, "SoulForge Desktop - Iniciando");
+            ApplyLanguage(_lang);
+            SetState(TrayState.Paused, I18n.T(_lang, "tray.state.paused"));
         }
 
         public TrayState CurrentState
         {
             get { return _state; }
+        }
+
+        public void SetActiveProfile(string profileName)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _profileName = string.IsNullOrEmpty(profileName) ? "default" : profileName;
+            _headerItem.Text = "Optimizer · [" + _profileName + "]";
+        }
+
+        public void ApplyLanguage(string lang)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _lang = I18n.Normalize(lang);
+            _headerItem.Text = "Optimizer · [" + _profileName + "]";
+            _showItem.Text = I18n.T(_lang, "tray.show");
+            _accountsItem.Text = I18n.T(_lang, "tray.accounts");
+            _reloadItem.Text = I18n.T(_lang, "tray.reload");
+            _updateItem.Text = I18n.T(_lang, "tray.update");
+            _revalidateShaItem.Text = I18n.T(_lang, "tray.revalidate");
+            _langItem.Text = I18n.T(_lang, "tray.lang");
+            _openFolderItem.Text = I18n.T(_lang, "tray.folder");
+            _exitItem.Text = I18n.T(_lang, "tray.exit");
+            SetAutoUpdateChecked(_autoUpdateEnabled);
+            SetStatusSummary(_assistantOn, _pendingCount);
+        }
+
+        public void SetAutoUpdateChecked(bool enabled)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _autoUpdateEnabled = enabled;
+            _autoUpdateItem.Checked = enabled;
+            _autoUpdateItem.Text = I18n.T(_lang, enabled ? "tray.autoupdate.on" : "tray.autoupdate.off");
+        }
+
+        public void SetStatusSummary(bool assistantOn, int pendingCount)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _assistantOn = assistantOn;
+            _pendingCount = pendingCount > 0 ? pendingCount : 0;
+            _assistantStatusItem.Text = I18n.T(_lang, _assistantOn ? "tray.assistant.on" : "tray.assistant.off");
+            _pendingStatusItem.Text = I18n.Format(_lang, "tray.pending", _pendingCount);
         }
 
         public void SetState(TrayState state, string tooltip)
@@ -93,7 +208,9 @@ namespace SoulForgeDesktop
 
             _state = state;
             ApplyIconForState(state);
-            _notifyIcon.Text = TruncateTooltip(tooltip);
+            string prefix = "Optimizer · [" + _profileName + "] - ";
+            string body = string.IsNullOrEmpty(tooltip) ? I18n.T(_lang, "tray.state.running") : tooltip.Replace("SoulForge Desktop - ", "").Replace("SoulForge - ", "");
+            _notifyIcon.Text = TruncateTooltip(prefix + body);
         }
 
         public void ShowBalloon(string title, string message, ToolTipIcon icon)
@@ -103,7 +220,7 @@ namespace SoulForgeDesktop
                 return;
             }
 
-            string safeTitle = string.IsNullOrEmpty(title) ? "SoulForge Desktop" : title;
+            string safeTitle = string.IsNullOrEmpty(title) ? ("Optimizer · [" + _profileName + "]") : ("Optimizer · [" + _profileName + "] — " + title);
             string safeMessage = string.IsNullOrEmpty(message) ? string.Empty : message;
             if (safeMessage.Length > 250)
             {
