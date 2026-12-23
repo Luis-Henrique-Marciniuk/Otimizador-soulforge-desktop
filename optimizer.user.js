@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.3.0
+// @version      1.3.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.3.0'; // app/optimizer release version
+  const VERSION = '1.3.1'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -430,6 +430,19 @@
   const FUSE_BOND_LEG_KEY = 'sfo.fuseBondRuneOnlyLegendaryPlus';
   const isFuseBondRuneOnlyLegendaryPlus = () => lsGet(FUSE_BOND_LEG_KEY, true) !== false;
   let TEAM_RECS = null, SKILL_RECS = null, HERO_IMPS = null, REC_MODE = 'farm', REC_BUSY = false;
+  const HOME_MODE_KEY = 'sfo.homeMode';
+  const VALID_REC_MODES = ['farm', 'wb', 'depths'];
+  const homeBaseMode = () => (lsGet(LS.focus, 'caca') === 'chefe' ? 'wb' : 'farm');
+  const getHomeImproveMode = () => {
+    const saved = lsGet(HOME_MODE_KEY, '');
+    return VALID_REC_MODES.includes(saved) ? saved : homeBaseMode();
+  };
+  const setHomeImproveMode = (mode) => {
+    const next = VALID_REC_MODES.includes(mode) ? mode : homeBaseMode();
+    lsSet(HOME_MODE_KEY, next);
+    return next;
+  };
+  const modeDisplayLabel = (m) => (m === 'wb' ? 'World Boss' : m === 'depths' ? L('Profundezas', 'Depths') : 'Farm');
   let CROSS_BUS = { updatedAt: 0, accounts: {} }, CROSS_MATCHES = { outgoing: [], incoming: [], peerCount: 0 };
   let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false;
   let FUSION_SIM = null, FUSION_BUSY = false, NIMA_BUSY = false;
@@ -621,6 +634,7 @@
     if (!silent) {
       lsSet(PRESET_KEY, p.id);
       lsSet(LS.focus, p.focus);
+      setHomeImproveMode(p.focus === 'chefe' ? 'wb' : 'farm');
       if (p.switches) {
         for (const [sw, val] of Object.entries(p.switches)) {
           if (SET_BY[sw]) settingSet(SET_BY[sw][1], !!val);
@@ -4366,15 +4380,18 @@
       const on = legacyOn ? advCfg('quest', null) : null;
       const offN = SET.filter((r) => !r[5] && !setOn(r[0])).length;
       const curPreset = lsGet(PRESET_KEY, ''), pObj = PRESETS[curPreset];
+      const homeMode = getHomeImproveMode();
       const heroCtaCard = safeSection(L('Ação principal', 'Main action'), () => `<div class="card"><div class="ch"><b>${L('Ação principal', 'Main action')}</b><span>[${esc(LOCAL_PROFILE())}]</span></div>`
         + `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">`
+        + `<span class="sfo-badge good">${L('Modo', 'Mode')}: ${esc(modeDisplayLabel(homeMode))}</span>`
         + `<span class="sfo-badge ${assistOn ? 'warn' : 'good'}">${L('Assistente', 'Assistant')}: ${assistOn ? 'ON' : 'OFF'}</span>`
         + `<span class="sfo-badge ${APPROVAL_QUEUE.length ? 'warn' : 'good'}">${L('Fila de Aprovação', 'Approval Queue')}: ${APPROVAL_QUEUE.length}</span>`
         + `<span class="sfo-badge ${legLockOn ? 'good' : 'bad'}">${L('Trava Lendário+', 'Legendary+ Guard')}: ${legLockOn ? 'ON' : 'OFF'}</span>`
         + `</div>`
+        + `<div class="seg" style="margin-bottom:6px">${[['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]].map(([id, lbl]) => `<button data-homem="${id}" class="${homeMode === id ? 'on' : ''}" aria-pressed="${homeMode === id}">${lbl}</button>`).join('')}</div>`
         + `<div class="acts"><button class="b pri" data-act="improve-team"${IMPROVE_TEAM_BUSY ? ' disabled' : ''}>${ic('hammer')}${IMPROVE_TEAM_BUSY ? L('Planejando…', 'Planning…') : L('Melhorar o time', 'Improve Team')}</button>`
         + `<button class="b sm" data-act="preview">${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}</button></div>`
-        + `<div class="muted small" style="margin-top:5px">${L('Atua somente no trio ativo (gear livre, skills e pontos livres). Troca de heróis e ranking ficam em Heróis & Times.', 'Applies to the active trio only (free gear, skills and free points). Hero swaps and ranking live in Heroes & Teams.')}</div></div>`);
+        + `<div class="muted small" style="margin-top:5px">${L(`Atua somente no trio ativo em ${modeDisplayLabel(homeMode)} (gear livre, skills e pontos livres). Troca de heróis e ranking ficam em Heróis & Times.`, `Applies to the active trio in ${modeDisplayLabel(homeMode)} (free gear, skills and free points). Hero swaps and ranking live in Heroes & Teams.`)}</div></div>`);
       const presetCard = safeSection(L('Presets de objetivo', 'Goal presets'), () => `<div class="card"><div class="ch"><b>${L('Presets de objetivo', 'Goal presets')}</b><span>${pObj ? esc(pObj.label) : L('Personalizado', 'Custom')}</span></div>`
         + `<div class="seg">${['rush', 'farm', 'boss'].map((id) => `<button data-preset="${id}" class="${curPreset === id ? 'on' : ''}" aria-pressed="${curPreset === id}">${esc(PRESETS[id].label)}</button>`).join('')}</div>`
         + `<div class="muted small" style="margin-top:5px">${esc(pObj ? pObj.desc : L('Escolha um preset para aplicar pesos e foco em 1 clique.', 'Pick a preset to apply weights and focus in 1 click.'))}</div></div>`);
@@ -4661,7 +4678,7 @@
     act('all', doAll); act('cl', doClean); act('cl-preview', previewCleanBag); act('cl-queue', enqueueCleanFromPreview); act('adv', () => advisorCycle(true)); act('undo', doUndo);
     act('pt', doPartyPlan); act('sl', doSellPlan);
     act('preview', () => previewPendingActions());
-    act('improve-team', () => queueImproveTeam(REC_MODE));
+    act('improve-team', () => queueImproveTeam(getHomeImproveMode()));
     act('recs', () => runBuildRecommendations());
     act('rec-skills', () => queueRecommendedSkills(REC_MODE));
     act('cross-sync', () => syncCrossAccountNow());
@@ -4676,6 +4693,7 @@
     act('apv-cancel', () => cancelApprovalQueue());
     act('assist-clear', () => { ASSIST_LOG.length = 0; render(); });
     box.querySelectorAll('[data-preset]').forEach((b) => { b.onclick = () => applyPreset(b.dataset.preset, false); });
+    box.querySelectorAll('[data-homem]').forEach((b) => { b.onclick = () => { setHomeImproveMode(b.dataset.homem); render(); }; });
     box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); render(); fitPanel(); }; });
     box.querySelectorAll('[data-rec-apply]').forEach((b) => { b.onclick = () => queueRecommendedTeam(REC_MODE, +b.dataset.recApply); });
     box.querySelectorAll('[data-dgoal]').forEach((b) => { b.onclick = () => { DUNGEON_GOAL = b.dataset.dgoal; render(); }; });
@@ -9929,7 +9947,7 @@
   /** Troca atômica de party por UIDs vivos: revalida heroes+roster no instante da execução, elimina erros stale. */
   function planBestFreeEquipmentForParty(save, roles, focus) {
     const sv = save || liveSave();
-    if (!sv || !GAME || !GAME.B) return { changes: [], equipped: [], skipped: [] };
+    if (!sv || !GAME || !GAME.B) return { changes: [], equipped: [], itemSwaps: [], skipped: [] };
     const { inUseUids } = collectBusyItemUids(sv);
     const rosterEq = new Set();
     for (const h of (sv.roster || [])) {
@@ -9939,8 +9957,8 @@
     const keepSets = new Set((pol.keepSetIds || []).map((x) => String(x || '').toLowerCase()));
     let rawPlan = { changes: [] };
     try { rawPlan = optimize(sv, roles || loadRoles(), focus || lsGet(LS.focus, 'caca')) || { changes: [] }; }
-    catch (e) { return { changes: [], equipped: [], skipped: [{ reason: e && e.message ? e.message : String(e) }] }; }
-    const changes = [], equipped = [], skipped = [];
+    catch (e) { return { changes: [], equipped: [], itemSwaps: [], skipped: [{ reason: e && e.message ? e.message : String(e) }] }; }
+    const changes = [], equipped = [], itemSwaps = [], skipped = [];
     for (const c of (rawPlan.changes || [])) {
       const it = c && c.to;
       if (!it || it.uid == null) continue;
@@ -9954,10 +9972,15 @@
         continue;
       }
       const hero = (sv.heroes || [])[c.hero];
+      const slotLbl = resolveSlotLabel(c.slot) || SLOT_NAME[c.slot] || c.slot;
+      const fromLbl = c.from ? stripTags(itemName(c.from)) : L('vazio', 'empty');
+      const heroLbl = hero ? hero.name : L('Herói', 'Hero');
+      const detailLine = `${heroLbl} (${slotLbl}): ${fromLbl} → ${label}`;
       changes.push(c);
-      equipped.push(`${hero ? hero.name : 'Herói'}: ${label} (${SLOT_NAME[c.slot] || c.slot})`);
+      equipped.push(detailLine);
+      itemSwaps.push({ hero: heroLbl, slot: c.slot, slotLabel: slotLbl, from: fromLbl, to: label, line: detailLine });
     }
-    return { changes, equipped, skipped };
+    return { changes, equipped, itemSwaps, skipped };
   }
   async function applyPartyAtomic(targetUids, fallbackLineup, status, opts) {
     const say = typeof status === 'function' ? status : () => {};
@@ -9967,6 +9990,8 @@
     }
     const sv0 = liveSave();
     if (!sv0) throw new Error('Save do jogo indisponível no momento.');
+    const mode = (opts && VALID_REC_MODES.includes(opts.mode)) ? opts.mode : getHomeImproveMode();
+    const beforeSnap = captureTeamSnapshot(sv0, mode, { includeRanking: true });
     const poolOf = (s) => [...(s.heroes || []), ...(s.roster || [])];
     const pool0 = poolOf(sv0);
     const resolvedUids = [];
@@ -9987,7 +10012,7 @@
     const curSet0 = new Set((sv0.heroes || []).map((h) => h.uid));
     if (resolvedUids.length === curSet0.size && resolvedUids.every((u) => curSet0.has(u))) {
       say('A party alvo já está equipada.');
-      return { unchanged: true, swapped: 0 };
+      return { unchanged: true, swapped: 0, autoEquipItems: [], historyLine: '', beforeSnap, afterSnap: beforeSnap, netPct: 0, scorePct: 0 };
     }
     if (!(await toTownOrCamp())) throw new Error("Não foi possível ir para a cidade ou acampamento para trocar a party.");
     const send = async (cmd) => {
@@ -10033,9 +10058,11 @@
       }
     }
     let autoEquipSummary = '';
+    let autoEquipItems = [];
     if (isAutoEquipOnPartySwap() && !(opts && opts.skipAutoEquip)) {
       const liveNow = liveSave();
-      const eqPlan = planBestFreeEquipmentForParty(liveNow, loadRoles(), lsGet(LS.focus, 'caca'));
+      const eqFocus = mode === 'wb' ? 'chefe' : 'caca';
+      const eqPlan = planBestFreeEquipmentForParty(liveNow, loadRoles(), eqFocus);
       if (eqPlan.changes.length) {
         if (isAssistantMode()) {
           recordAssistantSuggestion('Auto-Equipe', `${eqPlan.changes.length} item(ns) livre(s) após troca`, eqPlan.equipped.slice(0, 6), '0 ouro', 'melhor equipamento livre');
@@ -10049,29 +10076,82 @@
             cost: '0 ouro',
             gainTxt: L('melhor gear livre', 'best free gear'),
             execute: async () => {
+              const eqBefore = captureTeamSnapshot(liveSave(), mode, { focus: eqFocus });
               await apply({ changes: eqPlan.changes }, setStatus);
-              const msg = `Auto-Equipe: ${eqPlan.equipped.length} equipado(s)${eqPlan.skipped.length ? `, ${eqPlan.skipped.length} pulado(s)` : ''}`;
-              forgeLogAdd(msg);
-              return msg;
+              await sleep(120);
+              const eqAfter = captureTeamSnapshot(liveSave(), mode, { focus: eqFocus, refOverride: eqBefore.refInc, target: eqBefore.target });
+              const eqHist = formatSwapGainHistory({
+                actionLabel: L('Auto-Equipe', 'Auto-Equip'),
+                mode,
+                beforeSnap: eqBefore,
+                afterSnap: eqAfter,
+                itemDetails: eqPlan.equipped,
+                isTeamSwap: false,
+                extraParts: eqPlan.skipped.length ? [`${eqPlan.skipped.length} ${L('pulado(s)', 'skipped')}`] : [],
+              });
+              forgeLogAdd(eqHist.line);
+              return eqHist.line;
             },
           });
           autoEquipSummary = `auto-equip na fila (${eqPlan.changes.length})`;
         } else {
+          const eqBefore = captureTeamSnapshot(liveNow, mode, { focus: eqFocus });
           await apply({ changes: eqPlan.changes }, say);
-          autoEquipSummary = `auto-equip: ${eqPlan.equipped.length} equipado(s)${eqPlan.skipped.length ? `, ${eqPlan.skipped.length} pulado(s)` : ''}`;
-          forgeLogAdd(autoEquipSummary);
+          await sleep(120);
+          const eqAfter = captureTeamSnapshot(liveSave(), mode, { focus: eqFocus, refOverride: eqBefore.refInc, target: eqBefore.target });
+          const eqHist = formatSwapGainHistory({
+            actionLabel: L('Auto-Equipe', 'Auto-Equip'),
+            mode,
+            beforeSnap: eqBefore,
+            afterSnap: eqAfter,
+            itemDetails: eqPlan.equipped,
+            isTeamSwap: false,
+            extraParts: eqPlan.skipped.length ? [`${eqPlan.skipped.length} ${L('pulado(s)', 'skipped')}`] : [],
+          });
+          autoEquipSummary = eqHist.line;
+          autoEquipItems = eqPlan.equipped.slice();
+          forgeLogAdd(eqHist.line);
         }
       } else if (eqPlan.skipped.length) {
         autoEquipSummary = `auto-equip: 0 aplicado(s), ${eqPlan.skipped.length} pulado(s)`;
         forgeLogAdd(autoEquipSummary);
       }
     }
-    return { unchanged: false, swapped, autoEquipSummary };
+    await sleep(150);
+    const afterSnap = captureTeamSnapshot(liveSave(), mode, { target: beforeSnap.target, includeRanking: true });
+    const partyHist = formatSwapGainHistory({
+      actionLabel: (opts && opts.actionLabel) || L('Troca de time', 'Party swap'),
+      mode,
+      beforeSnap,
+      afterSnap,
+      itemDetails: autoEquipItems,
+      isTeamSwap: true,
+      extraParts: [],
+    });
+    return {
+      unchanged: false,
+      swapped,
+      autoEquipSummary,
+      autoEquipItems,
+      historyLine: partyHist.line,
+      beforeSnap,
+      afterSnap,
+      netPct: partyHist.netPct,
+      scorePct: partyHist.scorePct,
+    };
   }
   async function swapLineup(f, say) {
     const targetUids = (f && f.vs && Array.isArray(f.vs.heroes))
       ? f.vs.heroes.map((h) => h.uid)
       : (Array.isArray(f && f.targetUids) ? f.targetUids : []);
+    const mode = getHomeImproveMode();
+    const describePlanChanges = (sv, plan) => ((plan && plan.changes) || []).map((c) => {
+      const h = (sv && sv.heroes || [])[c.hero];
+      const slotLbl = resolveSlotLabel(c.slot) || SLOT_NAME[c.slot] || c.slot;
+      const fromLbl = c.from ? stripTags(itemName(c.from)) : L('vazio', 'empty');
+      const toLbl = c.to ? stripTags(itemName(c.to)) : L('vazio', 'empty');
+      return `${h ? h.name : L('Herói', 'Hero')} (${slotLbl}): ${fromLbl} → ${toLbl}`;
+    });
     if (isAssistantMode() || (isApprovalRequired() && !APPROVAL_RUNNING)) {
       queueApprovalItem({
         category: 'party', categoryLabel: 'Party',
@@ -10080,23 +10160,52 @@
         cost: '0 ouro', gainTxt: f.gain ? `+${(f.gain * 100).toFixed(1)}%` : 'lineup mais forte',
         targetUids,
         execute: async () => {
-          await applyPartyAtomic(targetUids, f, setStatus);
+          const beforeSnap = captureTeamSnapshot(liveSave(), mode, { includeRanking: true });
+          const ap = await applyPartyAtomic(targetUids, f, setStatus, { mode });
           await sleep(400);
+          const svMid = liveSave();
           const plan = runOptimize();
+          const extraItems = describePlanChanges(svMid, plan);
           if (plan.changes.length) await apply(plan, setStatus);
           await applyFreeSkills(runOptimize(), setStatus);
+          await sleep(150);
+          const afterSnap = captureTeamSnapshot(liveSave(), mode, { target: beforeSnap.target, includeRanking: true });
+          const hist = formatSwapGainHistory({
+            actionLabel: L('Troca de time', 'Party swap'),
+            mode,
+            beforeSnap,
+            afterSnap,
+            itemDetails: [...((ap && ap.autoEquipItems) || []), ...extraItems],
+            isTeamSwap: true,
+            extraParts: [],
+          });
           PARTY = null; ADV_PARTY_SIG = ''; LAST_SIG = '';
-          return `Party alterada (atômica): ${swapText(f)}`;
+          return hist.line;
         },
       });
       return;
     }
     undoSnap('lineup change');
-    await applyPartyAtomic(targetUids, f, say);
+    const beforeSnap = captureTeamSnapshot(liveSave(), mode, { includeRanking: true });
+    const ap = await applyPartyAtomic(targetUids, f, say, { mode });
     await sleep(500);
+    const svMid = liveSave();
     const plan = runOptimize();
+    const extraItems = describePlanChanges(svMid, plan);
     if (plan.changes.length) await apply(plan, say);
     await applyFreeSkills(runOptimize(), say);
+    await sleep(150);
+    const afterSnap = captureTeamSnapshot(liveSave(), mode, { target: beforeSnap.target, includeRanking: true });
+    const hist = formatSwapGainHistory({
+      actionLabel: L('Troca de time', 'Party swap'),
+      mode,
+      beforeSnap,
+      afterSnap,
+      itemDetails: [...((ap && ap.autoEquipItems) || []), ...extraItems],
+      isTeamSwap: true,
+      extraParts: [],
+    });
+    forgeLogAdd(hist.line);
     PARTY = null; ADV_PARTY_SIG = ''; LAST_SIG = '';
   }
   /**
@@ -11871,15 +11980,36 @@
       cost: '0 ouro',
       gainTxt: t.diffPct || (mode === 'farm' ? 'melhor Farm' : mode === 'wb' ? 'maior dano WB' : 'mais consistência'),
       execute: async () => {
-        await applyPartyAtomic(t.targetUids, t.f || { names: t.names }, setStatus);
+        const beforeSnap = captureTeamSnapshot(liveSave(), mode, { includeRanking: true });
+        const ap = await applyPartyAtomic(t.targetUids, t.f || { names: t.names }, setStatus, { mode, skipAutoEquip: false });
         await sleep(300);
+        const extraItems = [];
         try {
+          const svMid = liveSave();
           const plan = runOptimize();
+          for (const c of ((plan && plan.changes) || [])) {
+            const h = (svMid && svMid.heroes || [])[c.hero];
+            const slotLbl = resolveSlotLabel(c.slot) || SLOT_NAME[c.slot] || c.slot;
+            const fromLbl = c.from ? stripTags(itemName(c.from)) : L('vazio', 'empty');
+            const toLbl = c.to ? stripTags(itemName(c.to)) : L('vazio', 'empty');
+            extraItems.push(`${h ? h.name : L('Herói', 'Hero')} (${slotLbl}): ${fromLbl} → ${toLbl}`);
+          }
           if (plan.changes.length) await apply(plan, setStatus);
           await applyFreeSkills(runOptimize(), setStatus);
         } catch (_) { /* gear opcional após troca atômica */ }
+        await sleep(150);
+        const afterSnap = captureTeamSnapshot(liveSave(), mode, { target: beforeSnap.target, includeRanking: true });
+        const hist = formatSwapGainHistory({
+          actionLabel: L('Troca de time', 'Team swap'),
+          mode,
+          beforeSnap,
+          afterSnap,
+          itemDetails: [...((ap && ap.autoEquipItems) || []), ...extraItems],
+          isTeamSwap: true,
+          extraParts: [],
+        });
         PARTY = null; ADV_PARTY_SIG = ''; LAST_SIG = '';
-        return `Party aplicada (${mode}): ${t.names.join(', ')}`;
+        return hist.line;
       },
     });
     render();
@@ -12172,9 +12302,155 @@
   setTimeout(() => { try { notifyDesktopApproval(); } catch (_) { /* idle */ } }, 4000);
   sfoInterval(() => { if (liveSave() && GAME) publishRosterSnapshot(); }, 30000);
 
-  async function planImproveTeam(mode = REC_MODE) {
+  function evalEquippedTeamScore(save, roles, focus, refOverride) {
+    try {
+      const sv = save || liveSave();
+      if (!sv || !GAME || typeof GAME.X5 !== 'function' || !Array.isArray(sv.heroes) || !sv.heroes.length) {
+        return { score: null, refInc: null };
+      }
+      const rl = roles || loadRoles();
+      const foc = focus || lsGet(LS.focus, 'caca');
+      const H = sv.heroes;
+      const role = H.map((h) => roleOf(h, rl));
+      const sts = H.map((h) => GAME.X5(sv, h));
+      if (sts.some((st) => !st)) return { score: null, refInc: null };
+      const mix = monsterMix(sv.mapId, foc);
+      const stg = (store() && store().getState().stage) || {};
+      const level = stg.mapId === sv.mapId ? stg.level : null;
+      const mpool = monsterPool(sv.mapId, foc, level);
+      const refInc = (Array.isArray(refOverride) && refOverride.length === H.length)
+        ? refOverride
+        : sts.map((st, i) => st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
+          / Math.max(0.05, intakeMul(st, H[i], mix)) / CFG.survHorizonS);
+      const aoeTargets = CFG.aoeTargets[foc] ?? 3;
+      const tc = teamCtx(sts);
+      const rs = sts.map((st, i) => ({
+        st,
+        m: model(st, H[i], { ...tc, hunt: foc !== 'chefe', aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }),
+      }));
+      const score = teamScore(rs, role);
+      return { score: Number.isFinite(score) ? score : null, refInc };
+    } catch (_) {
+      return { score: null, refInc: null };
+    }
+  }
+  function computeAccountRankInfo(save, mode, curHeroes, curNet, target) {
+    try {
+      const sv = save || liveSave();
+      const hs = (curHeroes || (sv && sv.heroes) || []).filter(Boolean);
+      if (!sv || !hs.length) return null;
+      const curKey = hs.map((h) => h.uid).sort().join('|');
+      const recList = TEAM_RECS && Array.isArray(TEAM_RECS[mode]) ? TEAM_RECS[mode] : null;
+      if (recList && recList.length) {
+        const idx = recList.findIndex((t) => Array.isArray(t.targetUids) && t.targetUids.slice().sort().join('|') === curKey);
+        if (idx >= 0) {
+          const best = recList[0];
+          const bestNet = Number(best && best.netVal || 0);
+          const curVal = Number.isFinite(curNet) && curNet > 0 ? curNet : Number(recList[idx].netVal || 0);
+          return {
+            rank: idx + 1,
+            total: recList.length,
+            bestNet,
+            vsBestPct: bestNet > 0 ? ((curVal - bestNet) / bestNet) * 100 : 0,
+            bestNames: (best && best.names) || [],
+          };
+        }
+      }
+      const formations = collectAccountFormations(sv, mode) || [];
+      if (!formations.some((f) => f.key === curKey)) {
+        formations.push({ key: curKey, label: L('Time Atual', 'Current Team'), isCurrent: true, heroes: hs });
+      }
+      if (!formations.length) return null;
+      const scored = formations.map((f) => {
+        const an = analyzeTeamLive(f.heroes, mode, target, sv);
+        return { key: f.key, names: f.heroes.map((h) => h.name), net: Number(an && an.net || 0) };
+      }).sort((a, b) => b.net - a.net);
+      const pos = scored.findIndex((x) => x.key === curKey);
+      if (pos < 0) return null;
+      const best = scored[0];
+      const bestNet = best.net;
+      const curVal = scored[pos].net;
+      return {
+        rank: pos + 1,
+        total: scored.length,
+        bestNet,
+        vsBestPct: bestNet > 0 ? ((curVal - bestNet) / bestNet) * 100 : 0,
+        bestNames: best.names,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+  function captureTeamSnapshot(save, mode, opts) {
+    const sv = save || liveSave();
+    const m = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
+    const foc = (opts && opts.focus) || (m === 'wb' ? 'chefe' : lsGet(LS.focus, 'caca'));
+    const heroes = (sv && Array.isArray(sv.heroes)) ? sv.heroes : [];
+    const target = (opts && opts.target) || (sv ? liveTargetForMode(sv, m, opts && opts.wbInfo) : null);
+    const live = sv ? analyzeTeamLive(heroes, m, target, sv) : { gross: 0, net: 0 };
+    const eqEval = sv ? evalEquippedTeamScore(sv, opts && opts.roles, foc, opts && opts.refOverride) : { score: null, refInc: null };
+    const ranking = (opts && opts.includeRanking && sv) ? computeAccountRankInfo(sv, m, heroes, live.net, target) : null;
+    return {
+      mode: m,
+      focus: foc,
+      names: heroes.map((h) => h.name),
+      uids: heroes.map((h) => h.uid),
+      score: eqEval.score,
+      refInc: eqEval.refInc,
+      net: Number(live && live.net || 0),
+      gross: Number(live && live.gross || 0),
+      target,
+      ranking,
+    };
+  }
+  const fmtSignedPct = (v) => {
+    const n = Number.isFinite(v) ? v : 0;
+    return `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`;
+  };
+  function formatSwapGainHistory(opts) {
+    const o = opts || {};
+    const mode = VALID_REC_MODES.includes(o.mode) ? o.mode : getHomeImproveMode();
+    const actionLabel = o.actionLabel || L('Troca', 'Swap');
+    const beforeSnap = o.beforeSnap || null;
+    const afterSnap = o.afterSnap || null;
+    const itemDetails = Array.isArray(o.itemDetails) ? o.itemDetails.filter(Boolean) : [];
+    const extraParts = Array.isArray(o.extraParts) ? o.extraParts.filter(Boolean) : [];
+    const netPct = (beforeSnap && afterSnap && beforeSnap.net > 0)
+      ? ((afterSnap.net - beforeSnap.net) / beforeSnap.net) * 100
+      : null;
+    const hasScore = beforeSnap && afterSnap && Number.isFinite(beforeSnap.score) && Number.isFinite(afterSnap.score);
+    const scorePct = hasScore ? gainPct(afterSnap.score - beforeSnap.score) : null;
+    const gainParts = [];
+    if (netPct != null) gainParts.push(`${fmtSignedPct(netPct)} ${L('dano líq.', 'net dmg')}`);
+    if (scorePct != null) gainParts.push(`${fmtSignedPct(scorePct)} score`);
+    if (!gainParts.length) gainParts.push(`0.0% ${L('dano líq.', 'net dmg')}`);
+    const itemTxt = itemDetails.length
+      ? `${itemDetails.slice(0, 4).join('; ')}${itemDetails.length > 4 ? ` (+${itemDetails.length - 4} ${L('mais', 'more')})` : ''}`
+      : '';
+    const mLbl = modeDisplayLabel(mode);
+    let line;
+    if (o.isTeamSwap) {
+      const prevNames = (beforeSnap && Array.isArray(beforeSnap.names) && beforeSnap.names.length) ? beforeSnap.names.join(', ') : '—';
+      const nextNames = (afterSnap && Array.isArray(afterSnap.names) && afterSnap.names.length) ? afterSnap.names.join(', ') : '—';
+      line = `${actionLabel} (${mLbl}): ${prevNames} → ${nextNames} · ${L('vs anterior', 'vs previous')}: ${gainParts.join(' · ')}`;
+      const r = afterSnap && afterSnap.ranking;
+      if (r && r.total > 0) {
+        line += ` · ${L('Ranking da conta', 'Account rank')}: #${r.rank}/${r.total}${r.rank === 1 ? ' (#1)' : ` (${fmtSignedPct(r.vsBestPct)} vs #1)`}`;
+      }
+      if (itemTxt) line += ` · ${L('Itens', 'Items')}: ${itemTxt}`;
+      if (extraParts.length) line += ` · ${extraParts.join(' · ')}`;
+    } else {
+      line = `${actionLabel} (${mLbl}): ${gainParts.join(' · ')}`;
+      if (itemTxt) line += ` · ${L('Trocas', 'Swaps')}: ${itemTxt}`;
+      if (extraParts.length) line += ` · ${extraParts.join(' · ')}`;
+    }
+    return { line, netPct, scorePct };
+  }
+
+  async function planImproveTeam(mode = getHomeImproveMode()) {
     await loadGame(setStatus);
-    const sv = liveSave(), rl = loadRoles(), focus = mode === 'wb' ? 'chefe' : lsGet(LS.focus, 'caca');
+    mode = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
+    const sv = liveSave(), rl = loadRoles(), focus = mode === 'wb' ? 'chefe' : 'caca';
     if (!sv) throw new Error(L('Save não carregado.', 'Save not loaded.'));
     const activeNames = (sv.heroes || []).map((h) => h.name);
     const eqPlan = planBestFreeEquipmentForParty(sv, rl, focus);
@@ -12200,10 +12476,13 @@
         });
       }
     }
-    const details = [`${L('Trio ativo', 'Active trio')}: ${activeNames.join(', ')}`];
+    const details = [
+      `${L('Modo', 'Mode')}: ${modeDisplayLabel(mode)}`,
+      `${L('Trio ativo', 'Active trio')}: ${activeNames.join(', ')}`,
+    ];
     if (eqPlan.changes && eqPlan.changes.length) {
-      details.push(`${L('Gear livre', 'Free gear')}: ${eqPlan.changes.length} ${L('troca(s)', 'swap(s)')}`);
-      details.push(...eqPlan.equipped.slice(0, 5));
+      details.push(...eqPlan.equipped.slice(0, 6));
+      if (eqPlan.equipped.length > 6) details.push(`(+${eqPlan.equipped.length - 6} ${L('mais troca(s)', 'more swap(s)')})`);
     }
     if (skillSwaps.length) {
       details.push(`${L('Skills sugeridas', 'Suggested skills')}: ${skillSwaps.map((s) => s.label).join(' · ')}`);
@@ -12211,58 +12490,88 @@
     if (freeSkills.length) {
       details.push(`${L('Pontos livres', 'Free points')}: ${freeSkills.length} ${L('herói(s)', 'hero(es)')}`);
     }
+    let estGainTxt = L('trio ativo otimizado', 'active trio optimized');
+    if (eqPlan.changes && eqPlan.changes.length) {
+      const beforeSnap = captureTeamSnapshot(sv, mode, { roles: rl, focus });
+      const vHeroes = (sv.heroes || []).map((h) => ({ ...h, equipment: Object.assign({}, h.equipment || {}) }));
+      for (const c of eqPlan.changes) {
+        if (vHeroes[c.hero] && c.slot && c.to) vHeroes[c.hero].equipment[c.slot] = c.to;
+      }
+      const vSave = { ...sv, heroes: vHeroes };
+      const afterSnap = captureTeamSnapshot(vSave, mode, { roles: rl, focus, refOverride: beforeSnap.refInc, target: beforeSnap.target });
+      const estParts = [];
+      if (beforeSnap.net > 0) estParts.push(`${fmtSignedPct(((afterSnap.net - beforeSnap.net) / beforeSnap.net) * 100)} ${L('dano líq.', 'net dmg')}`);
+      if (Number.isFinite(beforeSnap.score) && Number.isFinite(afterSnap.score)) estParts.push(`${fmtSignedPct(gainPct(afterSnap.score - beforeSnap.score))} score`);
+      if (estParts.length) estGainTxt = `est. ${estParts.join(' · ')}`;
+    }
     const hasActions = !!((eqPlan.changes && eqPlan.changes.length) || skillSwaps.length || freeSkills.length);
     return {
       activeOnly: true,
       mode, focus, activeNames, eqPlan, skillSwaps, freeSkills, hasActions, details,
       costText: '0 ouro',
-      gainTxt: L('trio ativo otimizado', 'active trio optimized'),
+      gainTxt: estGainTxt,
     };
   }
-  async function queueImproveTeam(mode = REC_MODE) {
+  async function queueImproveTeam(mode = getHomeImproveMode()) {
     if (IMPROVE_TEAM_BUSY || BUSY) return;
+    mode = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
     IMPROVE_TEAM_BUSY = true;
     try {
       if (box && box.style.display !== 'none') render();
-      setStatus(L('Avaliando melhorias do trio ativo…', 'Evaluating active trio improvements…'));
+      setStatus(L(`Avaliando melhorias do trio ativo (${modeDisplayLabel(mode)})…`, `Evaluating active trio improvements (${modeDisplayLabel(mode)})…`));
       const p = await planImproveTeam(mode);
       if (!p.hasActions) { setStatus(L('Trio ativo já está com melhor gear livre, skills e pontos.', 'Active trio already has optimal free gear, skills and points.')); return; }
       const execute = async () => {
-        const done = [];
+        const beforeSnap = captureTeamSnapshot(liveSave(), mode, { focus: p.focus });
+        const itemDetails = [];
+        const extraParts = [];
         const eqNow = planBestFreeEquipmentForParty(liveSave(), loadRoles(), p.focus);
         if (eqNow.changes && eqNow.changes.length) {
           await apply({ changes: eqNow.changes }, setStatus);
-          done.push(`${eqNow.changes.length} ${L('gear livre', 'free gear')}`);
+          itemDetails.push(...eqNow.equipped);
         }
         if (p.skillSwaps && p.skillSwaps.length) {
-          let swCnt = 0;
+          const appliedLabels = [];
           for (const sw of p.skillSwaps) {
             if (!(liveSave().heroes || []).some((h) => h.uid === sw.uid)) continue;
             for (const id of sw.off) { await sendCmd({ type: 'equipSkill', heroUid: sw.uid, skillId: id, on: false }); await sleep(120); }
             for (const id of sw.on) { await sendCmd({ type: 'equipSkill', heroUid: sw.uid, skillId: id, on: true }); await sleep(120); }
-            swCnt++;
+            appliedLabels.push(sw.label);
           }
-          if (swCnt) done.push(`${swCnt} ${L('skill(s) ajustada(s)', 'skill loadout(s)')}`);
+          if (appliedLabels.length) extraParts.push(`${L('Skills', 'Skills')}: ${appliedLabels.join('; ')}`);
         }
         const skNow = optimizeSkills(liveSave(), loadRoles(), p.focus, null, true) || [];
-        if (skNow.some((x) => x.freePlan && Object.keys(x.freePlan).length)) {
+        const freeEntries = skNow.filter((x) => x.freePlan && Object.keys(x.freePlan).length);
+        if (freeEntries.length) {
           await applyFreeSkills({ skills: skNow }, setStatus);
-          done.push(L('pontos livres', 'free points'));
+          const ptsSum = freeEntries.reduce((a, x) => a + Object.values(x.freePlan).reduce((b, v) => b + (+v || 0), 0), 0);
+          extraParts.push(`${L('Pontos livres', 'Free points')}: +${ptsSum} em ${freeEntries.length} ${L('herói(s)', 'hero(es)')}`);
         }
+        await sleep(150);
+        const afterSnap = captureTeamSnapshot(liveSave(), mode, { focus: p.focus, refOverride: beforeSnap.refInc, target: beforeSnap.target });
+        const hist = formatSwapGainHistory({
+          actionLabel: L('Melhorar o time (trio ativo)', 'Improve Team (active trio)'),
+          mode,
+          beforeSnap,
+          afterSnap,
+          itemDetails,
+          isTeamSwap: false,
+          extraParts,
+        });
         PARTY = null; ADV_PARTY_SIG = ''; LAST_SIG = '';
-        return `${L('Melhorar o time (trio ativo', 'Improve Team (active trio')} · ${mode.toUpperCase()}): ${done.join(' · ') || L('concluído', 'done')}`;
+        return hist.line;
       };
       if (isApprovalRequired() || isAssistantMode()) {
         queueApprovalItem({
           category: 'improve_team',
-          categoryLabel: L('Melhorar o Time (Ativo)', 'Improve Team (Active)'),
+          categoryLabel: `${L('Melhorar o Time', 'Improve Team')} (${modeDisplayLabel(mode)})`,
           title: `${L('Trio ativo', 'Active trio')}: ${p.activeNames.join(', ')}`,
           details: p.details,
           cost: p.costText,
           gainTxt: p.gainTxt,
           execute,
         });
-        setStatus(L('Plano do trio ativo enviado para a Fila de Aprovação.', 'Active trio plan queued for approval.'));
+        setStatus(L(`Plano do trio ativo (${modeDisplayLabel(mode)}) enviado para a Fila de Aprovação.`, `Active trio plan (${modeDisplayLabel(mode)}) queued for approval.`));
       } else {
         const msg = await execute();
         forgeLogAdd(msg); notify(msg); setStatus(msg);
@@ -13394,7 +13703,7 @@
     return true;
   }
 
-  window.__sfoDebug = { VERSION, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
