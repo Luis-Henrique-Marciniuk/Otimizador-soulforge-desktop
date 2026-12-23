@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -17,12 +18,17 @@ namespace SoulForgeDesktop
         public bool Updated { get; set; }
         public bool UpdateAvailable { get; set; }
         public bool HashDiffersSameVersion { get; set; }
+        public bool BinaryUpdateAvailable { get; set; }
+        public bool BinaryUpdated { get; set; }
         public string Message { get; set; }
         public string LocalVersion { get; set; }
         public string RemoteVersion { get; set; }
         public string RemoteOptimizerVersion { get; set; }
         public string LocalSha256 { get; set; }
         public string RemoteSha256 { get; set; }
+        public string LocalExeSha256 { get; set; }
+        public string RemoteExeSha256 { get; set; }
+        public string RemoteExeUrl { get; set; }
     }
 
     public static class Updater
@@ -30,6 +36,7 @@ namespace SoulForgeDesktop
         public const string AppVersion = GeneratedVersion.AppVersion;
         private const string DefaultUpdateRepo = "Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop";
         private const string ScriptFileName = "optimizer.user.js";
+        private const string ExeFileName = "OtimizadorSoulForge.exe";
         private const string UpdateSourceFileName = "update-source.txt";
 
         private static readonly Regex LocalVersionRegex =
@@ -54,9 +61,49 @@ namespace SoulForgeDesktop
             client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue
             {
                 NoCache = true,
-                NoStore = true
+                NoStore = true,
+                MustRevalidate = true
             };
+            client.DefaultRequestHeaders.Pragma.ParseAdd("no-cache");
             return client;
+        }
+
+        private static async Task<string> GetStringNoCacheAsync(string url)
+        {
+            using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                req.Headers.CacheControl = new CacheControlHeaderValue
+                {
+                    NoCache = true,
+                    NoStore = true,
+                    MustRevalidate = true
+                };
+                req.Headers.Pragma.ParseAdd("no-cache");
+                using (HttpResponseMessage resp = await Http.SendAsync(req).ConfigureAwait(false))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        private static async Task<byte[]> GetBytesNoCacheAsync(string url)
+        {
+            using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                req.Headers.CacheControl = new CacheControlHeaderValue
+                {
+                    NoCache = true,
+                    NoStore = true,
+                    MustRevalidate = true
+                };
+                req.Headers.Pragma.ParseAdd("no-cache");
+                using (HttpResponseMessage resp = await Http.SendAsync(req).ConfigureAwait(false))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    return await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                }
+            }
         }
 
         public static Task<UpdateResult> CheckAvailableAsync()
@@ -74,6 +121,9 @@ namespace SoulForgeDesktop
             public string RemoteSha256;
             public string LocalPath;
             public string LocalSha256;
+            public string RemoteExeUrl;
+            public string RemoteExeSha256;
+            public string LocalExeSha256;
         }
 
         private static async Task<ManifestFetchResult> FetchAndValidateManifestAsync(string appDir)
@@ -118,7 +168,7 @@ namespace SoulForgeDesktop
             string manifestJson;
             try
             {
-                manifestJson = await Http.GetStringAsync(manifestUrl).ConfigureAwait(false);
+                manifestJson = await GetStringNoCacheAsync(manifestUrl).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -130,9 +180,11 @@ namespace SoulForgeDesktop
             string remoteOptVersion;
             string scriptUrl;
             string remoteSha;
+            string remoteExeUrl;
+            string remoteExeSha;
             string parseError;
 
-            if (!TryParseManifest(manifestJson, repo, out remoteVersion, out remoteOptVersion, out scriptUrl, out remoteSha, out parseError))
+            if (!TryParseManifest(manifestJson, repo, out remoteVersion, out remoteOptVersion, out scriptUrl, out remoteSha, out remoteExeUrl, out remoteExeSha, out parseError))
             {
                 res.Error = Fail("manifest.json inválido: " + parseError);
                 return res;
@@ -140,6 +192,8 @@ namespace SoulForgeDesktop
 
             string localPath = Path.Combine(appDir, ScriptFileName);
             string localSha = File.Exists(localPath) ? ComputeSha256(localPath) : string.Empty;
+            string localExePath = Path.Combine(appDir, ExeFileName);
+            string localExeSha = File.Exists(localExePath) ? ComputeSha256(localExePath) : string.Empty;
 
             res.Repo = repo;
             res.RemoteVersion = remoteVersion;
@@ -148,6 +202,9 @@ namespace SoulForgeDesktop
             res.RemoteSha256 = remoteSha;
             res.LocalPath = localPath;
             res.LocalSha256 = localSha;
+            res.RemoteExeUrl = remoteExeUrl;
+            res.RemoteExeSha256 = remoteExeSha;
+            res.LocalExeSha256 = localExeSha;
             return res;
         }
 
@@ -184,6 +241,10 @@ namespace SoulForgeDesktop
 
             bool available = !hasLocalFile || (cmp > 0 && shaDiffers);
             bool hashDiffersSameVersion = hasLocalFile && shaDiffers && cmp == 0;
+            bool binaryAvailable = !string.IsNullOrEmpty(fetch.RemoteExeUrl)
+                && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
+                && CompareVersions(fetch.RemoteVersion, AppVersion) > 0
+                && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
 
             string message;
             if (available)
@@ -223,11 +284,15 @@ namespace SoulForgeDesktop
                 Updated = false,
                 UpdateAvailable = available,
                 HashDiffersSameVersion = hashDiffersSameVersion,
+                BinaryUpdateAvailable = binaryAvailable,
                 LocalVersion = effectiveLocalVersion,
                 RemoteVersion = fetch.RemoteVersion,
                 RemoteOptimizerVersion = fetch.RemoteOptimizerVersion,
                 LocalSha256 = fetch.LocalSha256,
                 RemoteSha256 = fetch.RemoteSha256,
+                LocalExeSha256 = fetch.LocalExeSha256,
+                RemoteExeSha256 = fetch.RemoteExeSha256,
+                RemoteExeUrl = fetch.RemoteExeUrl,
                 Message = message
             };
         }
@@ -256,6 +321,10 @@ namespace SoulForgeDesktop
             string remoteSha = fetch.RemoteSha256;
             string localPath = fetch.LocalPath;
             string localSha = fetch.LocalSha256;
+            bool binaryAvailable = !string.IsNullOrEmpty(fetch.RemoteExeUrl)
+                && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
+                && CompareVersions(remoteVersion, AppVersion) > 0
+                && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
 
             string localVersion = ExtractLocalScriptVersion(localPath);
             string effectiveLocalVersion = !string.IsNullOrEmpty(localVersion)
@@ -271,11 +340,15 @@ namespace SoulForgeDesktop
                     Updated = false,
                     UpdateAvailable = false,
                     HashDiffersSameVersion = false,
+                    BinaryUpdateAvailable = binaryAvailable,
                     LocalVersion = effectiveLocalVersion,
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
                     LocalSha256 = localSha,
                     RemoteSha256 = remoteSha,
+                    LocalExeSha256 = fetch.LocalExeSha256,
+                    RemoteExeSha256 = fetch.RemoteExeSha256,
+                    RemoteExeUrl = fetch.RemoteExeUrl,
                     Message = string.Format(
                         "Você já está na versão mais recente.\r\n\r\nRelease: v{0}\r\nSHA-256: {1}",
                         string.IsNullOrEmpty(remoteVersion) ? "(não informada)" : remoteVersion.TrimStart('v', 'V'),
@@ -297,11 +370,15 @@ namespace SoulForgeDesktop
                             Updated = false,
                             UpdateAvailable = false,
                             HashDiffersSameVersion = sameVersionDiffHash,
+                            BinaryUpdateAvailable = binaryAvailable,
                             LocalVersion = effectiveLocalVersion,
                             RemoteVersion = remoteVersion,
                             RemoteOptimizerVersion = remoteOptVersion,
                             LocalSha256 = localSha,
                             RemoteSha256 = remoteSha,
+                            LocalExeSha256 = fetch.LocalExeSha256,
+                            RemoteExeSha256 = fetch.RemoteExeSha256,
+                            RemoteExeUrl = fetch.RemoteExeUrl,
                             Message = sameVersionDiffHash
                                 ? string.Format(
                                     "Nenhuma versão mais nova no GitHub (local v{0}, remota v{1}).\r\nO SHA-256 local difere da release publicada; use 'Revalidar SHA-256 da release' se quiser ressincronizar.",
@@ -326,7 +403,7 @@ namespace SoulForgeDesktop
                     File.Delete(tempPath);
                 }
 
-                byte[] payload = await Http.GetByteArrayAsync(scriptUrl).ConfigureAwait(false);
+                byte[] payload = await GetBytesNoCacheAsync(scriptUrl).ConfigureAwait(false);
                 File.WriteAllBytes(tempPath, payload);
 
                 string downloadedSha = ComputeSha256(tempPath);
@@ -398,10 +475,15 @@ namespace SoulForgeDesktop
                 {
                     Success = true,
                     Updated = true,
+                    BinaryUpdateAvailable = binaryAvailable,
+                    LocalVersion = ExtractLocalScriptVersion(localPath),
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
                     LocalSha256 = downloadedSha,
                     RemoteSha256 = remoteSha,
+                    LocalExeSha256 = fetch.LocalExeSha256,
+                    RemoteExeSha256 = fetch.RemoteExeSha256,
+                    RemoteExeUrl = fetch.RemoteExeUrl,
                     Message = string.Format(
                         "optimizer.user.js atualizado com sucesso!\r\n\r\nRelease: {0}\r\nOptimizer: {1}\r\nSHA-256 validado: {2}",
                         string.IsNullOrEmpty(remoteVersion) ? "(não informada)" : remoteVersion,
@@ -503,6 +585,111 @@ namespace SoulForgeDesktop
             }
         }
 
+        public static async Task<UpdateResult> DownloadAndStageExeUpdateAsync(string appDir, string exeUrl, string expectedSha, string remoteVersion)
+        {
+            if (string.IsNullOrEmpty(appDir) || !Directory.Exists(appDir))
+            {
+                return Fail("Diretório do aplicativo inválido.");
+            }
+            if (string.IsNullOrEmpty(exeUrl) || !Sha256Regex.IsMatch(expectedSha ?? string.Empty))
+            {
+                return Fail("URL ou SHA-256 do executável inválidos.");
+            }
+
+            string exePath = Path.Combine(appDir, ExeFileName);
+            string localSha = File.Exists(exePath) ? ComputeSha256(exePath) : string.Empty;
+            if (!string.IsNullOrEmpty(localSha) && string.Equals(localSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return new UpdateResult
+                {
+                    Success = true,
+                    BinaryUpdated = false,
+                    RemoteVersion = remoteVersion,
+                    LocalExeSha256 = localSha,
+                    RemoteExeSha256 = expectedSha,
+                    Message = "O executável já está atualizado (mesmo SHA-256)."
+                };
+            }
+
+            string mutexKey;
+            using (SHA256 h = SHA256.Create())
+            {
+                byte[] b = h.ComputeHash(Encoding.UTF8.GetBytes(appDir.ToLowerInvariant()));
+                mutexKey = "Local\\SoulForgeDesktop_ExeUpd_" + BitConverter.ToString(b, 0, 6).Replace("-", string.Empty);
+            }
+
+            Mutex mutex = null;
+            bool acquired = false;
+            string tempPath = exePath + ".update.tmp";
+            string pidOldPath = exePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".old";
+
+            try
+            {
+                mutex = new Mutex(false, mutexKey);
+                try { acquired = mutex.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired)
+                {
+                    return Fail("Outra janela já está atualizando o executável. Aguarde alguns segundos.");
+                }
+
+                byte[] payload = await GetBytesNoCacheAsync(exeUrl).ConfigureAwait(false);
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+                File.WriteAllBytes(tempPath, payload);
+
+                string gotSha = ComputeSha256(tempPath);
+                if (!string.Equals(gotSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(tempPath);
+                    return Fail("Atualização do .exe abortada: SHA-256 não confere.");
+                }
+
+                bool hadExe = File.Exists(exePath);
+                if (hadExe)
+                {
+                    if (File.Exists(pidOldPath)) TryDeleteFile(pidOldPath);
+                    File.Move(exePath, pidOldPath);
+                }
+
+                try
+                {
+                    File.Move(tempPath, exePath);
+                }
+                catch (Exception moveEx)
+                {
+                    if (hadExe && File.Exists(pidOldPath) && !File.Exists(exePath))
+                    {
+                        try { File.Move(pidOldPath, exePath); } catch { }
+                    }
+                    TryDeleteFile(tempPath);
+                    return Fail("Falha ao substituir OtimizadorSoulForge.exe: " + moveEx.Message);
+                }
+
+                return new UpdateResult
+                {
+                    Success = true,
+                    BinaryUpdated = true,
+                    RemoteVersion = remoteVersion,
+                    LocalExeSha256 = gotSha,
+                    RemoteExeSha256 = expectedSha,
+                    RemoteExeUrl = exeUrl,
+                    Message = string.Format("OtimizadorSoulForge.exe atualizado para v{0} (SHA-256 validado).", (remoteVersion ?? string.Empty).TrimStart('v', 'V'))
+                };
+            }
+            catch (Exception ex)
+            {
+                TryDeleteFile(tempPath);
+                return Fail("Erro ao atualizar OtimizadorSoulForge.exe: " + ex.Message);
+            }
+            finally
+            {
+                if (mutex != null)
+                {
+                    if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
+                    try { mutex.Dispose(); } catch { }
+                }
+            }
+        }
+
         private static bool TryParseManifest(
             string json,
             string repo,
@@ -510,12 +697,16 @@ namespace SoulForgeDesktop
             out string optimizerVersion,
             out string scriptUrl,
             out string sha256,
+            out string exeUrl,
+            out string exeSha256,
             out string error)
         {
             version = string.Empty;
             optimizerVersion = string.Empty;
             scriptUrl = string.Empty;
             sha256 = string.Empty;
+            exeUrl = string.Empty;
+            exeSha256 = string.Empty;
             error = string.Empty;
 
             Dictionary<string, object> root;
@@ -591,6 +782,25 @@ namespace SoulForgeDesktop
             {
                 error = "URL do script fora do padrão permitido para " + repo + ".";
                 return false;
+            }
+
+            object exeObj;
+            if (files.TryGetValue(ExeFileName, out exeObj))
+            {
+                Dictionary<string, object> exeEntry = exeObj as Dictionary<string, object>;
+                if (exeEntry != null)
+                {
+                    string candidateUrl = ReadString(exeEntry, "url");
+                    string candidateSha = ReadString(exeEntry, "sha256").ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(candidateUrl) &&
+                        candidateUrl.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase) &&
+                        candidateUrl.EndsWith("/" + ExeFileName, StringComparison.OrdinalIgnoreCase) &&
+                        Sha256Regex.IsMatch(candidateSha))
+                    {
+                        exeUrl = candidateUrl;
+                        exeSha256 = candidateSha;
+                    }
+                }
             }
 
             return true;

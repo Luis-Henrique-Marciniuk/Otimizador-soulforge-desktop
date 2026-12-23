@@ -16,6 +16,8 @@ namespace SoulForgeDesktop
         private const string ScriptFileName = "optimizer.user.js";
         private const int AutoUpdateIntervalMs = 30 * 60 * 1000;
         private const int WatcherDebounceMs = 600;
+        private const int DeferReloadMinutes = 5;
+        private const int DeferReloadIntervalMs = DeferReloadMinutes * 60 * 1000;
 
         private readonly string _appDir;
         private readonly string _primaryProfileName;
@@ -32,6 +34,12 @@ namespace SoulForgeDesktop
         private readonly HubPillButton _langBtn;
         private readonly HubPillButton _queueBtn;
         private readonly HubPillButton _exitBtn;
+        private readonly Panel _updateBanner;
+        private readonly Label _updateBannerLabel;
+        private readonly FlowLayoutPanel _updateBannerActions;
+        private readonly HubPillButton _updateReloadNowBtn;
+        private readonly HubPillButton _updateDeferBtn;
+        private readonly HubPillButton _updateExeBtn;
         private readonly Panel _contentHost;
 
         private readonly List<AccountTabPage> _accountTabs;
@@ -41,6 +49,7 @@ namespace SoulForgeDesktop
         private readonly TrayIconManager _tray;
         private readonly Timer _updateTimer;
         private readonly Timer _reloadDebounceTimer;
+        private readonly Timer _deferredReloadTimer;
         private FileSystemWatcher _fileWatcher;
 
         private readonly Font _uiFont;
@@ -53,6 +62,12 @@ namespace SoulForgeDesktop
         private bool _updateAvailable;
         private bool _autoUpdateEnabled;
         private bool _suppressWatcher;
+        private bool _pendingScriptReload;
+        private bool _pendingReloadWhenIdle;
+        private string _pendingUpdateVersion = string.Empty;
+        private string _pendingExeUrl = string.Empty;
+        private string _pendingExeSha = string.Empty;
+        private string _pendingExeVersion = string.Empty;
 
         private static GraphicsPath CreateRoundedPath(Rectangle rect, int radius)
         {
@@ -491,11 +506,65 @@ namespace SoulForgeDesktop
             _hubBar.Controls.Add(_tabsFlow);
             _hubBar.Controls.Add(_controlsFlow);
 
+            // Banner compacto para atualização do script (Recarregar agora / Adiar) e binário (.exe)
+            _updateBanner = new Panel();
+            _updateBanner.Dock = DockStyle.Top;
+            _updateBanner.Height = 38;
+            _updateBanner.BackColor = Color.FromArgb(46, 36, 18);
+            _updateBanner.Padding = new Padding(12, 0, 8, 0);
+            _updateBanner.Visible = false;
+            _updateBanner.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                using (Pen pen = new Pen(Color.FromArgb(204, 152, 52), 1f))
+                {
+                    pe.Graphics.DrawLine(pen, 0, _updateBanner.Height - 1, _updateBanner.Width, _updateBanner.Height - 1);
+                }
+            };
+
+            _updateBannerActions = new FlowLayoutPanel();
+            _updateBannerActions.Dock = DockStyle.Right;
+            _updateBannerActions.AutoSize = true;
+            _updateBannerActions.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            _updateBannerActions.WrapContents = false;
+            _updateBannerActions.FlowDirection = FlowDirection.LeftToRight;
+            _updateBannerActions.BackColor = _updateBanner.BackColor;
+
+            _updateReloadNowBtn = new HubPillButton(I18n.T(_lang, "upd.btn.reloadNow"), _uiBoldFont, 26, 10, 96);
+            _updateReloadNowBtn.Margin = new Padding(0, 5, 6, 5);
+            _updateReloadNowBtn.SetPalette(Color.FromArgb(233, 150, 47), Color.FromArgb(245, 172, 68), Color.FromArgb(255, 198, 94), Color.FromArgb(30, 18, 6));
+            _updateReloadNowBtn.Click += async delegate { await ExecutePendingScriptReloadAsync(); };
+
+            _updateDeferBtn = new HubPillButton(I18n.T(_lang, "upd.btn.defer"), _uiFont, 26, 10, 88);
+            _updateDeferBtn.Margin = new Padding(0, 5, 6, 5);
+            _updateDeferBtn.SetPalette(Color.FromArgb(54, 44, 72), Color.FromArgb(72, 58, 94), Color.FromArgb(108, 92, 134), Color.FromArgb(242, 236, 228));
+            _updateDeferBtn.Click += delegate { DeferPendingScriptReload(); };
+
+            _updateExeBtn = new HubPillButton(I18n.T(_lang, "upd.btn.updateExe"), _uiBoldFont, 26, 10, 96);
+            _updateExeBtn.Margin = new Padding(0, 5, 2, 5);
+            _updateExeBtn.SetPalette(Color.FromArgb(28, 86, 56), Color.FromArgb(36, 108, 70), Color.FromArgb(72, 168, 112), Color.FromArgb(196, 255, 214));
+            _updateExeBtn.Visible = false;
+            _updateExeBtn.Click += async delegate { await ApplyPendingBinaryUpdateAsync(); };
+
+            _updateBannerActions.Controls.Add(_updateReloadNowBtn);
+            _updateBannerActions.Controls.Add(_updateDeferBtn);
+            _updateBannerActions.Controls.Add(_updateExeBtn);
+
+            _updateBannerLabel = new Label();
+            _updateBannerLabel.Dock = DockStyle.Fill;
+            _updateBannerLabel.ForeColor = Color.FromArgb(255, 232, 176);
+            _updateBannerLabel.Font = _uiBoldFont;
+            _updateBannerLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _updateBannerLabel.AutoEllipsis = true;
+
+            _updateBanner.Controls.Add(_updateBannerLabel);
+            _updateBanner.Controls.Add(_updateBannerActions);
+
             _contentHost = new Panel();
             _contentHost.Dock = DockStyle.Fill;
             _contentHost.BackColor = Color.FromArgb(18, 14, 28);
 
             Controls.Add(_contentHost);
+            Controls.Add(_updateBanner);
             Controls.Add(_hubBar);
             _contentHost.BringToFront();
 
@@ -528,6 +597,17 @@ namespace SoulForgeDesktop
             _updateTimer.Interval = AutoUpdateIntervalMs;
             _updateTimer.Tick += OnAutoUpdateTimerTick;
 
+            _deferredReloadTimer = new Timer();
+            _deferredReloadTimer.Interval = DeferReloadIntervalMs;
+            _deferredReloadTimer.Tick += async delegate
+            {
+                _deferredReloadTimer.Stop();
+                if (_pendingScriptReload)
+                {
+                    await ExecutePendingScriptReloadAsync();
+                }
+            };
+
             Shown += OnMainFormShown;
         }
 
@@ -547,6 +627,8 @@ namespace SoulForgeDesktop
             tab.RosterBusUpdated += OnRosterBusUpdated;
             tab.LanguageChanged += OnAccountTabLanguageChanged;
             tab.InitFailed += OnAccountTabInitFailed;
+            tab.ScriptUpdateActionRequested += OnScriptUpdateActionRequested;
+            tab.ExternalUrlRequested += OnAccountTabExternalUrlRequested;
             tab.Visible = false;
 
             AccountTabChip chip = new AccountTabChip(tab, _uiFont, _uiBoldFont);
@@ -626,6 +708,10 @@ namespace SoulForgeDesktop
             _reloadBtn.Text = I18n.T(_lang, "btn.reload");
             _langBtn.Text = I18n.T(_lang, "btn.lang");
             _exitBtn.Text = I18n.T(_lang, "btn.exit");
+            _updateReloadNowBtn.Text = I18n.T(_lang, "upd.btn.reloadNow");
+            _updateDeferBtn.Text = I18n.T(_lang, "upd.btn.defer");
+            _updateExeBtn.Text = I18n.T(_lang, "upd.btn.updateExe");
+            RefreshUpdateBanner();
 
             _toolTip.SetToolTip(_reloadBtn, I18n.T(_lang, "tip.reload"));
             _toolTip.SetToolTip(_autoUpdateBtn, I18n.T(_lang, "tip.autoupdate"));
@@ -845,7 +931,7 @@ namespace SoulForgeDesktop
             await OpenAccountInTabAsync(profileName);
         }
 
-        private void OnAccountTabStateChanged(AccountTabPage tab)
+        private async void OnAccountTabStateChanged(AccountTabPage tab)
         {
             if (IsDisposed)
             {
@@ -859,6 +945,186 @@ namespace SoulForgeDesktop
             else
             {
                 RefreshTabChips();
+            }
+
+            if (_pendingReloadWhenIdle && !AnyTabApprovalRunning())
+            {
+                await ExecutePendingScriptReloadAsync();
+            }
+        }
+
+        private bool AnyTabApprovalRunning()
+        {
+            for (int i = 0; i < _accountTabs.Count; i++)
+            {
+                if (_accountTabs[i].IsApprovalRunning)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void OnAccountTabExternalUrlRequested(AccountTabPage tab, string url)
+        {
+            if (IsDisposed || string.IsNullOrEmpty(url))
+            {
+                return;
+            }
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri))
+            {
+                return;
+            }
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(uri.AbsoluteUri);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                _tray.ShowBalloon("SoulForge Desktop", ex.Message, ToolTipIcon.Warning);
+            }
+        }
+
+        private async void OnScriptUpdateActionRequested(AccountTabPage tab, string action)
+        {
+            if (IsDisposed) return;
+            if (string.Equals(action, "reload", StringComparison.OrdinalIgnoreCase))
+            {
+                await ExecutePendingScriptReloadAsync();
+            }
+            else if (string.Equals(action, "defer", StringComparison.OrdinalIgnoreCase))
+            {
+                DeferPendingScriptReload();
+            }
+        }
+
+        private void ShowScriptUpdateBanner(string version)
+        {
+            _pendingScriptReload = true;
+            _pendingUpdateVersion = string.IsNullOrEmpty(version) ? "nova" : version;
+            _pendingReloadWhenIdle = false;
+            _deferredReloadTimer.Stop();
+            RefreshUpdateBanner();
+            for (int i = 0; i < _accountTabs.Count; i++)
+            {
+                _accountTabs[i].NotifyScriptUpdateReady(_pendingUpdateVersion, DeferReloadMinutes);
+            }
+        }
+
+        private void ShowBinaryUpdateBanner(string version, string exeUrl, string exeSha)
+        {
+            _pendingExeVersion = version ?? string.Empty;
+            _pendingExeUrl = exeUrl ?? string.Empty;
+            _pendingExeSha = exeSha ?? string.Empty;
+            RefreshUpdateBanner();
+        }
+
+        private void RefreshUpdateBanner()
+        {
+            if (IsDisposed || _updateBanner == null) return;
+            bool hasExe = !string.IsNullOrEmpty(_pendingExeUrl) && !string.IsNullOrEmpty(_pendingExeSha);
+            bool show = _pendingScriptReload || hasExe;
+            _updateBanner.Visible = show;
+            if (!show) return;
+
+            _updateReloadNowBtn.Visible = _pendingScriptReload;
+            _updateDeferBtn.Visible = _pendingScriptReload;
+            _updateExeBtn.Visible = hasExe;
+
+            if (_pendingScriptReload && _pendingReloadWhenIdle)
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.waitingQueue", _pendingUpdateVersion);
+            }
+            else if (_pendingScriptReload && _deferredReloadTimer != null && _deferredReloadTimer.Enabled)
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.deferred", _pendingUpdateVersion, DeferReloadMinutes);
+            }
+            else if (_pendingScriptReload)
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.ready", _pendingUpdateVersion);
+            }
+            else
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.exeReady", "v" + _pendingExeVersion.TrimStart('v', 'V'));
+            }
+        }
+
+        private void DeferPendingScriptReload()
+        {
+            if (!_pendingScriptReload || IsDisposed) return;
+            _pendingReloadWhenIdle = false;
+            _deferredReloadTimer.Stop();
+            _deferredReloadTimer.Start();
+            RefreshUpdateBanner();
+        }
+
+        private async Task ExecutePendingScriptReloadAsync()
+        {
+            if (!_pendingScriptReload || IsDisposed) return;
+            if (AnyTabApprovalRunning())
+            {
+                _pendingReloadWhenIdle = true;
+                RefreshUpdateBanner();
+                return;
+            }
+            _pendingReloadWhenIdle = false;
+            _deferredReloadTimer.Stop();
+            _pendingScriptReload = false;
+            await ReloadAllTabsAsync();
+            RefreshUpdateBanner();
+            _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.T(_lang, "msg.scriptReloaded"), ToolTipIcon.Info);
+        }
+
+        private async Task ApplyPendingBinaryUpdateAsync()
+        {
+            if (_busy || string.IsNullOrEmpty(_pendingExeUrl) || string.IsNullOrEmpty(_pendingExeSha))
+            {
+                return;
+            }
+            if (AnyTabApprovalRunning())
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.waitingQueue", "v" + _pendingExeVersion.TrimStart('v', 'V'));
+                return;
+            }
+            SetBusy(true);
+            UpdateResult res = null;
+            try
+            {
+                res = await Updater.DownloadAndStageExeUpdateAsync(_appDir, _pendingExeUrl, _pendingExeSha, _pendingExeVersion);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
+            if (res == null || !res.Success)
+            {
+                MessageBox.Show(res != null ? res.Message : I18n.T(_lang, "msg.error"), I18n.T(_lang, "msg.updateTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (res.BinaryUpdated)
+            {
+                _tray.ShowBalloon(I18n.T(_lang, "msg.updateTitle"), I18n.T(_lang, "upd.exeRestarting"), ToolTipIcon.Info);
+                string newExe = Path.Combine(_appDir, "OtimizadorSoulForge.exe");
+                try
+                {
+                    Process.Start(newExe, "--profile \"" + _primaryProfileName + "\"");
+                }
+                catch { }
+                ExitApplication();
+            }
+            else
+            {
+                _pendingExeUrl = string.Empty;
+                _pendingExeSha = string.Empty;
+                RefreshUpdateBanner();
             }
         }
 
@@ -1100,7 +1366,7 @@ namespace SoulForgeDesktop
             _reloadDebounceTimer.Start();
         }
 
-        private async void OnReloadDebounceTick(object sender, EventArgs e)
+        private void OnReloadDebounceTick(object sender, EventArgs e)
         {
             _reloadDebounceTimer.Stop();
             if (_suppressWatcher || _busy || IsDisposed || _allowExit)
@@ -1141,8 +1407,8 @@ namespace SoulForgeDesktop
                 return;
             }
 
-            await ReloadAllTabsAsync();
-            _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.T(_lang, "msg.scriptReloaded"), ToolTipIcon.Info);
+            ShowScriptUpdateBanner(Updater.ExtractLocalScriptVersion(scriptPath));
+            _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.Format(_lang, "upd.banner.ready", _pendingUpdateVersion), ToolTipIcon.Info);
         }
 
         private async void OnAutoUpdateTimerTick(object sender, EventArgs e)
@@ -1191,17 +1457,21 @@ namespace SoulForgeDesktop
                         return;
                     }
 
+                    if (result.Success && result.BinaryUpdateAvailable)
+                    {
+                        ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
+                    }
                     if (result.Success && result.Updated)
                     {
                         _updateAvailable = false;
                         string ver = !string.IsNullOrEmpty(result.RemoteVersion)
                             ? ("v" + result.RemoteVersion.TrimStart('v', 'V'))
                             : result.RemoteOptimizerVersion;
-                        await ReloadAllTabsAsync();
+                        ShowScriptUpdateBanner(ver);
                         RestoreSteadyTrayState();
                         _tray.ShowBalloon(
                             I18n.T(_lang, "msg.autoUpdTitle"),
-                            I18n.Format(_lang, "msg.updApplied", ver),
+                            I18n.Format(_lang, "upd.banner.ready", ver),
                             ToolTipIcon.Info);
                     }
                     return;
@@ -1213,6 +1483,10 @@ namespace SoulForgeDesktop
                     return;
                 }
 
+                if (avail != null && avail.Success && avail.BinaryUpdateAvailable)
+                {
+                    ShowBinaryUpdateBanner(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
+                }
                 if (avail != null && avail.Success && avail.UpdateAvailable)
                 {
                     _updateAvailable = true;
@@ -1723,6 +1997,11 @@ namespace SoulForgeDesktop
             {
                 _reloadDebounceTimer.Stop();
                 _reloadDebounceTimer.Dispose();
+            }
+            if (_deferredReloadTimer != null)
+            {
+                _deferredReloadTimer.Stop();
+                _deferredReloadTimer.Dispose();
             }
             if (_fileWatcher != null)
             {

@@ -8,12 +8,17 @@
 
 [Português](#pt-br) | [English](#en) | [GitHub About & Topics](#github-about)
 
-### Download direto (1 clique) / Direct download (1 click)
+### Download rápido para usar / Quick download (3 steps)
 
-> **Baixar agora / Download now:** [**OtimizadorSoulForge-win-x64.zip (latest)**](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest/download/OtimizadorSoulForge-win-x64.zip)
->
-> Extraia o `.zip` em qualquer pasta e abra **`OtimizadorSoulForge.exe`**. Ele já vem com o script e as DLLs do WebView2, e atualiza o `optimizer.user.js` automaticamente via GitHub Releases.
-> *(Não use o botão verde **`Code -> Download ZIP`** para rodar o app — ele contém apenas o código-fonte.)*
+[![Baixar agora](https://img.shields.io/badge/Download-OtimizadorSoulForge--win--x64.zip-2EA043?style=for-the-badge&logo=windows)](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest/download/OtimizadorSoulForge-win-x64.zip)
+
+1. **Baixe** o arquivo [**`OtimizadorSoulForge-win-x64.zip`**](https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest/download/OtimizadorSoulForge-win-x64.zip) (link direto da última versão).
+2. **Extraia** o `.zip` em qualquer pasta.
+3. **Abra `OtimizadorSoulForge.exe`** — já inclui o script + DLLs do WebView2 e baixa futuras atualizações de `optimizer.user.js` automaticamente pelo GitHub Releases.
+
+> **Dica:** Para compartilhar com amigos, envie este link direto:
+> `https://github.com/Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop/releases/latest/download/OtimizadorSoulForge-win-x64.zip`
+> *(Não use o botão verde **`Code → Download ZIP`** para rodar o app — ele contém apenas o código-fonte.)*
 
 ---
 
@@ -40,7 +45,7 @@ Aplicativo desktop Windows **100% local-first** (sem telemetria, sem analytics, 
 +---------------------------------v---------------------------------+
 |  AccountTabPage (WebView2 isolado por perfil)                     |
 |  %USERPROFILE%\.soulforge-desktop\profiles\<conta>\webview2       |
-|  + optimizer.user.js (5 abas, Fila de Aprovação, i18n PT-BR/EN)   |
+|  + optimizer.user.js (6 abas, Fusão separada, Fila de Aprovação)  |
 +---------------------------------+---------------------------------+
                                   | Mutex local + escrita atômica
 +---------------------------------v---------------------------------+

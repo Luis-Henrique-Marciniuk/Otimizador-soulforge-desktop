@@ -32,6 +32,7 @@ namespace SoulForgeDesktop
         private string _lang;
         private bool _initialized;
         private bool _assistantModeOn;
+        private bool _approvalRunning;
         private int _pendingCount;
         private string _pendingSummary;
         private TrayState _baseTrayState;
@@ -43,6 +44,8 @@ namespace SoulForgeDesktop
         public event Action<string> RosterBusUpdated;
         public event Action<AccountTabPage, string> LanguageChanged;
         public event Action<AccountTabPage, Exception> InitFailed;
+        public event Action<AccountTabPage, string> ScriptUpdateActionRequested;
+        public event Action<AccountTabPage, string> ExternalUrlRequested;
 
         public AccountTabPage(string profileName, bool isPrimary)
         {
@@ -72,6 +75,7 @@ namespace SoulForgeDesktop
         public string Language { get { return _lang; } }
         public bool IsInitialized { get { return _initialized; } }
         public bool AssistantModeOn { get { return _assistantModeOn; } }
+        public bool IsApprovalRunning { get { return _approvalRunning; } }
         public int PendingCount { get { return _pendingCount; } }
         public string PendingSummary { get { return _pendingSummary ?? string.Empty; } }
         public TrayState BaseTrayState { get { return _baseTrayState; } }
@@ -127,6 +131,7 @@ namespace SoulForgeDesktop
                 await _webView.EnsureCoreWebView2Async(env);
 
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+                _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
                 await RegisterOptimizerScriptAsync(appDir);
                 _webView.CoreWebView2.Navigate(GameUrl);
@@ -187,6 +192,14 @@ namespace SoulForgeDesktop
         public void FocusApprovalQueue()
         {
             PostHostMessage("{\"source\":\"sfo_host\",\"type\":\"focus_approval_queue\"}");
+        }
+
+        public void NotifyScriptUpdateReady(string version, int deferMinutes)
+        {
+            string envelope = "{\"source\":\"sfo_host\",\"type\":\"script_update_ready\",\"version\":"
+                + _json.Serialize(version ?? string.Empty)
+                + ",\"deferMinutes\":" + deferMinutes + "}";
+            PostHostMessage(envelope);
         }
 
         private void PostHostMessage(string envelope)
@@ -325,6 +338,44 @@ namespace SoulForgeDesktop
                 if (string.Equals(type, "approval_pending", StringComparison.OrdinalIgnoreCase))
                 {
                     HandleApprovalPending(msg);
+                }
+                else if (string.Equals(type, "approval_running", StringComparison.OrdinalIgnoreCase))
+                {
+                    object rObj;
+                    bool running = false;
+                    if (msg.TryGetValue("running", out rObj) && rObj != null)
+                    {
+                        bool.TryParse(Convert.ToString(rObj), out running);
+                    }
+                    if (_approvalRunning != running)
+                    {
+                        _approvalRunning = running;
+                        RaiseStateChanged();
+                    }
+                }
+                else if (string.Equals(type, "script_update_action", StringComparison.OrdinalIgnoreCase))
+                {
+                    string action = ReadString(msg, "action");
+                    Action<AccountTabPage, string> uHandler = ScriptUpdateActionRequested;
+                    if (uHandler != null && !string.IsNullOrEmpty(action))
+                    {
+                        uHandler(this, action);
+                    }
+                }
+                else if (string.Equals(type, "open_external_url", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawUrl = ReadString(msg, "url");
+                    Uri uri;
+                    if (Uri.TryCreate(rawUrl, UriKind.Absolute, out uri) &&
+                        (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        Action<AccountTabPage, string> eHandler = ExternalUrlRequested;
+                        if (eHandler != null)
+                        {
+                            eHandler(this, uri.AbsoluteUri);
+                        }
+                    }
                 }
                 else if (string.Equals(type, "safety_stop", StringComparison.OrdinalIgnoreCase))
                 {
@@ -524,6 +575,39 @@ namespace SoulForgeDesktop
             }
         }
 
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            if (e == null || string.IsNullOrEmpty(e.Uri))
+            {
+                return;
+            }
+            Uri uri;
+            if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out uri))
+            {
+                return;
+            }
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            string host = (uri.Host ?? string.Empty).ToLowerInvariant();
+            if (host == "jogar.soulforgeidle.com" ||
+                host.EndsWith(".soulforgeidle.com") ||
+                host == "accounts.google.com" ||
+                host == "discord.com" ||
+                host == "appleid.apple.com")
+            {
+                return;
+            }
+            e.Handled = true;
+            Action<AccountTabPage, string> eHandler = ExternalUrlRequested;
+            if (eHandler != null)
+            {
+                eHandler(this, uri.AbsoluteUri);
+            }
+        }
+
         private void RaiseStateChanged()
         {
             Action<AccountTabPage> handler = StateChanged;
@@ -577,6 +661,7 @@ namespace SoulForgeDesktop
                         if (_webView.CoreWebView2 != null)
                         {
                             _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+                            _webView.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
                         }
                     }
                     catch { }
