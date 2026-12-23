@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.3.1
+// @version      1.4.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.3.1'; // app/optimizer release version
+  const VERSION = '1.4.0'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -83,23 +83,208 @@
     document.documentElement.classList.toggle('sfo-norender', renderOff);
   }
   window.__sfdHide = (h) => { winHidden = !!h; setRender(!renderOff); };
+  // ----------------------------------------- DPS-first centralized balance & cap engine
+  // Plug future patch class caps into classCapOverrides keyed by subclassId or classId.
+  // Example: classCapOverrides: { espadachim: { crit: 0.85, aspd: 3.5 }, pistoleiro: { critDmg: 3.6 } }
+  const BALANCE_CONFIG = {
+    version: '1.0-dps-first',
+    profile: 'dps_first',
+    baseCaps: {
+      crit: 0.75,
+      critDmg: 3.0,
+      aspd: 3.0,
+      cdr: 0.50,
+      evade: 0.75,
+      dmgRed: 0.75,
+      lifesteal: 0.40,
+      extraHit: 0.60,
+      elemRes: 0.75,
+      guard: 0.60,
+    },
+    // Safety ceilings when dedicated passives/uniques allow overflowing base caps.
+    // Leave critDmg and aspd omitted to allow uncapped passive overflow unless patched.
+    hardCaps: {
+      crit: 1.0,
+      evade: 0.90,
+      cdr: 0.80,
+      dmgRed: 0.90,
+      elemRes: 0.90,
+      lifesteal: 0.60,
+      extraHit: 0.85,
+      guard: 0.75,
+    },
+    allowPassiveCapOverflow: true,
+    overflowableStats: ['crit', 'critDmg', 'aspd', 'cdr', 'evade', 'dmgRed'],
+    classCapOverrides: {},
+    roleWeights: {
+      dps: { dmg: 1.0, surv: 0.04, survHealed: 0.02, survCap: 1.5, survCapHealed: 1.0, tough: 0.05, heal: 0.0, wastedStatPenalty: 0.25 },
+      tank: { dmg: 0.75, surv: 0.55, survHealed: 0.35, survCap: 0, survCapHealed: 0, tough: 0.14, heal: 0.0, wastedStatPenalty: 0.10 },
+      heal: { dmg: 0.55, surv: 0.08, survHealed: 0.06, survCap: 0, survCapHealed: 0, tough: 0.06, heal: 0.35, wastedStatPenalty: 0.08 },
+    },
+    brecha: {
+      vulnBonus: 0.60,
+      durationSec: 6,
+      procCap: 0.04,
+      wbUptime: 0.35,
+      depthsUptime: 0.25,
+      farmUptime: 0.0,
+      bossShare: 0.5,
+    },
+    groupBonus: {
+      elem2: 1.07,
+      elem3: 1.12,
+      class2: 1.05,
+    },
+    reactions: {
+      derreter: 1.12,
+      vaporizar: 1.10,
+      sobrecarga: 1.09,
+      eletrocutar: 1.08,
+      congelar: 1.06,
+      eclipse: 1.10,
+      cristalizar: 1.04,
+    },
+    scoring: {
+      netDpsWeight: 0.75,
+      scoreWeight: 0.25,
+      reforgeDpsWeight: 0.80,
+      autoMinDpsGainPct: 0.3,
+      craftWorthDpsPct: 1.0,
+      fusionWorthDpsPct: 1.5,
+    },
+  };
+  function getClassCap(stat, heroOrClassId) {
+    const ov = BALANCE_CONFIG.classCapOverrides || {};
+    if (heroOrClassId && typeof heroOrClassId === 'object') {
+      const sub = String(heroOrClassId.subclassId || '').toLowerCase();
+      const cls = String(heroOrClassId.classId || '').toLowerCase();
+      if (sub && ov[sub] && Number.isFinite(ov[sub][stat])) return Number(ov[sub][stat]);
+      if (cls && ov[cls] && Number.isFinite(ov[cls][stat])) return Number(ov[cls][stat]);
+    } else if (heroOrClassId) {
+      const key = String(heroOrClassId).toLowerCase();
+      if (ov[key] && Number.isFinite(ov[key][stat])) return Number(ov[key][stat]);
+    }
+    const base = BALANCE_CONFIG.baseCaps ? BALANCE_CONFIG.baseCaps[stat] : undefined;
+    return Number.isFinite(base) ? Number(base) : Infinity;
+  }
+  function effectiveStatCap(stat, heroOrClassId, baseVal, passiveOverflow = 0) {
+    const raw = Number(baseVal);
+    const val = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+    const baseCap = getClassCap(stat, heroOrClassId);
+    const clampedBase = Number.isFinite(baseCap) ? Math.min(val, baseCap) : val;
+    const pOv = Number(passiveOverflow);
+    const canOverflow = !!BALANCE_CONFIG.allowPassiveCapOverflow
+      && Array.isArray(BALANCE_CONFIG.overflowableStats)
+      && BALANCE_CONFIG.overflowableStats.includes(stat)
+      && Number.isFinite(pOv) && pOv > 0;
+    if (!canOverflow) return clampedBase;
+    const total = clampedBase + pOv;
+    const hard = BALANCE_CONFIG.hardCaps ? BALANCE_CONFIG.hardCaps[stat] : undefined;
+    return Number.isFinite(hard) ? Math.min(total, Number(hard)) : total;
+  }
+  function isHeroMagic(hero, st) {
+    if (st && typeof st.magic === 'boolean') return st.magic;
+    const atk = Number((st && st.atk) || 0);
+    const matk = Number((st && st.matk) || 0);
+    if (matk !== atk && (matk > 0 || atk > 0)) return matk > atk;
+    const idStr = `${(hero && hero.subclassId) || ''} ${(hero && hero.classId) || ''} ${(hero && hero.name) || ''}`.toLowerCase();
+    return /\b(witch|healer|warlock|druid|sacerdotisa|mago|bruxo|feitic|priestess)\b/.test(idStr);
+  }
+  function computeHeroWastedStatPenalty(hero, st, role = 'dps') {
+    if (!st || typeof st !== 'object') return 0;
+    const r = (BALANCE_CONFIG.roleWeights && BALANCE_CONFIG.roleWeights[role]) ? role : 'dps';
+    const wCfg = BALANCE_CONFIG.roleWeights[r];
+    const maxScale = Number(wCfg.wastedStatPenalty || 0);
+    if (maxScale <= 0) return 0;
+    const magic = isHeroMagic(hero, st);
+    const atk = Math.max(0, Number(st.atk || 0));
+    const matk = Math.max(0, Number(st.matk || 0));
+    const totalAtk = atk + matk;
+    const fx = st.fx || {};
+    let wasteRatio = 0;
+    if (totalAtk > 0) {
+      const offAtk = magic ? atk : matk;
+      wasteRatio += (offAtk / totalAtk) * 0.65;
+    }
+    if (r === 'dps') {
+      const healPct = Math.max(0, Number(st.healPct || fx.healPct || 0));
+      const thorns = Math.max(0, Number(fx.thorns || 0));
+      if (healPct > 0) wasteRatio += Math.min(0.25, healPct * 0.25);
+      if (thorns > 0) wasteRatio += Math.min(0.15, thorns * 0.15);
+      const evCap = getClassCap('evade', hero);
+      const evVal = Math.max(0, Number(st.evade || 0));
+      if (Number.isFinite(evCap) && evVal > evCap && !(fx.passiveEvadeOverflow > 0)) {
+        wasteRatio += Math.min(0.2, (evVal - evCap) * 0.8);
+      }
+      const drCap = getClassCap('dmgRed', hero);
+      const drVal = Math.max(0, Number(st.dmgRed || fx.dmgRed || 0));
+      if (Number.isFinite(drCap) && drVal > drCap && !(fx.passiveDmgRedOverflow > 0)) {
+        wasteRatio += Math.min(0.2, (drVal - drCap) * 0.8);
+      }
+    }
+    return Math.min(0.35, Math.max(0, wasteRatio * maxScale));
+  }
+  function heroDpsEfficiency(hero, st, role = 'dps', passiveOverflowMap = null) {
+    const magic = isHeroMagic(hero, st);
+    const primaryStat = magic ? 'matk' : 'atk';
+    const fx = (st && st.fx) || {};
+    const ov = passiveOverflowMap || {};
+    if (!st || typeof st !== 'object') {
+      return { rawDps: 0, effectiveDps: 0, wastedPenalty: 0, primaryStat, magic, capsApplied: {} };
+    }
+    const primaryVal = Math.max(0, Number(magic ? (st.matk || 0) : (st.atk || 0)));
+    const aspdOv = Number(ov.aspd ?? fx.passiveAspdOverflow ?? st.passiveAspdOverflow ?? 0);
+    const critOv = Number(ov.crit ?? fx.passiveCritOverflow ?? st.passiveCritOverflow ?? 0);
+    const critDmgOv = Number(ov.critDmg ?? fx.passiveCritDmgOverflow ?? st.passiveCritDmgOverflow ?? 0);
+    const aspdEff = effectiveStatCap('aspd', hero, Math.max(0.1, Number(st.aspd || 1)), aspdOv);
+    const critEff = effectiveStatCap('crit', hero, Number(st.crit || 0), critOv);
+    const critMulEff = effectiveStatCap('critDmg', hero, 1.5 + Number(fx.critDmg || 0), critDmgOv);
+    const extraHitCap = getClassCap('extraHit', hero);
+    const extraHitEff = Math.min(Number.isFinite(extraHitCap) ? extraHitCap : 0.6, Math.max(0, Number(fx.extraHit || 0)));
+    const dmgMul = Math.max(0.05, Number(st.dmgMul || 1));
+    const critExpected = 1 + critEff * Math.max(0, critMulEff - 1);
+    const rawDps = primaryVal * aspdEff * dmgMul * critExpected * (1 + extraHitEff);
+    const wastedPenalty = computeHeroWastedStatPenalty(hero, st, role);
+    const effectiveDps = Number.isFinite(rawDps) ? rawDps * (1 - wastedPenalty) : 0;
+    return {
+      rawDps: Number.isFinite(rawDps) ? rawDps : 0,
+      effectiveDps,
+      wastedPenalty,
+      primaryStat,
+      magic,
+      capsApplied: { aspd: aspdEff, crit: critEff, critMul: critMulEff, extraHit: extraHitEff },
+    };
+  }
+  function dpsCombinedScore(netDeltaPct, scoreDeltaPct) {
+    const sc = BALANCE_CONFIG.scoring || { netDpsWeight: 0.75, scoreWeight: 0.25 };
+    const n = Number.isFinite(Number(netDeltaPct)) ? Number(netDeltaPct) : 0;
+    const s = Number.isFinite(Number(scoreDeltaPct)) ? Number(scoreDeltaPct) : 0;
+    return n * Number(sc.netDpsWeight ?? 0.75) + s * Number(sc.scoreWeight ?? 0.25);
+  }
+  function formatDpsDelta(netPct, scorePct = null, opts = null) {
+    const n = Number.isFinite(Number(netPct)) ? Number(netPct) : 0;
+    const sTxt = (x) => `${x >= 0 ? '+' : ''}${x.toFixed(1)}%`;
+    const unit = (typeof L === 'function') ? L('DPS líq.', 'net DPS') : 'DPS líq.';
+    let out = `${sTxt(n)} ${unit}`;
+    if (opts && opts.withScore && scorePct != null && Number.isFinite(Number(scorePct))) {
+      out += ` · ${sTxt(Number(scorePct))} score`;
+    }
+    return out;
+  }
+
   const CFG = {
     // Objective = log(TOTAL team damage/s) + Σ weight × log(hero survival) + log(healers' heal/s).
-    // Damage is summed in absolute value: whoever hits harder weighs more, and the tank's damage counts
-    // for what it actually deals. 10% more tank survival is worth the same as 10% more team damage.
-    survWeight: { dps: 0.10, tank: 1, heal: 0.10 },
-    // a DPS twice as tough as with today's gear is safe: more toughness is worth nothing. Without the cap, a weapon with
-    // a little lifesteal read as "never dies" (200x) and an Arcane weapon worth +12% XP/h in the real hunt lost (Dec 17)
-    survCap: { dps: 2 },
-    // your rule (Dec 17): with a healer in the party a DPS plays for damage. As tough as with today's gear is enough,
-    // and below that toughness weighs half as much (10% less toughness costs what 0.5% less damage does)
-    survCapHealed: { dps: 1 },
-    survWeightHealed: { dps: 0.05 },
-    // a DPS's raw toughness (HP × DEF × evasion, no lifesteal or regen) on its own: 10% less of it costs what 1.5% less
-    // team damage does. -20% HP and -16% DEF (-33%) needs over +6% team damage, about +12% ATK for a DPS doing half of
-    // it; the Arcane Shurikens (+36% damage, -6% HP, no lifesteal) still win easily
-    toughW: 0.15,
-    healWeight: 1,
+    // DPS-first baseline weights come from BALANCE_CONFIG.roleWeights (presets may override).
+    survWeight: {
+      dps: BALANCE_CONFIG.roleWeights.dps.surv,
+      tank: BALANCE_CONFIG.roleWeights.tank.surv,
+      heal: BALANCE_CONFIG.roleWeights.heal.surv,
+    },
+    survCap: { dps: BALANCE_CONFIG.roleWeights.dps.survCap },
+    survCapHealed: { dps: BALANCE_CONFIG.roleWeights.dps.survCapHealed },
+    survWeightHealed: { dps: BALANCE_CONFIG.roleWeights.dps.survHealed },
+    toughW: BALANCE_CONFIG.roleWeights.dps.tough,
+    healWeight: BALANCE_CONFIG.roleWeights.heal.heal,
     progScoreShare: 0.82,   // progress bar: share of a party plan spent scoring lineups (measured: 93 of 114 s; the rest: real combat checks)
     progHuntShare: 0.7,     // …and of each real check spent on the hunt (measured ~1.5 of 2.1 s; the rest: the boss)
     dropWeight: 0.35,       // log weight of the party's drop bonus while hunting (XP counts in full; see teamScore)
@@ -429,6 +614,11 @@
   };
   const FUSE_BOND_LEG_KEY = 'sfo.fuseBondRuneOnlyLegendaryPlus';
   const isFuseBondRuneOnlyLegendaryPlus = () => lsGet(FUSE_BOND_LEG_KEY, true) !== false;
+  const MAX_TECHNIQUE_RANK = 5;
+  const getMaxTechniqueRank = () => {
+    const dyn = GAME && Number(GAME.maxTechniqueRank || GAME.TECHNIQUE_MAX || GAME.techMax || 0);
+    return dyn > 0 ? dyn : MAX_TECHNIQUE_RANK;
+  };
   let TEAM_RECS = null, SKILL_RECS = null, HERO_IMPS = null, REC_MODE = 'farm', REC_BUSY = false;
   const HOME_MODE_KEY = 'sfo.homeMode';
   const VALID_REC_MODES = ['farm', 'wb', 'depths'];
@@ -447,6 +637,15 @@
   let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false;
   let FUSION_SIM = null, FUSION_BUSY = false, NIMA_BUSY = false;
   let ASC_SIM = null, ASC_BUSY = false;
+  let EXP_SIM = null, EXP_BUSY = false, EXP_SIM_FOCUS = 'xp', EXP_SIM_HOURS = 8, FORGE_SUBTAB = 'forge';
+  let LAST_PREVIEW_REPORT = null;
+  let PREVIEW_FILTER = 'all'; // 'all' | 'free_gear' | 'forge_fusion'
+  const classifyPreviewGroup = (cat) => {
+    const c = String(cat || '').toLowerCase();
+    if (/^(improve_team|gear|skills|auto_equip_swap)$/.test(c)) return 'free_gear';
+    if (/^(reforge|forge|transfer|fusion|ascend|armor_ascend|nima|blacksmith)/.test(c)) return 'forge_fusion';
+    return 'other';
+  };
   let MARKET_FILTER = { currency: 'all', ascensionOnly: false, affordableOnly: false, maxBudget: 0 };
   const OAUTH_HOSTS = ['accounts.google.com', 'discord.com', 'discordapp.com', 'appleid.apple.com', 'login.microsoftonline.com'];
   const VOTE_URL_RX = /(?:^|[/?&._-])(voto|vote|voting|topg|gtop|mmorpg|top100|ranking|ballot|topgames|rpg-paradize)(?:$|[/?&._-])/i;
@@ -682,6 +881,7 @@
       id: 'apv-' + (++APPROVAL_SEQ),
       category: item.category || 'misc',
       categoryLabel: item.categoryLabel || item.category || 'Ação',
+      previewGroup: item.previewGroup || classifyPreviewGroup(item.category),
       title: item.title,
       details: Array.isArray(item.details) ? item.details.slice(0, 8) : (item.details ? [String(item.details)] : []),
       cost: item.cost || '',
@@ -925,6 +1125,433 @@
     const tm = (t) => new Date(t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     return `${tm(x.t)}${x.n > 1 ? ` (×${x.n}, last ${tm(x.last)})` : ''} [${x.v} · ${x.game}] ${x.kind}: ${x.what} — ${x.detail}${x.act ? ` | doing: ${x.act}` : ''}${x.ctx ? ` | ${x.ctx}` : ''}`;
   }).join('\n');
+
+  // ------------------------------------------------------ local schema drift & invariants detector
+  const DRIFT_SNAP_KEY = 'sfo.schemaSnapshot';
+  const DRIFT_LOG_KEY = 'sfo.driftLog';
+  const DRIFT_LOG_MAX = 40;
+  const DRIFT_DEBOUNCE_MS = 4000;
+  const DRIFT_SAVE_INTERVAL_MS = 60000;
+  const DRIFT_MODULES = ['party', 'roster', 'inventory', 'forge', 'fusion', 'market', 'expeditions'];
+  let LAST_DRIFT_REPORT = null;
+  let LAST_DRIFT_CHECK_AT = 0;
+  let LAST_DRIFT_SAVE_AT = 0;
+  let DRIFT_DISMISSED_SIG = '';
+
+  const driftProfileKey = () => `${DRIFT_SNAP_KEY}.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
+  function loadDriftSnapshot() {
+    try {
+      const snap = lsGet(driftProfileKey(), null);
+      if (!snap || typeof snap !== 'object' || typeof snap.schemaSignature !== 'string' || !snap.schemaSignature) {
+        return null;
+      }
+      if (!snap.moduleKeys || typeof snap.moduleKeys !== 'object') snap.moduleKeys = {};
+      return snap;
+    } catch (_) {
+      return null;
+    }
+  }
+  function saveDriftSnapshot(snap) {
+    try {
+      if (!snap || typeof snap !== 'object' || typeof snap.schemaSignature !== 'string') return false;
+      lsSet(driftProfileKey(), snap);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  function getDriftLog() {
+    try {
+      const arr = lsGet(DRIFT_LOG_KEY, []);
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+      return [];
+    }
+  }
+  function clearDriftLog() {
+    try { lsSet(DRIFT_LOG_KEY, []); } catch (_) { /* ignore */ }
+    LAST_DRIFT_REPORT = null;
+    DRIFT_DISMISSED_SIG = '';
+  }
+  function pushDriftLog(entry) {
+    try {
+      const list = getDriftLog();
+      const row = {
+        t: Date.now(),
+        v: VERSION,
+        module: String((entry && entry.module) || 'unknown').slice(0, 60),
+        kind: String((entry && entry.kind) || 'drift').slice(0, 40),
+        field: String((entry && entry.field) || '').slice(0, 120),
+        msg: String((entry && entry.msg) || '').slice(0, 260),
+        n: 1,
+      };
+      const dupIdx = list.slice(0, 5).findIndex((x) => x && x.module === row.module && x.kind === row.kind && x.field === row.field && x.msg === row.msg);
+      if (dupIdx >= 0) {
+        const hit = list.splice(dupIdx, 1)[0];
+        hit.n = (hit.n || 1) + 1;
+        hit.last = row.t;
+        list.unshift(hit);
+      } else {
+        list.unshift(row);
+      }
+      list.length = Math.min(list.length, DRIFT_LOG_MAX);
+      lsSet(DRIFT_LOG_KEY, list);
+    } catch (_) { /* never breaks optimizer */ }
+  }
+  function recordDriftEvent(moduleName, message, kind = 'runtime_error') {
+    try {
+      const mod = String(moduleName || 'ui').slice(0, 60);
+      const msg = String(message || '').slice(0, 260);
+      pushDriftLog({ module: mod, kind, field: '', msg });
+      const prev = LAST_DRIFT_REPORT || {
+        hasDrift: true,
+        scriptVersion: VERSION,
+        profile: typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default',
+        timestamp: new Date().toISOString(),
+        schemaSignature: '',
+        modulesAffected: [],
+        missingFields: [],
+        invalidValues: [],
+      };
+      if (!prev.modulesAffected.includes(mod)) prev.modulesAffected.push(mod);
+      prev.invalidValues.push(`${mod}: ${msg}`);
+      if (prev.invalidValues.length > 20) prev.invalidValues = prev.invalidValues.slice(-20);
+      prev.hasDrift = true;
+      prev.timestamp = new Date().toISOString();
+      prev.driftKey = `${prev.modulesAffected.slice().sort().join(',')}|${prev.missingFields.length}|${prev.invalidValues.length}`;
+      LAST_DRIFT_REPORT = prev;
+    } catch (_) { /* never breaks optimizer */ }
+  }
+  function driftSortedKeys(obj, max = 32) {
+    try {
+      if (!obj || typeof obj !== 'object') return [];
+      return Object.keys(obj).sort().slice(0, max);
+    } catch (_) {
+      return [];
+    }
+  }
+  function detectSchemaDrift(save, game, opts) {
+    const o = opts || {};
+    const now = Date.now();
+    if (!o.force && LAST_DRIFT_REPORT && (now - LAST_DRIFT_CHECK_AT) < DRIFT_DEBOUNCE_MS) {
+      return LAST_DRIFT_REPORT;
+    }
+    LAST_DRIFT_CHECK_AT = now;
+    const profile = typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default';
+    const modsAffected = new Set();
+    const missingFields = [];
+    const invalidValues = [];
+    const addMissing = (mod, field) => {
+      modsAffected.add(mod);
+      const k = `${mod}.${field}`;
+      if (!missingFields.includes(k)) missingFields.push(k);
+    };
+    const addInvalid = (mod, field, detail) => {
+      modsAffected.add(mod);
+      const k = `${mod}.${field}: ${detail}`;
+      if (!invalidValues.includes(k) && invalidValues.length < 30) invalidValues.push(k);
+    };
+
+    const g = game || (typeof GAME !== 'undefined' ? GAME : null);
+    const maxTech = (typeof getMaxTechniqueRank === 'function') ? getMaxTechniqueRank() : 5;
+    const validSlots = new Set([
+      ...(Array.isArray(typeof SLOTS !== 'undefined' ? SLOTS : null) ? SLOTS : []),
+      'weapon', 'offhand', 'armor', 'helm', 'head_top', 'head_mid', 'head_low', 'cloak', 'gloves', 'shoes', 'boots', 'accessory', 'accessory2', 'ring', 'amulet', 'necklace', 'belt', 'pet',
+    ]);
+    const prevSnap = loadDriftSnapshot();
+    const moduleKeys = {};
+
+    try {
+      if (!save || typeof save !== 'object') {
+        addMissing('party', 'save');
+      } else {
+        const topKeys = driftSortedKeys(save, 60);
+        moduleKeys._root = topKeys;
+
+        // 1) party
+        const heroes = save.heroes;
+        if (!Array.isArray(heroes)) {
+          addMissing('party', 'heroes');
+        } else {
+          moduleKeys.party = heroes[0] ? driftSortedKeys(heroes[0], 30) : [];
+          if (heroes.length === 0 && (!prevSnap || (prevSnap.partyCount || 0) > 0)) {
+            addInvalid('party', 'heroes', 'empty array');
+          }
+          for (let i = 0; i < heroes.length; i++) {
+            const h = heroes[i];
+            if (!h || typeof h !== 'object') { addInvalid('party', `heroes[${i}]`, 'non-object'); continue; }
+            for (const req of ['uid', 'name', 'baseLevel', 'rarity', 'equipment']) {
+              if (!(req in h) || h[req] === undefined) addMissing('party', `hero.${req}`);
+            }
+            if ('baseLevel' in h && (!Number.isFinite(Number(h.baseLevel)) || Number(h.baseLevel) < 1)) {
+              addInvalid('party', 'hero.baseLevel', String(h.baseLevel));
+            }
+            if ('rarity' in h && (!Number.isFinite(Number(h.rarity)) || Number(h.rarity) < 0 || Number(h.rarity) > 10)) {
+              addInvalid('party', 'hero.rarity', String(h.rarity));
+            }
+            if (h.technique != null && (!Number.isFinite(Number(h.technique)) || Number(h.technique) < 0 || Number(h.technique) > maxTech)) {
+              addInvalid('party', 'hero.technique', `${h.technique} > max ${maxTech}`);
+            }
+            if (g && typeof g.X5 === 'function') {
+              try {
+                const st = g.X5(save, h);
+                if (st && typeof heroDpsEfficiency === 'function') {
+                  const eff = heroDpsEfficiency(h, st, 'dps');
+                  if (!Number.isFinite(eff.rawDps) || !Number.isFinite(eff.effectiveDps)) {
+                    addInvalid('party', 'hero.dps', 'NaN/Infinity');
+                  }
+                } else if (st && 'atk' in st && !Number.isFinite(Number(st.atk))) {
+                  addInvalid('party', 'hero.dps', 'atk NaN/Infinity');
+                }
+              } catch (e) {
+                addInvalid('party', 'hero.dps', 'X5 error');
+              }
+            }
+          }
+        }
+
+        // 2) roster
+        const roster = save.roster;
+        if (!Array.isArray(roster)) {
+          addMissing('roster', 'roster');
+        } else {
+          moduleKeys.roster = roster[0] ? driftSortedKeys(roster[0], 30) : [];
+          for (let i = 0; i < Math.min(roster.length, 25); i++) {
+            const h = roster[i];
+            if (!h || typeof h !== 'object') { addInvalid('roster', `roster[${i}]`, 'non-object'); continue; }
+            if (!('uid' in h)) addMissing('roster', 'hero.uid');
+            if ('rarity' in h && (!Number.isFinite(Number(h.rarity)) || Number(h.rarity) < 0 || Number(h.rarity) > 10)) {
+              addInvalid('roster', 'hero.rarity', String(h.rarity));
+            }
+            if (h.technique != null && (!Number.isFinite(Number(h.technique)) || Number(h.technique) < 0 || Number(h.technique) > maxTech)) {
+              addInvalid('roster', 'hero.technique', `${h.technique} > max ${maxTech}`);
+            }
+          }
+        }
+
+        // 3) inventory
+        const bag = save.bag;
+        if (!Array.isArray(bag)) {
+          addMissing('inventory', 'bag');
+        } else {
+          moduleKeys.inventory = bag[0] ? driftSortedKeys(bag[0], 24) : [];
+          for (let i = 0; i < Math.min(bag.length, 40); i++) {
+            const it = bag[i];
+            if (!it || typeof it !== 'object') { addInvalid('inventory', `bag[${i}]`, 'non-object'); continue; }
+            if (!('uid' in it)) addMissing('inventory', 'item.uid');
+            if (!('defId' in it)) addMissing('inventory', 'item.defId');
+            if ('rarity' in it && (!Number.isFinite(Number(it.rarity)) || Number(it.rarity) < 0 || Number(it.rarity) > 10)) {
+              addInvalid('inventory', 'item.rarity', String(it.rarity));
+            }
+            const rawSlot = it.slot || (g && g.B && it.defId && g.B[it.defId] ? g.B[it.defId].slot : null);
+            if (rawSlot != null && !validSlots.has(String(rawSlot))) {
+              addInvalid('inventory', 'item.slot', String(rawSlot));
+            }
+            if (it.refine != null && (!Number.isFinite(Number(it.refine)) || Number(it.refine) < 0)) {
+              addInvalid('inventory', 'item.refine', String(it.refine));
+            }
+            if (it.stars != null && (!Number.isFinite(Number(it.stars)) || Number(it.stars) < 0)) {
+              addInvalid('inventory', 'item.stars', String(it.stars));
+            }
+          }
+        }
+        if (!save.materials || typeof save.materials !== 'object') {
+          addMissing('inventory', 'materials');
+        }
+
+        // 4) forge
+        if (!('gold' in save) || !Number.isFinite(Number(save.gold))) {
+          addInvalid('forge', 'gold', String(save.gold));
+        }
+        if (!save.materials || typeof save.materials !== 'object') {
+          addMissing('forge', 'materials');
+        }
+        if (save.smithReforge != null) {
+          if (typeof save.smithReforge !== 'object' || !('uid' in save.smithReforge) || !Array.isArray(save.smithReforge.affixes)) {
+            addInvalid('forge', 'smithReforge', 'invalid shape');
+          }
+        }
+        moduleKeys.forge = save.smithReforge && typeof save.smithReforge === 'object' ? driftSortedKeys(save.smithReforge, 16) : (save.materials ? ['materials'] : []);
+        if (g) {
+          if (!g.B || typeof g.B !== 'object') addMissing('forge', 'GAME.B');
+          if (typeof g.tx !== 'function') addMissing('forge', 'GAME.tx');
+          if (typeof g.lJ !== 'function') addMissing('forge', 'GAME.lJ');
+        }
+
+        // 5) fusion
+        if (!save.materials || typeof save.materials !== 'object') {
+          addMissing('fusion', 'materials');
+        }
+        if ('pets' in save) {
+          if (!Array.isArray(save.pets)) {
+            addInvalid('fusion', 'pets', 'non-array');
+          } else {
+            moduleKeys.fusion = save.pets[0] ? driftSortedKeys(save.pets[0], 20) : [];
+            for (let i = 0; i < Math.min(save.pets.length, 25); i++) {
+              const p = save.pets[i];
+              if (p && 'rarity' in p && (!Number.isFinite(Number(p.rarity)) || Number(p.rarity) < 0 || Number(p.rarity) > 10)) {
+                addInvalid('fusion', 'pet.rarity', String(p.rarity));
+              }
+            }
+          }
+        } else {
+          moduleKeys.fusion = [];
+        }
+        if (g) {
+          if (g.fuseCost && typeof g.fuseCost !== 'function') addInvalid('fusion', 'GAME.fuseCost', 'non-function');
+          if (g.heroPartners && typeof g.heroPartners !== 'function') addInvalid('fusion', 'GAME.heroPartners', 'non-function');
+        }
+
+        // 6) market
+        if (!('gold' in save) || !Number.isFinite(Number(save.gold))) {
+          addInvalid('market', 'gold', String(save.gold));
+        }
+        if ('souls' in save && !Number.isFinite(Number(save.souls))) {
+          addInvalid('market', 'souls', String(save.souls));
+        }
+        let offers = o.bmOffers;
+        if (offers === undefined && typeof bmOffers === 'function') {
+          try { offers = bmOffers(); } catch (_) { offers = null; }
+        }
+        if (offers != null) {
+          if (!Array.isArray(offers)) {
+            addInvalid('market', 'bmOffers', 'non-array');
+          } else {
+            moduleKeys.market = offers[0] ? driftSortedKeys(offers[0], 20) : [];
+            for (let i = 0; i < Math.min(offers.length, 25); i++) {
+              const of = offers[i];
+              if (!of || typeof of !== 'object' || ('price' in of && !Number.isFinite(Number(of.price)))) {
+                addInvalid('market', 'bmOffers.price', String(of && of.price));
+              }
+            }
+          }
+        } else {
+          moduleKeys.market = [];
+        }
+
+        // 7) expeditions
+        const expObj = save.expeditions;
+        if (expObj != null && typeof expObj !== 'object') {
+          addInvalid('expeditions', 'expeditions', 'non-object');
+        }
+        if (save.expRuns != null && !Array.isArray(save.expRuns)) {
+          addInvalid('expeditions', 'expRuns', 'non-array');
+        }
+        moduleKeys.expeditions = expObj && typeof expObj === 'object' ? driftSortedKeys(expObj, 20) : [];
+        if (g && g.expSlots && typeof g.expSlots !== 'function') {
+          addInvalid('expeditions', 'GAME.expSlots', 'non-function');
+        }
+
+        // Compare against previous healthy snapshot for removed keys
+        if (prevSnap && prevSnap.moduleKeys && typeof prevSnap.moduleKeys === 'object') {
+          for (const mod of ['party', 'roster', 'inventory', 'forge', 'fusion', 'market', 'expeditions']) {
+            const oldKeys = Array.isArray(prevSnap.moduleKeys[mod]) ? prevSnap.moduleKeys[mod] : [];
+            const newSet = new Set(Array.isArray(moduleKeys[mod]) ? moduleKeys[mod] : []);
+            if (oldKeys.length && newSet.size) {
+              for (const k of oldKeys) {
+                if (!newSet.has(k)) addMissing(mod, k);
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      addInvalid('detector', 'exception', e && e.message ? e.message : String(e));
+    }
+
+    const sigParts = DRIFT_MODULES.map((m) => `${m}:${(moduleKeys[m] || []).join(',')}`);
+    const schemaSignature = `${VERSION}|${sigParts.join(';')}`;
+    const modulesAffected = [...modsAffected];
+    const hasDrift = modulesAffected.length > 0 || missingFields.length > 0 || invalidValues.length > 0;
+    const driftKey = hasDrift ? `${modulesAffected.slice().sort().join(',')}|${missingFields.slice().sort().join(',')}|${invalidValues.slice(0, 8).join(',')}` : '';
+    const report = {
+      hasDrift,
+      scriptVersion: VERSION,
+      profile,
+      timestamp: new Date().toISOString(),
+      schemaSignature,
+      modulesAffected,
+      missingFields,
+      invalidValues,
+      driftKey,
+    };
+    LAST_DRIFT_REPORT = report;
+
+    if (!hasDrift) {
+      const sigChanged = !prevSnap || prevSnap.schemaSignature !== schemaSignature;
+      if (sigChanged || (now - LAST_DRIFT_SAVE_AT) >= DRIFT_SAVE_INTERVAL_MS) {
+        saveDriftSnapshot({
+          scriptVersion: VERSION,
+          profile,
+          schemaSignature,
+          moduleKeys,
+          partyCount: save && Array.isArray(save.heroes) ? save.heroes.length : 0,
+          lastHealthyAt: report.timestamp,
+        });
+        LAST_DRIFT_SAVE_AT = now;
+      }
+    } else {
+      for (const f of missingFields.slice(0, 8)) {
+        const mod = f.split('.')[0] || 'unknown';
+        pushDriftLog({ module: mod, kind: 'missing_field', field: f, msg: `missing ${f}` });
+      }
+      for (const iv of invalidValues.slice(0, 8)) {
+        const mod = iv.split('.')[0].split(':')[0] || 'unknown';
+        pushDriftLog({ module: mod, kind: 'invalid_value', field: iv.split(':')[0] || '', msg: iv });
+      }
+    }
+    return report;
+  }
+  function buildDriftDiagnosticJson() {
+    const rep = LAST_DRIFT_REPORT || {
+      scriptVersion: VERSION,
+      profile: typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default',
+      timestamp: new Date().toISOString(),
+      modulesAffected: [],
+      missingFields: [],
+      invalidValues: [],
+    };
+    const driftErrs = getDriftLog().slice(0, 10).map((e) => `[${e.v}] ${e.module}/${e.kind}: ${e.msg}${e.n > 1 ? ` (x${e.n})` : ''}`);
+    const runtimeErrs = (typeof lsGet === 'function' ? (lsGet(ERR_KEY, []) || []) : []).slice(0, 5).map((x) => `[${x.v || VERSION}] ${x.kind || 'err'}: ${String(x.what || '').slice(0, 100)}`);
+    return {
+      scriptVersion: VERSION,
+      profile: typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default',
+      timestamp: rep.timestamp || new Date().toISOString(),
+      modulesAffected: Array.isArray(rep.modulesAffected) ? rep.modulesAffected.slice(0, 12) : [],
+      missingFields: Array.isArray(rep.missingFields) ? rep.missingFields.slice(0, 20) : [],
+      invalidValues: Array.isArray(rep.invalidValues) ? rep.invalidValues.slice(0, 20) : [],
+      lastErrors: [...driftErrs, ...runtimeErrs].slice(0, 15),
+    };
+  }
+  async function copyDriftDiagnostic() {
+    const text = JSON.stringify(buildDriftDiagnosticJson(), null, 2);
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (_) { ok = false; }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (_) { ok = false; }
+    }
+    try {
+      setStatus(ok
+        ? L('Diagnóstico copiado (JSON pronto para colar na IDE).', 'Diagnostics copied (JSON ready to paste in IDE).')
+        : L('Não foi possível copiar automaticamente. Use __sfoDebug.buildDriftDiagnosticJson().', 'Could not copy automatically. Use __sfoDebug.buildDriftDiagnosticJson().'));
+    } catch (_) { /* ignore */ }
+    return ok ? text : null;
+  }
   // optimizer crashes are reported with console.error('[Optimizer] …', error): those are kept too (once per page)
   if (!window.__sfoErrHook) {
     window.__sfoErrHook = true;
@@ -1811,6 +2438,7 @@
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
     }
     log('formulas loaded', src, names);
+    try { if (typeof liveSave === 'function' && liveSave()) detectSchemaDrift(liveSave(), GAME, { force: true }); } catch (_) { /* ignore */ }
     return GAME;
   }
 
@@ -1894,19 +2522,22 @@
     return s;
   }
   /** How much of the monsters' damage the hero actually takes, by element (advantage + resistance). */
-  const intakeMul = (st, hero, mix) => (mix.length ? mix.reduce((a, m) =>
-    a + m.w * elemVs(m.el, hero.element) * (1 - Math.min(0.75, (st.fx && st.fx.elemRes && st.fx.elemRes[m.el]) || 0)), 0) : 1);
+  const intakeMul = (st, hero, mix) => {
+    const resCap = getClassCap('elemRes', hero);
+    return mix.length ? mix.reduce((a, m) =>
+      a + m.w * elemVs(m.el, hero.element) * (1 - Math.min(Number.isFinite(resCap) ? resCap : 0.75, (st.fx && st.fx.elemRes && st.fx.elemRes[m.el]) || 0)), 0) : 1;
+  };
 
   // ------------------------------------------------- combat model
   /**
    * Steady-state combat cycle: how much damage/s, heal/s and survival the hero has.
-   * ctx: { atkMul, aoeTargets, refInc (reference raw damage/s), nHeroes }
+   * ctx: { atkMul, aoeTargets, refInc (reference raw damage/s), nHeroes, role }
    */
   function model(st, hero, ctx) {
     const { SK, SUM } = GAME;
     const fx = st.fx || {}, tr = st.tr || {};
-    const crit = Math.min(1, st.crit || 0);
-    const critMul = 1.5 + (fx.critDmg || 0);
+    const crit = effectiveStatCap('crit', hero, st.crit || 0, fx.passiveCritOverflow || st.passiveCritOverflow || 0);
+    const critMul = effectiveStatCap('critDmg', hero, 1.5 + (fx.critDmg || 0), fx.passiveCritDmgOverflow || 0);
     const wEl = hero.equipment.weapon && hero.equipment.weapon.element;
     const syn = wEl && wEl === hero.element ? 1.12 : 1; // weapon of the same element as the hero
     const elemBonus = (el) => (1 + ((el && fx.elemDmg && fx.elemDmg[el]) || 0)) * syn;
@@ -1916,8 +2547,10 @@
     const hit = (raw, el, guaranteed) => vsPool(raw * elemBonus(el), el, ctx.pool, crit, critMul, guaranteed);
 
     // basic attack
-    const interval = Math.max(2, Math.round(10 / st.aspd)) / 10;
-    const basicHit = hit(A(st.magic) * (st.basicMul ?? 1) * dmgMul, wEl, false) * (1 + Math.min(0.6, fx.extraHit || 0));
+    const aspdEff = effectiveStatCap('aspd', hero, st.aspd || 1, fx.passiveAspdOverflow || 0);
+    const interval = Math.max(2, Math.round(10 / Math.max(0.1, aspdEff))) / 10;
+    const extraCap = getClassCap('extraHit', hero);
+    const basicHit = hit(A(st.magic) * (st.basicMul ?? 1) * dmgMul, wEl, false) * (1 + Math.min(Number.isFinite(extraCap) ? extraCap : 0.6, fx.extraHit || 0));
 
     // loadout skills (Aegis: every heal also gives a shield worth that share of it, absorbing like more healing)
     const shield = 1 + Math.min(1, fx.healShield || 0);
@@ -1927,7 +2560,9 @@
       if (!c || lv <= 0 || c.kind === 'passive') continue;
       const pow = (c.power ? c.power[0] + c.power[1] * (lv - 1) : 0) * (c.exclusive ? 1 + (st.exclusivePct || 0) : 1);
       const cost = Math.max(0, Math.round(c.sp * (1 + (tr.spCost || 0))));
-      const cd = Math.max(0.1, c.cooldown * (1 - (fx.cdr || 0)) * (1 - (st.cdr || 0)));
+      const rawCdr = Math.max(0, 1 - (1 - (fx.cdr || 0)) * (1 - (st.cdr || 0)));
+      const cdrEff = effectiveStatCap('cdr', hero, rawCdr, fx.passiveCdrOverflow || 0);
+      const cd = Math.max(0.1, c.cooldown * (1 - cdrEff));
       const sk = { id, name: c.name, cost, cd, dmg: 0, heal: 0, selfHeal: 0, summon: SUM[id] || null, hits: c.hits || 1 };
       if (c.kind === 'damage' || c.kind === 'multi' || c.kind === 'aoe') {
         const targets = c.kind === 'aoe' ? ctx.aoeTargets : 1;
@@ -1974,20 +2609,23 @@
     }
 
     // survival
-    const ev = Math.min(0.75, st.evade || 0);
+    const ev = effectiveStatCap('evade', hero, st.evade || 0, fx.passiveEvadeOverflow || 0);
+    const guardCap = getClassCap('guard', hero);
     // 1 HP is worth this much raw monster damage (DEF, evasion, element and resistance)
-    const mit = (100 + (st.def || 0)) / 100 / (1 - ev) / Math.max(0.05, intakeMul(st, hero, ctx.mix)) / (1 - Math.min(0.6, ctx.guard || 0));
+    const mit = (100 + (st.def || 0)) / 100 / (1 - ev) / Math.max(0.05, intakeMul(st, hero, ctx.mix)) / (1 - Math.min(Number.isFinite(guardCap) ? guardCap : 0.6, ctx.guard || 0));
     const ehp = st.maxHp * mit;
     const thorns = (fx.thorns || 0) * (ctx.refInc / mit);
     dps += thorns;
     if (thorns) parts.push({ name: 'Thorns', dps: thorns });
-    const sustain = st.maxHp * (st.hpRegen || 0) + Math.min(0.3, fx.lifesteal || 0) * dps + selfHeal;
+    const lsCap = getClassCap('lifesteal', hero);
+    const sustain = st.maxHp * (st.hpRegen || 0) + Math.min(Number.isFinite(lsCap) ? lsCap : 0.4, fx.lifesteal || 0) * dps + selfHeal;
     const net = Math.max(ctx.refInc * 0.05, ctx.refInc - sustain * mit);
     const surv = ehp / net;
 
     // raw toughness (HP, DEF, evasion; no sustain) against the reference: 1 = as tough as the reference gear
     const tough = ehp / Math.max(1e-9, ctx.refInc * CFG.survHorizonS);
-    return { dps: Math.max(1e-6, dps), heal, surv, ehp, tough, sustain, parts, hunt: !!ctx.hunt, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
+    const wastedPenalty = computeHeroWastedStatPenalty(hero, st, (ctx && ctx.role) || 'dps');
+    return { dps: Math.max(1e-6, dps), heal, surv, ehp, tough, sustain, wastedPenalty, parts, hunt: !!ctx.hunt, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
   }
 
   function teamScore(rs, role) {
@@ -1996,14 +2634,14 @@
     rs.forEach((r, i) => {
       dmg += r.m.dps;
       if (role[i] === 'off') return;
-      const cap = (healed ? CFG.survCapHealed : CFG.survCap)[role[i]];
-      const w = (healed ? CFG.survWeightHealed : CFG.survWeight)[role[i]] ?? CFG.survWeight[role[i]] ?? 0.1;
-      // measured against the cap (0 = safe), so lineups with and without a healer compare fairly
-      // above the cap, sustain (lifesteal, regen) is worth nothing more, but raw toughness (HP, DEF, evasion) always
-      // counts on its own (CFG.toughW): your rule (Dec 17), even +5-7% ATK must not cost 20% HP and 16% DEF
-      s += cap ? w * Math.log(Math.max(1e-6, Math.min(cap, r.m.surv) / cap)) + CFG.toughW * Math.log(Math.max(1e-6, r.m.tough || 1))
+      const rw = (BALANCE_CONFIG.roleWeights && BALANCE_CONFIG.roleWeights[role[i]]) || BALANCE_CONFIG.roleWeights.dps;
+      const cap = (healed ? CFG.survCapHealed : CFG.survCap)[role[i]] ?? (healed ? rw.survCapHealed : rw.survCap);
+      const w = (healed ? CFG.survWeightHealed : CFG.survWeight)[role[i]] ?? CFG.survWeight[role[i]] ?? rw.surv ?? 0.04;
+      const toughW = role[i] === 'dps' ? (CFG.toughW ?? rw.tough ?? 0.05) : (rw.tough ?? 0.06);
+      s += cap ? w * Math.log(Math.max(1e-6, Math.min(cap, r.m.surv) / cap)) + toughW * Math.log(Math.max(1e-6, r.m.tough || 1))
         : w * Math.log(Math.max(1e-6, r.m.surv));
-      if (role[i] === 'heal') s += CFG.healWeight * Math.log(1 + r.m.heal);
+      if (role[i] === 'heal') s += (CFG.healWeight ?? rw.heal ?? 0.35) * Math.log(1 + r.m.heal);
+      if (role[i] === 'dps' && r.m.wastedPenalty > 0) s -= r.m.wastedPenalty * 0.35;
     });
     // while hunting, the party's XP and drop bonuses (the game takes the best hero's, not a sum) count too:
     // +x% XP is +x% XP/h outright; drops weigh like chests do in the travel plan
@@ -2113,7 +2751,7 @@
       return sts.map((st, i) => {
         const c = memo[i];
         if (c && c.st === st && c.a === tc.atkMul && c.g === tc.guard) return { st, m: c.m };
-        const m = model(st, copies[i], { ...tc, hunt: focus !== 'chefe', aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
+        const m = model(st, copies[i], { ...tc, role: role[i], hunt: focus !== 'chefe', aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
         memo[i] = { st, a: tc.atkMul, g: tc.guard, m };
         return { st, m };
       });
@@ -2276,7 +2914,7 @@
       return sts.map((st, i) => {
         const c = memo[i];
         if (i !== who && c && c.st === st && c.a === tc.atkMul && c.g === tc.guard) return { st, m: c.m };
-        const m = model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
+        const m = model(st, copies[i], { ...tc, role: role[i], hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
         memo[i] = { st, a: tc.atkMul, g: tc.guard, m };
         return { st, m };
       });
@@ -2459,7 +3097,7 @@
       const evalAll = () => {
         const sts = copies.map((h) => X5(sc, h));
         const tc = teamCtx(sts), hunt = focus !== 'chefe';
-        return sts.map((st, i) => ({ st, m: model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
+        return sts.map((st, i) => ({ st, m: model(st, copies[i], { ...tc, role: role[i], hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
       };
       return { evalAll, score: (rs) => teamScore(rs, role) };
     };
@@ -2745,9 +3383,17 @@
     });
     const dg = dustGold(save);
     const perPct = Math.max(CFG.reforgeGoldPerPct, reforgeSpare(save) / CFG.reforgeGoldShare);
-    for (const o of out) { o.price = o.cost.gold + o.cost.dust * dg; o.need = Math.max(CFG.reforgeMinExp, o.price / (perPct * 100)); }
-    // the best gain per price first, a tie going to the DPS
-    return { base, scoreWith, eq, opts: benefitOrder(out, (o) => o.exp / o.price, (o) => isDps(H[o.i], roles)) };
+    const dpsW = Number((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.reforgeDpsWeight) ?? 0.80);
+    for (const o of out) {
+      o.price = o.cost.gold + o.cost.dust * dg;
+      o.need = Math.max(CFG.reforgeMinExp, o.price / (perPct * 100));
+      o.expDpsPct = +((Math.exp(o.exp) - 1) * 100).toFixed(2);
+    }
+    // the best DPS-weighted gain per price first, a tie going to the DPS
+    return {
+      base, scoreWith, eq,
+      opts: benefitOrder(out, (o) => (o.exp * (isDps(H[o.i], roles) ? (1 + dpsW) : 1)) / Math.max(1, o.price), (o) => isDps(H[o.i], roles)),
+    };
   }
   // Dust in gold: what it buys elsewhere (ore at the shop's 60 gold for 40 Dust), dearer when little is left
   const dustGold = (save) => (60 / 40) * Math.max(1, CFG.dustComfort / Math.max(1, (save.materials || {}).po_de_forja || 0));
@@ -2802,7 +3448,7 @@
     return res;
   }
   const reforgeMsg = (r) => `Reforge: ${r.tries} attempt(s), kept ${r.took} new roll(s)`
-    + (r.took ? ` (+${((Math.exp(r.gain) - 1) * 100).toFixed(1)}%)` : '') + ` · ${r.dust} Dust · ${r.gold.toLocaleString('en-US')} gold`
+    + (r.took ? ` (${formatDpsDelta((Math.exp(r.gain) - 1) * 100)})` : '') + ` · ${r.dust} Dust · ${r.gold.toLocaleString('en-US')} gold`
     + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
 
   // --------------------------------------------------------- transfer
@@ -4344,6 +4990,16 @@
       + (legacyOn && creator ? `<button class="x${tab === 'users' ? ' on' : ''}" data-act="userstab" title="Who uses the app (only you see this)" aria-label="Who uses the app">${ic('users')}</button>` : '')
       + `<button class="x" data-act="x" title="${L('Fechar', 'Close')}" aria-label="${L('Fechar', 'Close')}">${ICON_X}</button></div>`
       + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} ${L('O jogo mudou', 'The game changed')}</b></div><div class="muted">${esc(GAME_RISK)}.</div></div>` : '');
+    try { detectSchemaDrift(save, GAME); } catch (_) { /* never blocks render */ }
+    if (LAST_DRIFT_REPORT && LAST_DRIFT_REPORT.hasDrift && LAST_DRIFT_REPORT.driftKey !== DRIFT_DISMISSED_SIG) {
+      const dMods = (LAST_DRIFT_REPORT.modulesAffected || []).join(', ') || 'core';
+      const dMiss = (LAST_DRIFT_REPORT.missingFields || []).length;
+      const dInv = (LAST_DRIFT_REPORT.invalidValues || []).length;
+      html += `<div class="card warn" style="border-color:#e0a84b66"><div class="ch"><b>${ic('alert')} ${L('Possível drift de patch detectado', 'Possible patch drift detected')}</b><span>${esc(dMods)}</span></div>`
+        + `<div class="muted small" style="margin-bottom:6px">${L('Campos ausentes', 'Missing fields')}: <b>${dMiss}</b> · ${L('Valores inválidos', 'Invalid values')}: <b>${dInv}</b></div>`
+        + `<div class="acts"><button class="b sm pri" data-act="copy-drift">${L('Copiar diagnóstico', 'Copy diagnostics')}</button>`
+        + `<button class="b sm" data-act="dismiss-drift">${L('Ocultar', 'Dismiss')}</button></div></div>`;
+    }
     if (TABS.length > 1) {
       html += `<div class="tabs" role="tablist">${TABS.map(([id, icon, label, tip]) => `<button role="tab" aria-selected="${tab === id}" data-tab="${id}" class="${tab === id ? 'on' : ''}" title="${esc(tip || label)}">${ic(icon)}${label}</button>`).join('')}</div>`;
     }
@@ -4353,7 +5009,10 @@
     const safeSection = (title, fn) => {
       try { return fn() || ''; }
       catch (err) {
-        try { log('render section', title, err); } catch (_) { /* ignore */ }
+        try {
+          log('render section', title, err);
+          recordDriftEvent(title, err && err.message ? err.message : String(err), 'safeSection');
+        } catch (_) { /* ignore */ }
         return `<div class="card warn"><div class="ch"><b>${esc(title)}</b></div><div class="muted small">${esc(L('Erro ao renderizar esta seção: ', 'Failed to render this section: ') + (err && err.message ? err.message : String(err)))}</div></div>`;
       }
     };
@@ -4361,16 +5020,29 @@
     const legLockOn = isFuseBondRuneOnlyLegendaryPlus(), autoEqOn = isAutoEquipOnPartySwap();
     const cPol = loadCleanPolicy();
     const recTabs = [['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]];
-    const apvCard = safeSection(L('Fila de Aprovação', 'Approval Queue'), () => APPROVAL_QUEUE.length ? `<div class="card apv"><div class="ch"><b>${L(`Fila de Aprovação (${APPROVAL_QUEUE.length})`, `Approval Queue (${APPROVAL_QUEUE.length})`)}</b><span>${L('Revise antes de executar', 'Review before executing')}</span></div>`
-      + `<div class="sfo-scroll">`
-      + APPROVAL_QUEUE.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
-        + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `${L('Custo', 'Cost')}: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
-        + (q.details && q.details.length ? `<div class="d">${q.details.map(esc).join('<br>')}</div>` : '')
-        + `</div><button class="b sm" data-apv-one="${esc(q.id)}"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar', 'Run')}</button></div>`).join('')
-      + `</div>`
-      + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Aprovar e Executar', 'Approve & Run')}</button>`
-      + `<button class="b sm" data-act="apv-sel"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar só o selecionado', 'Run selected only')}</button>`
-      + `<button class="b sm" data-act="apv-cancel">${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>` : '');
+    const apvCard = safeSection(L('Fila de Aprovação', 'Approval Queue'), () => {
+      if (!APPROVAL_QUEUE.length) return '';
+      const freeCnt = APPROVAL_QUEUE.filter((q) => (q.previewGroup || classifyPreviewGroup(q.category)) === 'free_gear').length;
+      const ffCnt = APPROVAL_QUEUE.filter((q) => (q.previewGroup || classifyPreviewGroup(q.category)) === 'forge_fusion').length;
+      const visibleQ = APPROVAL_QUEUE.filter((q) => PREVIEW_FILTER === 'all' || (q.previewGroup || classifyPreviewGroup(q.category)) === PREVIEW_FILTER);
+      return `<div class="card apv"><div class="ch"><b>${L(`Fila de Aprovação (${APPROVAL_QUEUE.length})`, `Approval Queue (${APPROVAL_QUEUE.length})`)}</b><span>${L('Revise antes de executar', 'Review before executing')}</span></div>`
+        + `<div class="seg" style="margin-bottom:6px">`
+        + `<button data-pflt="all" class="${PREVIEW_FILTER === 'all' ? 'on' : ''}" aria-pressed="${PREVIEW_FILTER === 'all'}">${L('Tudo', 'All')} (${APPROVAL_QUEUE.length})</button>`
+        + `<button data-pflt="free_gear" class="${PREVIEW_FILTER === 'free_gear' ? 'on' : ''}" aria-pressed="${PREVIEW_FILTER === 'free_gear'}">${L('Gear livre', 'Free gear')} (${freeCnt})</button>`
+        + `<button data-pflt="forge_fusion" class="${PREVIEW_FILTER === 'forge_fusion' ? 'on' : ''}" aria-pressed="${PREVIEW_FILTER === 'forge_fusion'}">${L('Reforge/Fusão/Ascensão', 'Reforge/Fusion/Asc')} (${ffCnt})</button>`
+        + `</div>`
+        + (visibleQ.length
+          ? `<div class="sfo-scroll">`
+            + visibleQ.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
+              + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `${L('Custo', 'Cost')}: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
+              + (q.details && q.details.length ? `<div class="d">${q.details.map(esc).join('<br>')}</div>` : '')
+              + `</div><button class="b sm" data-apv-one="${esc(q.id)}"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar', 'Run')}</button></div>`).join('')
+            + `</div>`
+          : `<div class="muted small" style="padding:4px 0">${L('Nenhuma ação pendente neste filtro.', 'No pending actions in this filter.')}</div>`)
+        + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Aprovar e Executar', 'Approve & Run')}</button>`
+        + `<button class="b sm" data-act="apv-sel"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar só o selecionado', 'Run selected only')}</button>`
+        + `<button class="b sm" data-act="apv-cancel">${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>`;
+    });
 
     // ---- Home: 1 main CTA + status + presets + approval queue
     if (tab === 'home') {
@@ -4421,7 +5093,21 @@
       const ascNoticeHtml = pendingAscCount > 0
         ? `<div class="card apv"><div class="ch"><b>★ ${L(`Ascensão pendente (${pendingAscCount} item(ns))`, `Pending ascension (${pendingAscCount} item(s))`)}</b><button class="b sm" data-goto="forge">${L('Abrir escolha ★', 'Open ★ picker')}</button></div><div class="muted small">${L('Simule as opções de traço/ascensão (SP, recarga, conjunto e dano líquido) na aba Forja antes de escolher.', 'Simulate trait/ascension options (SP, cooldown, set and net damage) in the Forge tab before picking.')}</div></div>`
         : '';
-      html += pane('home', heroCtaCard + ascNoticeHtml + apvCard + assistCard + presetCard + modeCard + legacyHomeCards
+      const previewDiagCard = safeSection(L('Diagnóstico do Preview', 'Preview Diagnostics'), () => {
+        if (!LAST_PREVIEW_REPORT) return '';
+        const hidden = LAST_PREVIEW_REPORT.hiddenReasons || [];
+        const extras = LAST_PREVIEW_REPORT.extraCandidates || [];
+        if (!hidden.length && !extras.length) return '';
+        const stInfo = formatImproveTrioStatus(LAST_PREVIEW_REPORT, APPROVAL_QUEUE);
+        return `<div class="card"><div class="ch"><b>${L('Status unificado (Melhorar / Preview)', 'Unified status (Improve / Preview)')}</b><span>${modeDisplayLabel(LAST_PREVIEW_REPORT.mode)}</span></div>`
+          + `<div class="d" style="margin-bottom:4px">${esc(stInfo.summary)}</div>`
+          + (hidden.length
+            ? `<div class="muted small" style="margin-top:4px"><b>${L(`Ocultados do auto-melhorar (${hidden.length})`, `Hidden from auto-improve (${hidden.length})`)}:</b></div>`
+              + `<div class="sfo-scroll" style="max-height:120px">${hidden.slice(0, 12).map((h) => `<div class="d" style="padding:2px 0"><span class="sfo-badge warn">${esc(h.reason)}</span> ${esc(h.name)} <span class="muted">(${esc(h.category)})</span></div>`).join('')}</div>`
+            : '')
+          + `</div>`;
+      });
+      html += pane('home', heroCtaCard + ascNoticeHtml + apvCard + previewDiagCard + assistCard + presetCard + modeCard + legacyHomeCards
         + (FORGE_LOG.length ? `<div class="card log"><div class="ch"><b>${L('Atividade recente', 'Recent activity')}</b><span>${FORGE_LOG.length}</span></div><div class="sfo-scroll">${FORGE_LOG.slice(0, 25).map((l) => `<div title="${esc(l)}">${esc(l)}</div>`).join('')}</div></div>` : ''));
     }
     // ---- Heróis & Times (real tab)
@@ -4434,8 +5120,8 @@
       const anyFreePts = skList.some((x) => x.freePlan && Object.keys(x.freePlan).length);
       const cmpHtml = (TEAM_RECS && curItem && top1Item)
         ? `<div class="sfo-cmp"><b>${L('Comparativo: (ATUAL) vs #1', 'Comparison: (CURRENT) vs #1')} (${recTabs.find((x) => x[0] === REC_MODE)[1]})</b>`
-          + `<div>${L('Atual', 'Current')}: ${esc((curItem.names || []).join(', '))} — ${L('bruto', 'gross')} <b>${esc(curItem.grossTxt || '—')}</b> · ${L('líq.', 'net')} <b>${esc(curItem.netTxt || '—')}</b></div>`
-          + `<div>#1: ${esc((top1Item.names || []).join(', '))} — ${L('bruto', 'gross')} <b>${esc(top1Item.grossTxt || '—')}</b> · ${L('líq.', 'net')} <b>${esc(top1Item.netTxt || '—')}</b> ${top1Item.cur ? `<span class="sfo-badge good">${L('já é o atual', 'already current')}</span>` : `<span class="sfo-badge ${top1Item.diffVal >= 0 ? 'good' : 'warn'}">${esc(top1Item.diffPct || '0.0%')} vs ${L('atual', 'current')}</span>`}</div>`
+          + `<div>${L('Atual', 'Current')}: ${esc((curItem.names || []).join(', '))} — ${L('bruto', 'gross')} <b>${esc(curItem.grossTxt || '—')}</b> · ${L('DPS líq.', 'net DPS')} <b>${esc(curItem.netTxt || '—')}</b></div>`
+          + `<div>#1: ${esc((top1Item.names || []).join(', '))} — ${L('bruto', 'gross')} <b>${esc(top1Item.grossTxt || '—')}</b> · ${L('DPS líq.', 'net DPS')} <b>${esc(top1Item.netTxt || '—')}</b> ${top1Item.cur ? `<span class="sfo-badge good">${L('já é o atual', 'already current')}</span>` : `<span class="sfo-badge ${top1Item.diffVal >= 0 ? 'good' : 'warn'}">${esc(top1Item.diffPct || '0.0%')} ${L('DPS líq.', 'net DPS')} vs ${L('atual', 'current')}</span>`}</div>`
           + (TEAM_RECS.targets && TEAM_RECS.targets[REC_MODE] ? `<div class="muted">${esc(TEAM_RECS.targets[REC_MODE].label || '')}</div>` : '')
           + `</div>`
         : '';
@@ -4452,15 +5138,15 @@
         + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="recs"${REC_BUSY ? ' disabled' : ''}>${ic('sparkles')}${REC_BUSY ? L('Calculando…', 'Computing…') : L('Calcular Times & Skills', 'Compute Teams & Skills')}</button></div>`
         + cmpHtml
         + (recList.length
-          ? recList.map((t, i) => `<div class="apv-item"><div class="m"><div><b>#${i + 1} ${esc((t.names || []).join(', '))}</b>${t.cur ? ` <span class="apv-tag">(${L('ATUAL', 'CURRENT')})</span>` : ''}${!t.cur && t.diffPct ? ` <span class="${t.diffVal >= 0 ? 'up' : 'down'}">${esc(t.diffPct)}</span>` : ''}</div>`
-            + `<div class="d">${t.grossTxt || t.netTxt ? `${L('Bruto', 'Gross')}: <b>${esc(t.grossTxt || '—')}</b> · ${L('Líquido', 'Net')}: <b>${esc(t.netTxt || '—')}</b> · ` : ''}${esc(t.summary || '')}</div>`
+          ? recList.map((t, i) => `<div class="apv-item"><div class="m"><div><b>#${i + 1} ${esc((t.names || []).join(', '))}</b>${t.cur ? ` <span class="apv-tag">(${L('ATUAL', 'CURRENT')})</span>` : ''}${!t.cur && t.diffPct ? ` <span class="${t.diffVal >= 0 ? 'up' : 'down'}">${esc(t.diffPct)} ${L('DPS líq.', 'net DPS')}</span>` : ''}</div>`
+            + `<div class="d">${t.grossTxt || t.netTxt ? `${L('Bruto', 'Gross')}: <b>${esc(t.grossTxt || '—')}</b> · ${L('DPS líq.', 'Net DPS')}: <b>${esc(t.netTxt || '—')}</b> · ` : ''}${esc(t.summary || '')}</div>`
             + renderBadges(t)
             + `</div>${!t.cur && t.targetUids && t.targetUids.length ? `<button class="b sm" data-rec-apply="${i}">${L('Aplicar (fila)', 'Apply (queue)')}</button>` : ''}</div>`).join('')
           : `<div class="muted small">${L('Clique em <b>Calcular Times & Skills</b> para simular os 3 melhores times (com dados vivos e sem ocultar resistência), skills e melhorias por herói.', 'Click <b>Compute Teams & Skills</b> to simulate the top 3 teams (live data, keeping resistant heroes visible), skills and hero improvements.')}</div>`)
         + (skList.length ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #ffffff12"><div class="ch" style="margin-bottom:4px"><b>Skills (${recTabs.find((x) => x[0] === REC_MODE)[1]})</b>${anyFreePts ? `<button class="b sm" data-act="rec-skills">${L('Aplicar pontos livres (fila)', 'Apply free points (queue)')}</button>` : ''}</div>`
           + skList.map((s) => `<div class="d" style="padding:3px 0"><b>${esc(s.heroName)}</b>: ${L('ativas', 'active')} [${esc(s.actives.join(', ') || '—')}] · ${L('passivas', 'passive')} [${esc(s.passives.join(', ') || '—')}]${s.free ? ` · <b>${s.free} pt(s)</b>` : ''}<div class="muted">${esc(s.reason)}</div></div>`).join('') + `</div>` : '')
         + (impList.length ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #ffffff12"><div class="ch" style="margin-bottom:4px"><b>${L('O que melhorar em cada herói', 'What to improve on each hero')}</b><span>${impList.length}</span></div>`
-          + impList.map((ih) => `<div class="sfo-imp"><b>${esc(ih.name)}</b> <span class="muted">(${esc(ih.where)} · Lv ${ih.level} · ${esc(ih.rarity)})</span>`
+          + impList.map((ih) => `<div class="sfo-imp"><b>${esc(ih.name)}</b> <span class="muted">(${esc(ih.where)} · Lv ${ih.level} · ${esc(ih.rarity)}${ih.techniqueInfo ? ` · ${esc(ih.techniqueInfo)}` : ''})</span>`
             + (ih.tips.length ? `<ul>${ih.tips.map((tp) => `<li>${esc(tp)}</li>`).join('')}</ul>` : `<div class="up">${L('Sem pendências urgentes.', 'No urgent issues.')}</div>`)
             + `</div>`).join('') + `</div>` : '')
         + `</div>`;
@@ -4563,19 +5249,65 @@
         + `</div>`;
       const ascOffersLive = [...(save.heroes || []).flatMap((h) => Object.values(h.equipment || {})), ...(save.roster || []).flatMap((h) => Object.values(h.equipment || {})), ...(save.bag || [])].filter((it) => it && it.ascendOffer && Array.isArray(it.ascendOffer.options) && it.ascendOffer.options.length);
       const ascEntries = (ASC_SIM && Array.isArray(ASC_SIM.items)) ? ASC_SIM.items : [];
+      const armorAscEntries = (ASC_SIM && Array.isArray(ASC_SIM.armorAscend)) ? ASC_SIM.armorAscend : [];
+      const armorAscHtml = armorAscEntries.length
+        ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #ffffff12"><div class="ch" style="margin-bottom:4px"><b>${L('Armaduras que compensam ascender (★)', 'Armor worth ascending (★)')}</b><span>${armorAscEntries.length}</span></div>`
+          + armorAscEntries.map((a) => `<div class="d" style="padding:3px 0"><b>${esc(a.heroName)}</b> · ${esc(a.slotLabel)}: <b>${esc(a.itemName)}</b> ★${a.curStars}→★${a.nextStars}`
+            + ` ${a.guaranteed ? `<span class="sfo-badge good">${L('garantida ★3', 'guaranteed ★3')}</span>` : ''}`
+            + `${a.setId ? ` <span class="sfo-badge warn">set:${esc(a.setId)}</span>` : ''}`
+            + `<div class="muted">${L('Cópias livres', 'Free copies')}: <b>${a.copiesAvail}</b> · ${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(formatDpsDelta(a.netDeltaPct, a.scoreGainPct, { withScore: true }))}</span></div></div>`).join('')
+          + `</div>`
+        : '';
       const ascCard = `<div class="card"><div class="ch"><b>★ ${L('Escolha de Ascensão (★ / Traços)', 'Ascension Choice (★ / Traits)')}</b><span>${ASC_SIM ? ago(ASC_SIM.at) : (ascOffersLive.length ? `${ascOffersLive.length} ${L('pendente(s)', 'pending')}` : L('nenhuma pendente', 'none pending'))}</span></div>`
         + `<div class="seg" style="margin-bottom:6px">${recTabs.map(([id, lbl]) => `<button data-recm="${id}" class="${REC_MODE === id ? 'on' : ''}" aria-pressed="${REC_MODE === id}">${lbl}</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="asc-sim"${ASC_BUSY ? ' disabled' : ''}>${ic('sparkles')}${ASC_BUSY ? L('Simulando…', 'Simulating…') : L('Simular escolhas ★', 'Simulate ★ choices')}</button><span class="hint">${L('Compara dano líquido, score, Δ e impacto em SP/recarga/conjunto.', 'Compares net damage, score, Δ and SP/cooldown/set impact.')}</span></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="asc-sim"${ASC_BUSY ? ' disabled' : ''}>${ic('sparkles')}${ASC_BUSY ? L('Simulando…', 'Simulating…') : L('Simular escolhas ★', 'Simulate ★ choices')}</button><span class="hint">${L('Compara dano líquido, score, Δ, SP/recarga/conjunto e armaduras ★.', 'Compares net damage, score, Δ, SP/cooldown/set and ★ armor.')}</span></div>`
         + (ascEntries.length
           ? ascEntries.map((entry, itemIdx) => `<div style="padding:5px 0;border-top:1px solid #ffffff12"><div style="margin-bottom:4px"><b>${esc(entry.itemName)} ★${entry.star}</b> <span class="muted">(${esc(entry.ownerName)} · ${esc(entry.slotLabel || L('Mochila', 'Bag'))})</span></div>`
             + entry.options.map((op) => `<div class="apv-item" style="padding:4px 0"><div class="m"><div><b>${esc(op.label)}</b> ${op.recommended ? `<span class="sfo-badge good">★ ${L('Recomendada', 'Recommended')}</span>` : ''}</div>`
-              + `<div class="d">${L('Ganho est.:', 'Est. gain:')} <span class="${op.scoreGainPct > 0 ? 'up' : ''}">${op.scoreGainPct >= 0 ? '+' : ''}${op.scoreGainPct.toFixed(1)}% score</span> · ${L('Dano líq.:', 'Net dmg:')} ${op.netDeltaPct >= 0 ? '+' : ''}${op.netDeltaPct.toFixed(1)}% · <b>Δ: ${esc(op.deltaTxt)}</b></div>`
+              + `<div class="d">${L('Ganho est.:', 'Est. gain:')} <span class="${op.netDeltaPct > 0 || op.scoreGainPct > 0 ? 'up' : ''}">${esc(formatDpsDelta(op.netDeltaPct, op.scoreGainPct, { withScore: true }))}</span> · <b>Δ: ${esc(op.deltaTxt)}</b></div>`
               + `<div class="muted" style="font-size:10.5px">${L('Impacto:', 'Impact:')} ${esc(op.impactTxt)}</div>`
               + `</div><button class="b sm" data-asc-pick="${itemIdx}:${op.index}">${L('Escolher (fila)', 'Pick (queue)')}</button></div>`).join('')
             + `</div>`).join('')
           : `<div class="muted small">${ascOffersLive.length ? L(`Há ${ascOffersLive.length} item(ns) com escolha de ascensão pendente. Clique em <b>Simular escolhas ★</b>.`, `${ascOffersLive.length} item(s) have a pending ascension choice. Click <b>Simulate ★ choices</b>.`) : L('Nenhum item pendente de escolha de ascensão (★) no momento.', 'No items currently pending an ascension (★) choice.')}</div>`)
+        + armorAscHtml
         + `</div>`;
-      html += pane('forge', apvCard + ascCard + opsCard + nimaCard + cleanCard);
+      const expSlotsTotal = (() => { try { return (GAME && GAME.expSlots) ? GAME.expSlots(save) : 0; } catch (_) { return 0; } })();
+      const expActiveRuns = (() => { try { return expRuns(save) || []; } catch (_) { return []; } })();
+      const expFreeSlots = Math.max(0, (expSlotsTotal || 0) - expActiveRuns.length);
+      const forgeSubBar = `<div class="seg" style="margin-bottom:6px">`
+        + `<button data-fsub="forge" class="${FORGE_SUBTAB === 'forge' ? 'on' : ''}" aria-pressed="${FORGE_SUBTAB === 'forge'}">${L('Forja & Masmorras', 'Forge & Dungeons')}</button>`
+        + `<button data-fsub="exp" class="${FORGE_SUBTAB === 'exp' ? 'on' : ''}" aria-pressed="${FORGE_SUBTAB === 'exp'}">${L('Expedições', 'Expeditions')}${expFreeSlots > 0 ? ` (${expFreeSlots})` : ''}</button>`
+        + `</div>`;
+      if (FORGE_SUBTAB === 'exp') {
+        const expRecs = (EXP_SIM && Array.isArray(EXP_SIM.recommendations)) ? EXP_SIM.recommendations : [];
+        const expAlerts = (EXP_SIM && Array.isArray(EXP_SIM.rosterAlerts)) ? EXP_SIM.rosterAlerts : [];
+        const fTabs = [['xp', L('XP', 'XP')], ['gold', L('Ouro', 'Gold')], ['loot', 'Loot']];
+        const hTabs = [4, 8, 12, 24];
+        const expCard = `<div class="card"><div class="ch"><b>${ic('map')} ${L('Simulador de Expedições (Roster)', 'Expeditions Simulator (Roster)')}</b><span>${EXP_SIM ? `${EXP_SIM.slotsUsed}/${EXP_SIM.slotsTotal} ${L('em uso', 'active')} · ${ago(EXP_SIM.at)}` : `${expActiveRuns.length}/${expSlotsTotal || '?'} ${L('slots', 'slots')}`}</span></div>`
+          + `<div class="muted small" style="margin-bottom:6px">${L('Usa apenas heróis do <b>Roster</b> (nunca desmonta a Party ativa). Simula formação, chance, tempo, impacto e recompensa antes de confirmar.', 'Uses <b>Roster</b> heroes only (never touches active Party). Simulates lineup, chance, duration, impact and reward before confirming.')}</div>`
+          + `<div class="seg" style="margin-bottom:5px">${fTabs.map(([id, lbl]) => `<button data-expf2="${id}" class="${EXP_SIM_FOCUS === id ? 'on' : ''}" aria-pressed="${EXP_SIM_FOCUS === id}">${lbl}</button>`).join('')}</div>`
+          + `<div class="seg" style="margin-bottom:6px">${hTabs.map((h) => `<button data-exph2="${h}" class="${EXP_SIM_HOURS === h ? 'on' : ''}" aria-pressed="${EXP_SIM_HOURS === h}">${h}h</button>`).join('')}</div>`
+          + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="exp-sim"${EXP_BUSY ? ' disabled' : ''}>${ic('sparkles')}${EXP_BUSY ? L('Simulando…', 'Simulating…') : L('Simular Expedições', 'Simulate Expeditions')}</button></div>`
+          + (expRecs.length
+            ? expRecs.map((rec, i) => {
+              const sCls = rec.successChancePct >= 100 ? 'good' : (rec.successChancePct >= 75 ? 'warn' : 'bad');
+              return `<div class="apv-item"><div class="m"><div><b>${esc(rec.mapName)}</b> (${esc(rec.focusLabel)} · ${rec.hours}h) <span class="sfo-badge ${sCls}">${rec.successChancePct}% ${L('sucesso', 'success')}</span></div>`
+                + `<div class="d"><b>${L('Formação (Roster):', 'Lineup (Roster):')}</b> ${esc(rec.team.map((h) => `${h.name} (Lv ${h.level})`).join(', '))}</div>`
+                + `<div class="d"><b>${L('Impacto:', 'Impact:')}</b> ${esc(rec.statsImpact)}</div>`
+                + `<div class="d"><b>${L('Recompensa est.:', 'Est. reward:')}</b> ${esc(rec.expectedReward)}${rec.ticket ? ` · <span class="up">+${rec.ticket.pct}% ticket</span>` : ''}</div>`
+                + (rec.alerts.length ? `<div class="d" style="color:#ff9b9b">⚠ ${esc(rec.alerts.join(' · '))}</div>` : '')
+                + `</div><button class="b sm" data-exp-q="${i}">${L('Enviar p/ Fila', 'Queue')}</button></div>`;
+            }).join('')
+            : `<div class="muted small">${EXP_SIM ? L('Nenhuma expedição elegível encontrada para o Roster livre agora.', 'No eligible expedition found for the free Roster right now.') : L('Clique em <b>Simular Expedições</b> para avaliar o Roster livre sem afetar a Party ativa.', 'Click <b>Simulate Expeditions</b> to evaluate free Roster heroes without affecting active Party.')}</div>`)
+          + (expAlerts.length
+            ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #ffffff12"><div class="ch" style="margin-bottom:3px"><b>⚠ ${L('Alertas de prontidão do Roster', 'Roster readiness alerts')}</b><span>${expAlerts.length}</span></div>`
+              + `<div class="sfo-scroll" style="max-height:130px">${expAlerts.slice(0, 12).map((a) => `<div class="d" style="padding:2px 0">${esc(a)}</div>`).join('')}</div></div>`
+            : '')
+          + `</div>`;
+        html += pane('forge', apvCard + forgeSubBar + expCard);
+      } else {
+        html += pane('forge', apvCard + forgeSubBar + ascCard + opsCard + nimaCard + cleanCard);
+      }
     }
     // ---- Fusão (aba dedicada com simulador Antes vs. Depois)
     if (tab === 'fusion') {
@@ -4591,7 +5323,7 @@
             return `<div class="apv-item"><div class="m"><div><span class="apv-tag">${esc(c.kindLabel)}</span> · <b>${esc(c.targetName)}</b> (${esc(c.fromRar)} → ${esc(c.toRar)}) <span class="sfo-badge ${vCls}">${esc(c.verdict)}</span></div>`
               + `<div class="d"><b>${L('Alvo:', 'Target:')}</b> ${esc(c.targetName)} · ${L('Consome:', 'Consumes:')} ${esc(c.consumedTxt)}</div>`
               + `<div class="d"><b>${L('Custo real:', 'Real cost:')}</b> ${esc(c.costReal)}</div>`
-              + `<div class="d"><b>${L('Ganho est.:', 'Est. gain:')}</b> <span class="${c.scoreGainPct > 0 ? 'up' : ''}">${c.scoreGainPct >= 0 ? '+' : ''}${c.scoreGainPct.toFixed(1)}% score</span> · ${L('Dano líq.', 'Net dmg')}: ${esc(c.netBeforeTxt)} → ${esc(c.netAfterTxt)} (${c.netDeltaPct >= 0 ? '+' : ''}${c.netDeltaPct.toFixed(1)}%) · ${L('Chance', 'Chance')}: ${Math.round(c.chance * 100)}%</div>`
+              + `<div class="d"><b>${L('Ganho est.:', 'Est. gain:')}</b> <span class="${c.netDeltaPct > 0 || c.scoreGainPct > 0 ? 'up' : ''}">${esc(formatDpsDelta(c.netDeltaPct, c.scoreGainPct, { withScore: true }))}</span> · ${L('DPS líq.', 'Net DPS')}: ${esc(c.netBeforeTxt)} → ${esc(c.netAfterTxt)} · ${L('Chance', 'Chance')}: ${Math.round(c.chance * 100)}%</div>`
               + (c.bestFormationLabel ? `<div class="d"><b>${L('Melhor encaixe:', 'Best formation fit:')}</b> ${esc(c.bestFormationLabel)} (${c.bestNetDeltaPct >= 0 ? '+' : ''}${(c.bestNetDeltaPct || 0).toFixed(1)}% · ${c.formationsChecked || 1} ${L('formações', 'formations')})</div>` : '')
               + `</div><button class="b sm" data-fuse-q="${i}"${c.blocked ? ` disabled title="${esc(c.verdict)}"` : ''}>${L('Enviar p/ Fila', 'Queue')}</button></div>`;
           }).join('')
@@ -4636,7 +5368,12 @@
         });
         const ascTotal = allShopItems.filter((x) => x.isAscension).length;
         const mCurTabs = [['all', L('Todas', 'All')], ['gold', L('Ouro', 'Gold')], ['souls', 'Souls'], ['other', L('Votos/Outros', 'Votes/Other')]];
+        const activePartyLbl = (SHOP_LIST && Array.isArray(SHOP_LIST.activePartyNames) && SHOP_LIST.activePartyNames.length)
+          ? SHOP_LIST.activePartyNames.join(', ')
+          : (save.heroes || []).map((h) => h.name).join(', ');
+        const hiddenCnt = (SHOP_LIST && SHOP_LIST.hiddenCount) || 0;
         const marketCard = `<div class="card"><div class="ch"><b>${L('Lista de Compras (Market)', 'Market Shopping List')}</b><span>${SHOP_LIST ? `${filteredShop.length}/${allShopItems.length} · ${ascTotal} ★ · ${ago(SHOP_LIST.at)}` : L('sob demanda', 'on demand')}</span></div>`
+          + `<div class="muted small" style="margin-bottom:5px"><span class="sfo-badge good">${L('Somente time atual', 'Active party only')}</span> ${esc(activePartyLbl)}${hiddenCnt > 0 ? ` · ${hiddenCnt} ${L('irrelevante(s) oculto(s)', 'irrelevant hidden')}` : ''}</div>`
           + `<div class="seg" style="margin-bottom:5px">${recTabs.map(([id, lbl]) => `<button data-recm="${id}" class="${REC_MODE === id ? 'on' : ''}" aria-pressed="${REC_MODE === id}">${lbl}</button>`).join('')}</div>`
           + `<div class="seg" style="margin-bottom:5px">${mCurTabs.map(([id, lbl]) => `<button data-mcur="${id}" class="${MARKET_FILTER.currency === id ? 'on' : ''}" aria-pressed="${MARKET_FILTER.currency === id}">${lbl}</button>`).join('')}</div>`
           + `<div class="acts" style="margin-bottom:6px">`
@@ -4644,10 +5381,10 @@
           + `<button class="b sm${MARKET_FILTER.affordableOnly ? ' pri' : ''}" data-mflt="aff">${L('No orçamento', 'Affordable')}</button>`
           + `<input type="number" min="0" step="100" data-mflt="budget" value="${MARKET_FILTER.maxBudget || ''}" placeholder="${L('Orç. máx.', 'Max budget')}" style="width:92px;height:26px;padding:0 6px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px">`
           + `</div>`
-          + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="shop-build">${ic('cart')}${L('Atualizar lista', 'Refresh list')}</button><span class="hint">${L('Exibe todas as linhas compráveis (foco em ascensão + orçamento).', 'Shows all buyable lines (ascension focus + budget).')}</span></div>`
+          + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="shop-build">${ic('cart')}${L('Atualizar lista', 'Refresh list')}</button><span class="hint">${L('Somente itens com ganho/uso real para a Party ativa.', 'Only items with real gain/use for the active Party.')}</span></div>`
           + (filteredShop.length
             ? `<div class="sfo-scroll" style="max-height:360px">${filteredShop.map(({ it, origIdx }) => `<div class="apv-item"><div class="m"><div><b>${esc(it.label)}</b>${it.isAscension ? ` <span class="sfo-badge good">★ ${esc(it.ascensionTag || L('ASCENSÃO', 'ASCENSION'))}</span>` : ''}${it.inQueue ? ` <span class="sfo-badge good">${L('Na fila', 'Queued')}</span>` : ''}${it.kind === 'offer' ? ` <span class="sfo-badge warn">${L('Oferta Mara', 'Mara Offer')}</span>` : ''}${it.affordable === false ? ` <span class="sfo-badge bad">${L('Acima do saldo', 'Over budget')}</span>` : ''}</div><div class="d">${esc(it.reason)} · ${L('Custo', 'Cost')}: <b>${esc(it.costText)}</b> · ${L('Ganho', 'Gain')}: <span class="up">+${it.gainPct.toFixed(1)}%</span> · ${L('Razão', 'Ratio')}: <b>${it.ratio.toFixed(2)}</b></div></div><button class="b sm" data-shop-q="${origIdx}"${it.inQueue ? ' disabled' : ''}>${it.inQueue ? L('Na fila', 'Queued') : L('Add à fila', 'Queue')}</button></div>`).join('')}</div>`
-            : `<div class="muted small">${SHOP_LIST ? L('Nenhum item corresponde aos filtros atuais de moeda/orçamento/ascensão.', 'No items match current currency/budget/ascension filters.') : L('Clique em <b>Atualizar lista</b> para carregar todas as linhas compráveis e destaques de ascensão (runa_de_vinculo, catalisadores, essências, materiais de rank-up).', 'Click <b>Refresh list</b> to load all buyable lines and ascension highlights (runa_de_vinculo, catalysts, essences, rank-up materials).')}</div>`)
+            : `<div class="muted small">${SHOP_LIST ? L('Nenhum item útil para o time atual corresponde aos filtros.', 'No useful item for the active party matches current filters.') : L('Clique em <b>Atualizar lista</b> para listar apenas upgrades e materiais úteis ao trio ativo.', 'Click <b>Refresh list</b> to list only upgrades and materials useful for the active trio.')}</div>`)
           + `</div>`;
         html += pane('market', apvCard + marketCard);
       } else {
@@ -4670,6 +5407,8 @@
     box.querySelectorAll('[data-tab]').forEach((t) => { t.onclick = () => goTab(t.dataset.tab); });
     box.querySelectorAll('[data-goto]').forEach((b) => { b.onclick = () => { if (b.dataset.grp) lsSet('sfo.autoOpen', b.dataset.grp); goTab(b.dataset.goto); }; });
     act('x', () => { box.style.display = 'none'; tac.style.display = 'none'; posStat(); });
+    act('copy-drift', () => { copyDriftDiagnostic(); });
+    act('dismiss-drift', () => { if (LAST_DRIFT_REPORT) DRIFT_DISMISSED_SIG = LAST_DRIFT_REPORT.driftKey || ''; render(); });
     act('toggle-lang', () => { setLang(getLang() === 'en' ? 'pt-BR' : 'en', false); });
     act('pause', () => { toggleAuto(); render(); });
     act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
@@ -4688,10 +5427,16 @@
     act('ops-nima', () => runNimaFerraoSimulation(REC_MODE));
     act('fusion-sim', () => runFusionSimulation(REC_MODE));
     act('asc-sim', () => runAscensionSimulation(REC_MODE));
+    act('exp-sim', () => runExpeditionSimulation());
+    box.querySelectorAll('[data-fsub]').forEach((b) => { b.onclick = () => { FORGE_SUBTAB = b.dataset.fsub; render(); }; });
+    box.querySelectorAll('[data-expf2]').forEach((b) => { b.onclick = () => { EXP_SIM_FOCUS = b.dataset.expf2; render(); }; });
+    box.querySelectorAll('[data-exph2]').forEach((b) => { b.onclick = () => { EXP_SIM_HOURS = +b.dataset.exph2 || 8; render(); }; });
+    box.querySelectorAll('[data-exp-q]').forEach((b) => { b.onclick = () => queueExpeditionPlan(+b.dataset.expQ); });
     act('apv-all', () => runApprovalBatch(false));
     act('apv-sel', () => runApprovalBatch(true));
     act('apv-cancel', () => cancelApprovalQueue());
     act('assist-clear', () => { ASSIST_LOG.length = 0; render(); });
+    box.querySelectorAll('[data-pflt]').forEach((b) => { b.onclick = () => { PREVIEW_FILTER = b.dataset.pflt; render(); }; });
     box.querySelectorAll('[data-preset]').forEach((b) => { b.onclick = () => applyPreset(b.dataset.preset, false); });
     box.querySelectorAll('[data-homem]').forEach((b) => { b.onclick = () => { setHomeImproveMode(b.dataset.homem); render(); }; });
     box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); render(); fitPanel(); }; });
@@ -5095,101 +5840,78 @@
       BUSY = false;
     }
   }
-  async function queueImprovePreview(say) {
+  async function queueImprovePreview(say, mode = getHomeImproveMode()) {
     const sv = liveSave();
     if (!sv) return 0;
-    const roles = loadRoles(), focus = lsGet(LS.focus, 'caca');
+    const unified = await evaluateActiveTrioCandidates(sv, mode);
     let added = 0;
-    try {
-      const plan = runOptimize();
-      if (plan && plan.changes && plan.changes.length && plan.gain >= CFG.autoMinGain) {
-        const hs = sv.heroes || [];
-        const details = plan.changes.map((c) => `${(hs[c.hero] || {}).name || ('Herói #' + (c.hero + 1))} (${SLOT_NAME[c.slot] || c.slot}): ${stripTags(itemName(c.from))} → ${stripTags(itemName(c.to))}`);
-        const gainTxt = `+${((Math.exp(plan.gain) - 1) * 100).toFixed(1)}%`;
-        if (queueApprovalItem({
-          category: 'gear', categoryLabel: 'Equipamento',
-          title: `${plan.changes.length} troca(s) de gear`,
-          details, cost: '0 ouro', gainTxt,
-          execute: async () => {
-            const sk = await apply(plan, setStatus);
-            LAST_SIG = sigOf(liveSave());
-            return `Gear: ${plan.changes.length} troca(s) (${gainTxt})${sk.length ? ' · ignoradas: ' + sk.length : ''}`;
-          },
-        })) added++;
-      }
-    } catch (e) { log('preview gear', e); }
-    try {
-      const tr = (await planTransfer(sv, roles, focus)).best;
-      if (tr) {
-        const gainTxt = `+${((Math.exp(tr.gain) - 1) * 100).toFixed(1)}%`;
-        const det = `${tr.from ? stripTags(itemName(tr.from)) : 'item'} → ${tr.to ? stripTags(itemName(tr.to)) : 'item'}`;
-        if (queueApprovalItem({
-          category: 'transfer', categoryLabel: 'Transferência',
-          title: 'Transferir refino/★',
-          details: [det], cost: '0 ouro', gainTxt,
-          execute: async () => { const r = await runTransfer(setStatus); return `Transfer: ${r.done.length} feita(s)`; },
-        })) added++;
-      }
-    } catch (e) { log('preview transfer', e); }
-    try {
-      const fp = planForge(sv, roles, focus);
-      if (fp && (fp.acts.length || fp.swaps.length) && fp.gain >= CFG.forgeAutoMinGain) {
-        const gainTxt = `+${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`;
-        const costParts = [];
-        if (fp.spend && fp.spend.gold) costParts.push(`${fmtGold(fp.spend.gold)} ouro`);
-        if (fp.spend && fp.spend.ore) costParts.push(`${fp.spend.ore} minério`);
-        if (fp.spend && fp.spend.gems) costParts.push(`${fp.spend.gems} gemas`);
-        const details = [
-          ...fp.swaps.map((x) => formatForgeSwapDetail(sv, x)),
-          ...fp.acts.map((a) => formatForgeActDetail(sv, a)),
-        ];
-        if (queueApprovalItem({
-          category: 'forge', categoryLabel: 'Forja / Refino / ★',
-          title: `${fp.swaps.length + fp.acts.length} ação(ões) na forja`,
-          details, cost: costParts.join(' · ') || 'recursos locais', gainTxt,
-          execute: async () => { const r = await runForge(fp, setStatus); return `Forja: ${forgeDone(r.done)} (${gainTxt})`; },
-        })) added++;
-      }
-    } catch (e) { log('preview forge', e); }
-    try {
-      const rf = reforgeNext(sv, focus);
-      if (rf) {
-        const cost = `${fmtGold(rf.cost.gold)} ouro · ${rf.cost.dust} Dust`;
-        const gainTxt = `~+${((Math.exp(rf.exp) - 1) * 100).toFixed(2)}%`;
-        if (queueApprovalItem({
-          category: 'reforge', categoryLabel: 'Reforge',
-          title: `Reforge em ${rf.hero}: ${rf.name}`,
-          details: [`Intervalo de roll: ${rf.range[0]}–${rf.range[1]}`],
-          cost, gainTxt,
-          execute: async () => reforgeMsg(await runReforge(setStatus, focus)),
-        })) added++;
-      }
-    } catch (e) { log('preview reforge', e); }
-    try {
-      if (lsGet(LS.autoClean, true)) {
-        const pol = loadCleanPolicy();
-        if (pol.allowedRarities.length) {
-          const cp = planClean(sv, roles, pol);
-          if (cp && cp.junk && cp.junk.length) {
-            const mode = cp.effectiveMode;
-            const execOpts = {
-              mode, allowedRarities: pol.allowedRarities.slice(),
-              includeSets: !!pol.includeSets, cleanUnusedOnly: !!pol.cleanUnusedOnly,
-              targetUids: cp.junk.map((j) => j.uid),
-            };
-            if (queueApprovalItem({
-              category: 'clean', categoryLabel: L('Limpeza de Mochila', 'Bag Cleanup'),
-              title: `${cp.junk.length} item(ns) · ${cleanModeLabel(mode)}`,
-              details: cp.junk.slice(0, 6).map((j) => `[${cleanRarName(j.r)}] ${stripTags(j.name || j.uid)}`),
-              cost: `${cp.kept || 0} item(ns) mantido(s)`,
-              gainTxt: mode === 'gold' ? L('ouro', 'gold') : mode === 'material' ? L('materiais + Altar', 'materials + Altar') : 'Dust/pedras',
-              execute: async () => cleanMsg(await runClean(setStatus, CFG.cleanMaxPerRun, false, execOpts)),
-            })) added++;
+    // 1) Free gear / skills / points — EXACT SAME source as "Melhorar o time"
+    if (unified.eqPlan && unified.eqPlan.changes && unified.eqPlan.changes.length) {
+      const hs = sv.heroes || [];
+      const details = unified.eqPlan.equipped.length
+        ? unified.eqPlan.equipped.slice(0, 8)
+        : unified.eqPlan.changes.map((c) => `${(hs[c.hero] || {}).name || ('Herói #' + (c.hero + 1))} (${resolveSlotLabel(c.slot) || SLOT_NAME[c.slot] || c.slot}): ${stripTags(itemName(c.from))} → ${stripTags(itemName(c.to))}`);
+      const gainTxt = unified.eqGainTxt || L('melhor gear livre', 'best free gear');
+      if (queueApprovalItem({
+        category: 'gear', previewGroup: 'free_gear', categoryLabel: L('Equipamento livre', 'Free Gear'),
+        title: `${unified.eqPlan.changes.length} ${L('troca(s) de gear livre', 'free gear swap(s)')}`,
+        details, cost: '0 ouro', gainTxt,
+        execute: async () => {
+          const beforeSnap = captureTeamSnapshot(liveSave(), unified.mode, { focus: unified.focus });
+          const sk = await apply({ changes: unified.eqPlan.changes }, setStatus);
+          await sleep(120);
+          const afterSnap = captureTeamSnapshot(liveSave(), unified.mode, { focus: unified.focus, refOverride: beforeSnap.refInc, target: beforeSnap.target });
+          const hist = formatSwapGainHistory({
+            actionLabel: L('Gear livre', 'Free gear'),
+            mode: unified.mode, beforeSnap, afterSnap,
+            itemDetails: unified.eqPlan.equipped, isTeamSwap: false,
+            extraParts: sk && sk.length ? [`${sk.length} ${L('ignorada(s)', 'skipped')}`] : [],
+          });
+          LAST_SIG = sigOf(liveSave());
+          return hist.line;
+        },
+      })) added++;
+    }
+    if ((unified.skillSwaps && unified.skillSwaps.length) || (unified.freeSkills && unified.freeSkills.length)) {
+      const skDet = [
+        ...unified.skillSwaps.map((s) => `${L('Skill', 'Skill')}: ${s.label}`),
+        ...unified.freeSkills.map((s) => `${s.heroName}: +${Object.values(s.freePlan || {}).reduce((a, v) => a + (+v || 0), 0)} pt(s)`),
+      ];
+      if (queueApprovalItem({
+        category: 'skills', previewGroup: 'free_gear', categoryLabel: L('Skills / Pontos', 'Skills / Points'),
+        title: L('Ajustar skills e pontos do trio ativo', 'Adjust active trio skills and points'),
+        details: skDet, cost: '0 ouro', gainTxt: modeDisplayLabel(unified.mode),
+        execute: async () => {
+          const done = [];
+          for (const sw of (unified.skillSwaps || [])) {
+            if (!(liveSave().heroes || []).some((h) => h.uid === sw.uid)) continue;
+            for (const id of sw.off) { await sendCmd({ type: 'equipSkill', heroUid: sw.uid, skillId: id, on: false }); await sleep(120); }
+            for (const id of sw.on) { await sendCmd({ type: 'equipSkill', heroUid: sw.uid, skillId: id, on: true }); await sleep(120); }
+            done.push(sw.label);
           }
-        }
-      }
-    } catch (e) { log('preview clean', e); }
-    if (say && added) say(`${added} categoria(s) adicionada(s) para revisão.`);
+          const skNow = optimizeSkills(liveSave(), loadRoles(), unified.focus, null, true) || [];
+          if (skNow.some((x) => x.freePlan && Object.keys(x.freePlan).length)) {
+            await applyFreeSkills({ skills: skNow }, setStatus);
+            done.push(L('pontos livres aplicados', 'free points applied'));
+          }
+          return `${L('Skills/pontos', 'Skills/points')} (${modeDisplayLabel(unified.mode)}): ${done.join(' · ')}`;
+        },
+      })) added++;
+    }
+    // 2) Reforge / Forge / Transfer / Ascension / Fusion / Cleanup — from unified.extraCandidates
+    for (const cand of (unified.extraCandidates || [])) {
+      if (queueApprovalItem({
+        category: cand.category,
+        previewGroup: cand.group,
+        categoryLabel: cand.categoryLabel,
+        title: cand.title,
+        details: cand.details,
+        cost: cand.cost,
+        gainTxt: cand.gainTxt,
+        execute: cand.execute,
+      })) added++;
+    }
+    if (say && added) say(L(`${added} categoria(s) adicionada(s) para revisão.`, `${added} category(ies) queued for review.`));
     return added;
   }
   async function previewPendingActions() {
@@ -5197,12 +5919,18 @@
     BUSY = true;
     try {
       await loadGame(setStatus);
-      setStatus('Calculando pré-visualização (somente leitura)…');
-      const added = await queueImprovePreview(setStatus);
-      if (!added) setStatus('Nenhuma ação pendente recomendada neste momento.');
+      const mode = getHomeImproveMode();
+      setStatus(L(`Calculando pré-visualização (${modeDisplayLabel(mode)})…`, `Computing preview (${modeDisplayLabel(mode)})…`));
+      const added = await queueImprovePreview(setStatus, mode);
+      if (!added && LAST_PREVIEW_REPORT) {
+        const st = formatImproveTrioStatus(LAST_PREVIEW_REPORT, APPROVAL_QUEUE);
+        setStatus(st.summary);
+      } else if (!added) {
+        setStatus(L('Nenhuma ação pendente recomendada neste momento.', 'No pending actions recommended right now.'));
+      }
       if (box && box.style.display !== 'none') render();
     } catch (e) {
-      setStatus('Erro ao pré-visualizar: ' + (e && e.message ? e.message : String(e)));
+      setStatus(L('Erro ao pré-visualizar: ', 'Preview failed: ') + (e && e.message ? e.message : String(e)));
     } finally { BUSY = false; }
   }
   async function doAll() { if (!BUSY) await improveAll({ manual: true }); }
@@ -8343,7 +9071,8 @@
       const s = liveSave();
       if (!((s.materials || {}).tomo_de_tecnica > 0)) return;
       // unmeasured, so a tie: the DPS first (cheapest rank first among them), then the others
-      const h = s.heroes.filter((x) => upOk(x) && x.rarity >= CFG.bookMinRarity && (x.technique || 0) < 5).sort((a, b) => isDps(b) - isDps(a) || (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
+      const maxTech = getMaxTechniqueRank();
+      const h = s.heroes.filter((x) => upOk(x) && x.rarity >= CFG.bookMinRarity && (x.technique || 0) < maxTech).sort((a, b) => isDps(b) - isDps(a) || (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
       if (!h) return;
       const r = await sendCmd({ type: 'trainTechnique', heroUid: h.uid });
       if (r.error) return;
@@ -9947,7 +10676,7 @@
   /** Troca atômica de party por UIDs vivos: revalida heroes+roster no instante da execução, elimina erros stale. */
   function planBestFreeEquipmentForParty(save, roles, focus) {
     const sv = save || liveSave();
-    if (!sv || !GAME || !GAME.B) return { changes: [], equipped: [], itemSwaps: [], skipped: [] };
+    if (!sv || !GAME || !GAME.B) return { changes: [], equipped: [], itemSwaps: [], skipped: [], totalNetDeltaPct: 0 };
     const { inUseUids } = collectBusyItemUids(sv);
     const rosterEq = new Set();
     for (const h of (sv.roster || [])) {
@@ -9955,10 +10684,19 @@
     }
     const pol = loadCleanPolicy();
     const keepSets = new Set((pol.keepSetIds || []).map((x) => String(x || '').toLowerCase()));
+    const foc = focus || lsGet(LS.focus, 'caca');
     let rawPlan = { changes: [] };
-    try { rawPlan = optimize(sv, roles || loadRoles(), focus || lsGet(LS.focus, 'caca')) || { changes: [] }; }
-    catch (e) { return { changes: [], equipped: [], itemSwaps: [], skipped: [{ reason: e && e.message ? e.message : String(e) }] }; }
-    const changes = [], equipped = [], itemSwaps = [], skipped = [];
+    try { rawPlan = optimize(sv, roles || loadRoles(), foc) || { changes: [] }; }
+    catch (e) { return { changes: [], equipped: [], itemSwaps: [], skipped: [{ reason: e && e.message ? e.message : String(e) }], totalNetDeltaPct: 0 }; }
+    const mode = foc === 'chefe' ? 'wb' : 'farm';
+    let baseNet = 0, target = null;
+    try {
+      if (GAME && typeof GAME.X5 === 'function') {
+        target = liveTargetForMode(sv, mode, null);
+        baseNet = Number((analyzeTeamLive(sv.heroes || [], mode, target, sv) || {}).net || 0);
+      }
+    } catch (_) { baseNet = 0; }
+    const rows = [], skipped = [];
     for (const c of (rawPlan.changes || [])) {
       const it = c && c.to;
       if (!it || it.uid == null) continue;
@@ -9971,16 +10709,31 @@
         skipped.push({ uid: it.uid, name: label, reason: 'preservando set equipado' });
         continue;
       }
+      let netDeltaPct = 0;
+      if (baseNet > 0) {
+        try {
+          const vHeroes = (sv.heroes || []).map((hh, idx) => (idx === c.hero ? { ...hh, equipment: Object.assign({}, hh.equipment || {}, { [c.slot]: it }) } : hh));
+          const aNet = Number((analyzeTeamLive(vHeroes, mode, target, { ...sv, heroes: vHeroes }) || {}).net || baseNet);
+          netDeltaPct = ((aNet - baseNet) / baseNet) * 100;
+        } catch (_) { netDeltaPct = 0; }
+      }
       const hero = (sv.heroes || [])[c.hero];
       const slotLbl = resolveSlotLabel(c.slot) || SLOT_NAME[c.slot] || c.slot;
       const fromLbl = c.from ? stripTags(itemName(c.from)) : L('vazio', 'empty');
       const heroLbl = hero ? hero.name : L('Herói', 'Hero');
-      const detailLine = `${heroLbl} (${slotLbl}): ${fromLbl} → ${label}`;
-      changes.push(c);
-      equipped.push(detailLine);
-      itemSwaps.push({ hero: heroLbl, slot: c.slot, slotLabel: slotLbl, from: fromLbl, to: label, line: detailLine });
+      const dTag = Math.abs(netDeltaPct) >= 0.05 ? ` (${formatDpsDelta(netDeltaPct)})` : '';
+      const detailLine = `${heroLbl} (${slotLbl}): ${fromLbl} → ${label}${dTag}`;
+      rows.push({ c, netDeltaPct, detailLine, swap: { hero: heroLbl, slot: c.slot, slotLabel: slotLbl, from: fromLbl, to: label, netDeltaPct, line: detailLine } });
     }
-    return { changes, equipped, itemSwaps, skipped };
+    rows.sort((a, b) => b.netDeltaPct - a.netDeltaPct);
+    const totalNetDeltaPct = rows.reduce((a, r) => a + r.netDeltaPct, 0);
+    return {
+      changes: rows.map((r) => r.c),
+      equipped: rows.map((r) => r.detailLine),
+      itemSwaps: rows.map((r) => r.swap),
+      skipped,
+      totalNetDeltaPct,
+    };
   }
   async function applyPartyAtomic(targetUids, fallbackLineup, status, opts) {
     const say = typeof status === 'function' ? status : () => {};
@@ -11604,52 +12357,70 @@
     const elSet = new Set(els);
     const counts = {};
     for (const e of els) counts[e] = (counts[e] || 0) + 1;
+    const gbCfg = BALANCE_CONFIG.groupBonus || { elem2: 1.07, elem3: 1.12, class2: 1.05 };
     let groupBonus = '', groupMul = 1;
     const dupEl = Object.entries(counts).find(([, n]) => n >= 2);
     if (dupEl) {
       groupBonus = `${dupEl[1]}× ${elName(dupEl[0])}`;
-      groupMul = dupEl[1] >= 3 ? 1.12 : 1.07;
+      groupMul = dupEl[1] >= 3 ? gbCfg.elem3 : gbCfg.elem2;
     } else {
       const clsCounts = {};
       for (const h of hs) { const c = h.classId || ''; if (c) clsCounts[c] = (clsCounts[c] || 0) + 1; }
       const dupCls = Object.entries(clsCounts).find(([, n]) => n >= 2);
-      if (dupCls) { groupBonus = `${dupCls[1]}× ${dupCls[0]}`; groupMul = 1.05; }
+      if (dupCls) { groupBonus = `${dupCls[1]}× ${dupCls[0]}`; groupMul = gbCfg.class2; }
     }
+    const rxCfg = BALANCE_CONFIG.reactions || { derreter: 1.12, vaporizar: 1.10, sobrecarga: 1.09, eletrocutar: 1.08, congelar: 1.06, eclipse: 1.10, cristalizar: 1.04 };
     const reactions = [];
     let reactMul = 1;
     const hasPair = (a, b) => elSet.has(a) && elSet.has(b);
-    if (hasPair('fogo', 'gelo')) { reactions.push('Derreter (Fogo+Gelo)'); reactMul *= 1.12; }
-    if (hasPair('fogo', 'agua')) { reactions.push('Vaporizar (Fogo+Água)'); reactMul *= 1.10; }
-    if (hasPair('fogo', 'raio')) { reactions.push('Sobrecarga (Fogo+Raio)'); reactMul *= 1.09; }
-    if (hasPair('agua', 'raio')) { reactions.push('Eletrocutar (Água+Raio)'); reactMul *= 1.08; }
-    if (hasPair('agua', 'gelo')) { reactions.push('Congelar (Água+Gelo)'); reactMul *= 1.06; }
-    if (hasPair('luz', 'sombra')) { reactions.push('Eclipse / Brecha (Luz+Sombra)'); reactMul *= 1.10; }
-    if (elSet.has('terra') && els.some((e) => e !== 'terra')) { reactions.push('Cristalizar (Terra)'); reactMul *= 1.04; }
+    if (hasPair('fogo', 'gelo')) { reactions.push('Derreter (Fogo+Gelo)'); reactMul *= rxCfg.derreter; }
+    if (hasPair('fogo', 'agua')) { reactions.push('Vaporizar (Fogo+Água)'); reactMul *= rxCfg.vaporizar; }
+    if (hasPair('fogo', 'raio')) { reactions.push('Sobrecarga (Fogo+Raio)'); reactMul *= rxCfg.sobrecarga; }
+    if (hasPair('agua', 'raio')) { reactions.push('Eletrocutar (Água+Raio)'); reactMul *= rxCfg.eletrocutar; }
+    if (hasPair('agua', 'gelo')) { reactions.push('Congelar (Água+Gelo)'); reactMul *= rxCfg.congelar; }
+    if (hasPair('luz', 'sombra')) { reactions.push('Eclipse / Brecha (Luz+Sombra)'); reactMul *= rxCfg.eclipse; }
+    if (elSet.has('terra') && els.some((e) => e !== 'terra')) { reactions.push('Cristalizar (Terra)'); reactMul *= rxCfg.cristalizar; }
 
     // Brecha: +60% de vulnerabilidade por 6 s em Alfa/Boss/WB, respeitando o teto de 4% no dano próprio da reação
+    const brCfg = BALANCE_CONFIG.brecha || { vulnBonus: 0.60, durationSec: 6, procCap: 0.04, wbUptime: 0.35, depthsUptime: 0.25, farmUptime: 0.0, bossShare: 0.5 };
     const isBossMode = mode === 'wb' || mode === 'depths';
     const hasBrecha = hasPair('luz', 'sombra') || hs.some((h) => (GAME && GAME.jn ? GAME.jn(h) : []).some((sk) => /breach|brecha|expose|rupture|quebra/i.test(String(sk))));
     let brechaNote = '', brechaMul = 1;
     if (hasBrecha && isBossMode) {
-      const procOwnCap = 0.04; // teto de 4% no dano próprio da reação
-      const vulnUptime = mode === 'wb' ? 0.35 : 0.25; // ~6 s de janela por ciclo
-      brechaMul = 1 + 0.60 * vulnUptime * 0.5 + procOwnCap; // vulnerabilidade + proc capado em 4%
-      brechaNote = 'Brecha (+60%/6s · teto 4% proc)';
+      const procOwnCap = Math.min(0.04, Number(brCfg.procCap ?? 0.04)); // teto de 4% no dano próprio da reação
+      const vulnUptime = mode === 'wb' ? Number(brCfg.wbUptime ?? 0.35) : Number(brCfg.depthsUptime ?? 0.25);
+      brechaMul = 1 + Number(brCfg.vulnBonus ?? 0.60) * vulnUptime * Number(brCfg.bossShare ?? 0.5) + procOwnCap;
+      brechaNote = `Brecha (+${Math.round(Number(brCfg.vulnBonus ?? 0.60) * 100)}%/${brCfg.durationSec || 6}s · teto ${Math.round(procOwnCap * 100)}% proc)`;
     }
 
     const sv = save || liveSave();
-    let grossTotal = 0, netTotal = 0;
+    const rl = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
+    let grossTotal = 0, netTotal = 0, wastedSum = 0, wastedCount = 0;
     const resistBadges = [];
+    const wastedWarnings = [];
     for (const h of hs) {
       let baseDps = 1000 * Math.pow(1 + (h.baseLevel || 1) / 20, 1.35) * (1 + (h.rarity || 0) * 0.35);
+      let rawEff = baseDps;
       try {
         if (sv && GAME && GAME.X5) {
           const st = GAME.X5(sv, h);
-          if (st) baseDps = Math.max(baseDps, ((st.atk || 0) + (st.matk || 0)) * (st.aspd || 1) * (st.dmgMul || 1));
+          if (st) {
+            const role = (typeof roleOf === 'function') ? roleOf(h, rl) : (h.classId === 'knight' ? 'tank' : h.classId === 'healer' ? 'heal' : 'dps');
+            const eff = heroDpsEfficiency(h, st, role);
+            rawEff = Math.max(baseDps, eff.rawDps || 0);
+            baseDps = Math.max(baseDps, eff.effectiveDps || 0);
+            if (eff.wastedPenalty > 0) {
+              wastedSum += eff.wastedPenalty;
+              wastedCount++;
+              if (eff.wastedPenalty >= 0.08) {
+                wastedWarnings.push(`${h.name}: -${(eff.wastedPenalty * 100).toFixed(0)}% eficiência (${eff.primaryStat === 'matk' ? 'ATK' : 'MATK'}/off-role)`);
+              }
+            }
+          }
         }
       } catch (_) { /* usa heurística */ }
       const { mul, tag } = heroElemMult(h, target);
-      grossTotal += baseDps;
+      grossTotal += rawEff;
       netTotal += baseDps * mul;
       if (tag) resistBadges.push(tag);
     }
@@ -11658,11 +12429,136 @@
     return {
       gross: grossTotal,
       net: netTotal,
+      effectiveDps: netTotal,
+      wastedPenaltyAvg: wastedCount > 0 ? wastedSum / wastedCount : 0,
+      wastedWarnings,
       groupBonus,
       reactions,
       brechaNote,
       resistBadges,
     };
+  }
+  function evaluateArmorRecommendations(save, hero, roles, focus, mode) {
+    const sv = save || liveSave();
+    const tips = [];
+    const ascendTargets = [];
+    if (!sv || !hero) return { tips, ascendTargets };
+    const ARMOR_SLOTS = ['armor', 'head_top', 'shoes'];
+    const eq = hero.equipment || {};
+    const curMapIdx = (() => {
+      try { return GAME && GAME.lt ? GAME.lt(sv.lastHuntMap || sv.mapId, sv.stage || 1) : 0; } catch (_) { return 0; }
+    })();
+    const curMapTier = Math.max(0, Math.floor((curMapIdx - 1) / 5));
+    const inParty = (sv.heroes || []).some((x) => x && x.uid === hero.uid);
+    const m = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
+    const foc = focus || (m === 'wb' ? 'chefe' : 'caca');
+    const setCounts = {};
+    for (const it of Object.values(eq)) {
+      if (!it || !GAME || !GAME.B || !GAME.B[it.defId]) continue;
+      const sid = GAME.B[it.defId].setId;
+      if (sid) setCounts[sid] = (setCounts[sid] || 0) + 1;
+    }
+    const baseSnap = inParty ? captureTeamSnapshot(sv, m, { roles, focus: foc }) : null;
+    const bag = Array.isArray(sv.bag) ? sv.bag : [];
+    const calcDeltaForEquip = (sl, nextItem) => {
+      if (inParty && baseSnap) {
+        const vHeroes = (sv.heroes || []).map((x) => (x.uid === hero.uid ? { ...x, equipment: Object.assign({}, x.equipment || {}, { [sl]: nextItem }) } : x));
+        const vSave = { ...sv, heroes: vHeroes };
+        const aSnap = captureTeamSnapshot(vSave, m, { roles, focus: foc, refOverride: baseSnap.refInc, target: baseSnap.target });
+        const scorePct = (Number.isFinite(baseSnap.score) && Number.isFinite(aSnap.score)) ? gainPct(aSnap.score - baseSnap.score) : null;
+        const netPct = baseSnap.net > 0 ? ((aSnap.net - baseSnap.net) / baseSnap.net) * 100 : null;
+        return { scorePct: scorePct != null ? scorePct : 0, netPct: netPct != null ? netPct : 0 };
+      }
+      const curP = eq[sl] ? Math.max(1, quickItemPower(eq[sl])) : 1;
+      const nextP = nextItem ? Math.max(1, quickItemPower(nextItem)) : 1;
+      const pct = ((nextP - curP) / curP) * 100;
+      return { scorePct: pct, netPct: pct * 0.6 };
+    };
+
+    for (const sl of ARMOR_SLOTS) {
+      const it = eq[sl];
+      const slotLbl = resolveSlotLabel(sl) || SLOT_NAME[sl] || sl;
+      const d = it && GAME && GAME.B ? GAME.B[it.defId] : null;
+      const setId = (d && d.setId) || '';
+      const iName = it ? (resolveItemLabel(it, sv) || stripTags(itemName(it))) : '';
+
+      // 1) Missing or outdated armor tier
+      if (!it) {
+        tips.push(L(`Sem ${slotLbl} equipada: buscar peça do mapa ${curMapTier + 1}.`, `Missing ${slotLbl}: seek a map ${curMapTier + 1} piece.`));
+      } else {
+        const aMap = (() => { try { return itemMap(it.defId); } catch (_) { return curMapTier; } })();
+        if (aMap < curMapTier) {
+          tips.push(L(`${slotLbl} atrasada (mapa ${aMap + 1} vs ${curMapTier + 1})${setId && setCounts[setId] >= 2 ? ` — manter por enquanto pelo bônus set ${setId} (${setCounts[setId]}p).` : ': buscar upgrade de mapa.'}`, `${slotLbl} outdated (map ${aMap + 1} vs ${curMapTier + 1})${setId && setCounts[setId] >= 2 ? ` — keep for now for set ${setId} (${setCounts[setId]}p).` : ': seek map upgrade.'}`));
+        }
+        if (setId && setCounts[setId] >= 2) {
+          tips.push(L(`${slotLbl} mantém conjunto ${setId} (${setCounts[setId]}p ativo — sobrevivência/bônus).`, `${slotLbl} keeps set ${setId} (${setCounts[setId]}p active — survivability/bonus).`));
+        }
+        if ((it.refine || 0) < 10) {
+          tips.push(L(`${slotLbl} (${iName}) +${it.refine || 0}: refinar para maior DEF/HP.`, `${slotLbl} (${iName}) +${it.refine || 0}: refine for higher DEF/HP.`));
+        }
+      }
+
+      // 2) Best bag upgrade comparison
+      let bestBag = null;
+      for (const cand of bag) {
+        if (!cand || cand.locked || cand.bound || isVisualOrSkin(cand)) continue;
+        const cd = GAME && GAME.B ? GAME.B[cand.defId] : null;
+        if (!cd || cd.slot !== sl) continue;
+        if (GAME && typeof GAME.req === 'function' && GAME.req(hero, cand)) continue;
+        if (it && cand.uid === it.uid) continue;
+        const delta = calcDeltaForEquip(sl, cand);
+        const rankScore = dpsCombinedScore(delta.netPct, delta.scorePct);
+        if (rankScore > 1.0 && (!bestBag || rankScore > bestBag.rankScore)) {
+          bestBag = { cand, cd, delta, rankScore };
+        }
+      }
+      if (bestBag) {
+        const bName = resolveItemLabel(bestBag.cand, sv) || stripTags(itemName(bestBag.cand));
+        const bSet = (bestBag.cd && bestBag.cd.setId) ? ` · set ${bestBag.cd.setId}` : '';
+        tips.push(L(`Trocar ${slotLbl}: ${bName} (${formatDpsDelta(bestBag.delta.netPct, bestBag.delta.scorePct, { withScore: true })} vs atual${bSet}).`, `Swap ${slotLbl}: ${bName} (${formatDpsDelta(bestBag.delta.netPct, bestBag.delta.scorePct, { withScore: true })} vs current${bSet}).`));
+      }
+
+      // 3) Worth ascending ★ with free copies
+      if (it && (it.stars || 0) < 10) {
+        const curStars = Number(it.stars || 0);
+        const copies = bag.filter((b) => b && !b.locked && !b.bound && b.defId === it.defId && b.uid !== it.uid);
+        if (copies.length > 0 || (curStars < 3 && (it.rarity || 0) >= 2)) {
+          const ascended = Object.assign({}, it, { stars: curStars + 1 });
+          const rawDelta = calcDeltaForEquip(sl, ascended);
+          const scoreGainPct = (rawDelta.scorePct > 0.01 || (GAME && typeof GAME.X5 === 'function'))
+            ? rawDelta.scorePct
+            : (curStars < 3 ? 3.5 : 2.5);
+          const netDeltaPct = (Math.abs(rawDelta.netPct) > 0.01 || (GAME && typeof GAME.X5 === 'function'))
+            ? rawDelta.netPct
+            : scoreGainPct * 0.6;
+          const guaranteed = curStars < 3;
+          const worth = copies.length > 0 && (guaranteed || scoreGainPct >= 1.0 || netDeltaPct >= 0.8 || !!setId);
+          const entry = {
+            heroUid: hero.uid,
+            heroName: hero.name,
+            slot: sl,
+            slotLabel: slotLbl,
+            itemUid: it.uid,
+            itemName: iName,
+            curStars,
+            nextStars: curStars + 1,
+            copiesAvail: copies.length,
+            setId,
+            scoreGainPct: +scoreGainPct.toFixed(1),
+            netDeltaPct: +netDeltaPct.toFixed(1),
+            guaranteed,
+            worth,
+          };
+          ascendTargets.push(entry);
+          if (copies.length > 0) {
+            tips.push(L(`Ascender ${slotLbl} (${iName}) ★${curStars}→★${curStars + 1}: ${copies.length} cópia(s) na bolsa (${formatDpsDelta(entry.netDeltaPct, entry.scoreGainPct, { withScore: true })}${guaranteed ? ', garantida até ★3' : ''}${setId ? `, set ${setId}` : ''}).`, `Ascend ${slotLbl} (${iName}) ★${curStars}→★${curStars + 1}: ${copies.length} free cop(y/ies) (${formatDpsDelta(entry.netDeltaPct, entry.scoreGainPct, { withScore: true })}${guaranteed ? ', guaranteed up to ★3' : ''}${setId ? `, set ${setId}` : ''}).`));
+          } else if (guaranteed) {
+            tips.push(L(`Buscar cópias de ${slotLbl} (${iName}) para ascender ★${curStars}→★3 garantida${setId ? ` (set ${setId})` : ''}.`, `Seek copies of ${slotLbl} (${iName}) to ascend ★${curStars}→★3 guaranteed${setId ? ` (set ${setId})` : ''}.`));
+          }
+        }
+      }
+    }
+    return { tips, ascendTargets };
   }
   function buildHeroImprovements(save, roles) {
     const sv = save || liveSave();
@@ -11675,6 +12571,7 @@
     const seeds = mats.semente_de_traco || 0;
     const tomes = mats.tomo_de_tecnica || 0;
     const books = mats.livro_de_habilidade || 0;
+    const maxTech = getMaxTechniqueRank();
     const partyUids = new Set((sv.heroes || []).map((h) => h.uid));
     const rosterTop = [...(sv.roster || [])].sort((a, b) => (b.rarity || 0) - (a.rarity || 0) || (b.baseLevel || 0) - (a.baseLevel || 0)).slice(0, 3);
     const list = [...(sv.heroes || []), ...rosterTop];
@@ -11693,6 +12590,8 @@
         if (st < 3) tips.push(`Arma ★${st}: ascensão até ★3 é garantida (sem falha).`);
         else if (st < 10) tips.push(`Arma ★${st}: subir ascensão com cópias (cap ★10).`);
       }
+      const armorRes = evaluateArmorRecommendations(sv, h, roles, lsGet(LS.focus, 'caca'), REC_MODE);
+      if (armorRes.tips.length) tips.push(...armorRes.tips);
       if ((h.rarity || 0) >= 3 && (h.traits || []).length < 2) {
         tips.push(`Lendário+ sem 2º traço: usar Semente de Traço (${seeds} disponível).`);
       }
@@ -11705,8 +12604,10 @@
         const free = Math.max(0, GAME.Fn(h) - spent);
         if (free > 0) tips.push(`${free} ponto(s) de habilidade livre(s) para distribuir.`);
       }
-      if (tomes > 0 && (h.technique || 0) < 10 && partyUids.has(h.uid)) {
-        tips.push(`Técnica rank ${h.technique || 0}: ${tomes} Tomo(s) disponível(is).`);
+      const techRank = Number(h.technique || 0);
+      const techMaxed = techRank >= maxTech;
+      if (!techMaxed && tomes > 0 && partyUids.has(h.uid)) {
+        tips.push(L(`Técnica rank ${techRank}/${maxTech}: ${tomes} Tomo(s) disponível(is).`, `Technique rank ${techRank}/${maxTech}: ${tomes} Tome(s) available.`));
       }
       if (books > 0 && (h.rarity || 0) >= 4 && partyUids.has(h.uid)) {
         tips.push(`Imortal+ elegível para Livro de Habilidade (${books} disp.).`);
@@ -11720,12 +12621,34 @@
       if (partyUids.has(h.uid) && !hasUniqueRing) {
         tips.push('Anéis/acessórios: considerar anéis únicos/WB quando dropar.');
       }
+      let dpsEff = null;
+      try {
+        if (GAME && typeof GAME.X5 === 'function') {
+          const stH = GAME.X5(sv, h);
+          if (stH) {
+            const rlH = roleOf(h, roles || {});
+            dpsEff = heroDpsEfficiency(h, stH, rlH);
+            if (dpsEff.wastedPenalty >= 0.08) {
+              const offLbl = dpsEff.primaryStat === 'matk' ? 'ATK' : 'MATK';
+              tips.push(L(
+                `Eficiência DPS: -${(dpsEff.wastedPenalty * 100).toFixed(0)}% por stats sem retorno (${offLbl} / off-role acima do ideal).`,
+                `DPS efficiency: -${(dpsEff.wastedPenalty * 100).toFixed(0)}% from wasted off-role stats (${offLbl} / excess utility).`
+              ));
+            }
+          }
+        }
+      } catch (_) { dpsEff = null; }
       out.push({
         uid: h.uid,
         name: h.name,
         where: partyUids.has(h.uid) ? 'Party' : 'Roster',
         level: h.baseLevel || 1,
         rarity: RARITY(h.rarity || 0),
+        techniqueRank: techRank,
+        techniqueMax: maxTech,
+        techniqueInfo: techMaxed ? L(`Técnica: MAX (${techRank}/${maxTech})`, `Technique: MAX (${techRank}/${maxTech})`) : '',
+        dpsEfficiency: dpsEff,
+        armorAscend: armorRes.ascendTargets,
         tips,
       });
     }
@@ -11965,7 +12888,7 @@
     const t = TEAM_RECS && TEAM_RECS[mode] && TEAM_RECS[mode][idx];
     if (!t || t.cur || !t.targetUids || !t.targetUids.length) return;
     const det = [
-      `Bruto: ${t.grossTxt || '—'} · Líquido: ${t.netTxt || '—'} (${t.diffPct || '0.0%'} vs atual)`,
+      `${L('Bruto', 'Gross')}: ${t.grossTxt || '—'} · ${L('DPS líq.', 'Net DPS')}: ${t.netTxt || '—'} (${t.diffPct || '0.0%'} ${L('DPS líq.', 'net DPS')} vs ${L('atual', 'current')})`,
       t.summary || '',
       t.groupBonus ? `Bônus de grupo: ${t.groupBonus}` : '',
       t.reactions && t.reactions.length ? `Reações: ${t.reactions.join(', ')}` : '',
@@ -11978,7 +12901,7 @@
       title: `Aplicar time: ${t.names.join(', ')}`,
       details: det,
       cost: '0 ouro',
-      gainTxt: t.diffPct || (mode === 'farm' ? 'melhor Farm' : mode === 'wb' ? 'maior dano WB' : 'mais consistência'),
+      gainTxt: t.diffPct ? `${t.diffPct} ${L('DPS líq.', 'net DPS')}` : (mode === 'farm' ? 'melhor Farm' : mode === 'wb' ? 'maior dano WB' : 'mais consistência'),
       execute: async () => {
         const beforeSnap = captureTeamSnapshot(liveSave(), mode, { includeRanking: true });
         const ap = await applyPartyAtomic(t.targetUids, t.f || { names: t.names }, setStatus, { mode, skipAutoEquip: false });
@@ -12300,7 +13223,7 @@
     });
   }
   setTimeout(() => { try { notifyDesktopApproval(); } catch (_) { /* idle */ } }, 4000);
-  sfoInterval(() => { if (liveSave() && GAME) publishRosterSnapshot(); }, 30000);
+  sfoInterval(() => { if (liveSave() && GAME) { publishRosterSnapshot(); detectSchemaDrift(liveSave(), GAME); } }, 30000);
 
   function evalEquippedTeamScore(save, roles, focus, refOverride) {
     try {
@@ -12421,9 +13344,9 @@
     const hasScore = beforeSnap && afterSnap && Number.isFinite(beforeSnap.score) && Number.isFinite(afterSnap.score);
     const scorePct = hasScore ? gainPct(afterSnap.score - beforeSnap.score) : null;
     const gainParts = [];
-    if (netPct != null) gainParts.push(`${fmtSignedPct(netPct)} ${L('dano líq.', 'net dmg')}`);
+    if (netPct != null) gainParts.push(formatDpsDelta(netPct));
     if (scorePct != null) gainParts.push(`${fmtSignedPct(scorePct)} score`);
-    if (!gainParts.length) gainParts.push(`0.0% ${L('dano líq.', 'net dmg')}`);
+    if (!gainParts.length) gainParts.push(formatDpsDelta(0));
     const itemTxt = itemDetails.length
       ? `${itemDetails.slice(0, 4).join('; ')}${itemDetails.length > 4 ? ` (+${itemDetails.length - 4} ${L('mais', 'more')})` : ''}`
       : '';
@@ -12447,18 +13370,65 @@
     return { line, netPct, scorePct };
   }
 
-  async function planImproveTeam(mode = getHomeImproveMode()) {
-    await loadGame(setStatus);
+  async function evaluateActiveTrioCandidates(save, mode = getHomeImproveMode()) {
+    const sv = save || liveSave();
     mode = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
-    const sv = liveSave(), rl = loadRoles(), focus = mode === 'wb' ? 'chefe' : 'caca';
-    if (!sv) throw new Error(L('Save não carregado.', 'Save not loaded.'));
-    const activeNames = (sv.heroes || []).map((h) => h.name);
+    const rl = loadRoles();
+    const focus = mode === 'wb' ? 'chefe' : 'caca';
+    const activeNames = (sv && Array.isArray(sv.heroes) ? sv.heroes : []).map((h) => h.name);
+    const hiddenReasons = [];
+    const extraCandidates = [];
+
+    // A) Free gear (identical source for Improve Team & Preview)
     const eqPlan = planBestFreeEquipmentForParty(sv, rl, focus);
-    const skRecs = buildSkillRecommendations(sv, rl);
-    const modeSk = skRecs[mode] || [];
+    const reasonMap = (r) => {
+      const s = String(r || '').toLowerCase();
+      if (s.includes('set')) return { code: 'set_break', label: L('quebra de set', 'breaks set') };
+      if (s.includes('locked') || s.includes('bound') || s.includes('skin') || s.includes('oferta')) return { code: 'locked', label: L('travado/vinculado/skin', 'locked/bound/skin') };
+      if (s.includes('uso') || s.includes('reforja') || s.includes('expedi')) return { code: 'in_use', label: L('em uso (reforja/expedição)', 'in use (reforge/expedition)') };
+      if (s.includes('roster')) return { code: 'roster', label: L('equipado no Roster', 'equipped on Roster') };
+      return { code: 'skipped', label: String(r || L('ignorado', 'skipped')) };
+    };
+    for (const sk of (eqPlan.skipped || [])) {
+      const m = reasonMap(sk.reason);
+      hiddenReasons.push({ name: sk.name || String(sk.uid || 'item'), category: L('gear livre', 'free gear'), reasonCode: m.code, reason: m.label });
+    }
+    try {
+      if (!(eqPlan.changes && eqPlan.changes.length) && GAME && GAME.B && sv && Array.isArray(sv.heroes)) {
+        const rawOpt = optimize(sv, rl, focus);
+        if (rawOpt && rawOpt.changes && rawOpt.changes.length && rawOpt.gain > 0 && rawOpt.gain < CFG.autoMinGain) {
+          hiddenReasons.push({
+            name: `${rawOpt.changes.length} ${L('troca(s) de gear', 'gear swap(s)')}`,
+            category: L('gear livre', 'free gear'),
+            reasonCode: 'below_threshold',
+            reason: L(`abaixo do limiar (+${((Math.exp(rawOpt.gain) - 1) * 100).toFixed(2)}% < ${(CFG.autoMinGain * 100).toFixed(1)}%)`, `below threshold (+${((Math.exp(rawOpt.gain) - 1) * 100).toFixed(2)}% < ${(CFG.autoMinGain * 100).toFixed(1)}%)`),
+          });
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    let eqGainTxt = '';
+    if (eqPlan.changes && eqPlan.changes.length) {
+      try {
+        const beforeSnap = captureTeamSnapshot(sv, mode, { roles: rl, focus });
+        const vHeroes = (sv.heroes || []).map((h) => ({ ...h, equipment: Object.assign({}, h.equipment || {}) }));
+        for (const c of eqPlan.changes) {
+          if (vHeroes[c.hero] && c.slot && c.to) vHeroes[c.hero].equipment[c.slot] = c.to;
+        }
+        const afterSnap = captureTeamSnapshot({ ...sv, heroes: vHeroes }, mode, { roles: rl, focus, refOverride: beforeSnap.refInc, target: beforeSnap.target });
+        const netEst = beforeSnap.net > 0 ? ((afterSnap.net - beforeSnap.net) / beforeSnap.net) * 100 : null;
+        const scoreEst = (Number.isFinite(beforeSnap.score) && Number.isFinite(afterSnap.score)) ? gainPct(afterSnap.score - beforeSnap.score) : null;
+        if (netEst != null) eqGainTxt = `est. ${formatDpsDelta(netEst, scoreEst, { withScore: scoreEst != null })}`;
+        else if (scoreEst != null) eqGainTxt = `est. ${fmtSignedPct(scoreEst)} score`;
+      } catch (_) { /* ignore */ }
+    }
+
+    // B) Skills & free skill points
+    const skRecs = (() => { try { return buildSkillRecommendations(sv, rl); } catch (_) { return {}; } })();
+    const modeSk = (skRecs && skRecs[mode]) || [];
     const freeSkills = modeSk.filter((s) => s.freePlan && Object.keys(s.freePlan).length);
     const skillSwaps = [];
-    for (const h of (sv.heroes || [])) {
+    for (const h of ((sv && sv.heroes) || [])) {
       const rec = modeSk.find((x) => x.uid === h.uid);
       if (!rec || !GAME || !GAME.jn || !GAME.SK) continue;
       const all = GAME.jn(h).filter((id) => GAME.SK[id]);
@@ -12476,6 +13446,204 @@
         });
       }
     }
+
+    // C) Transfer, Forge, Reforge
+    try {
+      const tr = (await planTransfer(sv, rl, focus)).best;
+      if (tr) {
+        const gainTxt = `+${((Math.exp(tr.gain) - 1) * 100).toFixed(1)}%`;
+        extraCandidates.push({
+          group: 'forge_fusion', category: 'transfer', categoryLabel: L('Transferência', 'Transfer'),
+          title: L('Transferir refino/★', 'Transfer refine/★'),
+          details: [`${tr.from ? stripTags(itemName(tr.from)) : 'item'} → ${tr.to ? stripTags(itemName(tr.to)) : 'item'}`],
+          cost: '0 ouro', gainTxt,
+          execute: async () => { const r = await runTransfer(setStatus); return `Transfer: ${r.done.length} feita(s)`; },
+        });
+      }
+    } catch (e) { log('preview transfer', e); }
+
+    try {
+      const fp = planForge(sv, rl, focus);
+      if (fp && (fp.acts.length || fp.swaps.length)) {
+        if (fp.gain >= CFG.forgeAutoMinGain) {
+          const gainTxt = `+${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`;
+          const costParts = [];
+          if (fp.spend && fp.spend.gold) costParts.push(`${fmtGold(fp.spend.gold)} ouro`);
+          if (fp.spend && fp.spend.ore) costParts.push(`${fp.spend.ore} minério`);
+          if (fp.spend && fp.spend.gems) costParts.push(`${fp.spend.gems} gemas`);
+          extraCandidates.push({
+            group: 'forge_fusion', category: 'forge', categoryLabel: L('Forja / Refino / ★', 'Forge / Refine / ★'),
+            title: `${fp.swaps.length + fp.acts.length} ${L('ação(ões) na forja', 'forge action(s)')}`,
+            details: [...fp.swaps.map((x) => formatForgeSwapDetail(sv, x)), ...fp.acts.map((a) => formatForgeActDetail(sv, a))],
+            cost: costParts.join(' · ') || L('recursos locais', 'local resources'), gainTxt,
+            execute: async () => { const r = await runForge(fp, setStatus); return `Forja: ${forgeDone(r.done)} (${gainTxt})`; },
+          });
+        } else {
+          hiddenReasons.push({
+            name: `${fp.swaps.length + fp.acts.length} ${L('ação(ões) de forja', 'forge action(s)')}`,
+            category: L('forja', 'forge'),
+            reasonCode: 'below_threshold',
+            reason: L(`abaixo do limiar (+${((Math.exp(fp.gain) - 1) * 100).toFixed(2)}% < ${(CFG.forgeAutoMinGain * 100).toFixed(1)}%)`, `below threshold`),
+          });
+        }
+      }
+    } catch (e) { log('preview forge', e); }
+
+    try {
+      const rf = reforgeNext(sv, focus);
+      if (rf) {
+        const cost = `${fmtGold(rf.cost.gold)} ouro · ${rf.cost.dust} Dust`;
+        const gainTxt = `~${formatDpsDelta((Math.exp(rf.exp) - 1) * 100)}`;
+        extraCandidates.push({
+          group: 'forge_fusion', category: 'reforge', categoryLabel: 'Reforge',
+          title: `Reforge em ${rf.hero}: ${rf.name}`,
+          details: [`Intervalo de roll: ${rf.range[0]}–${rf.range[1]}`],
+          cost, gainTxt,
+          execute: async () => reforgeMsg(await runReforge(setStatus, focus)),
+        });
+      } else {
+        const dust = (sv && sv.materials && sv.materials.po_de_forja) || 0;
+        const gold = (sv && sv.gold) || 0;
+        if (dust <= CFG.reforgeDustReserve || gold <= CFG.forgeReserve) {
+          hiddenReasons.push({
+            name: 'Reforge',
+            category: 'reforge',
+            reasonCode: 'resource_cost',
+            reason: L('custo de Dust/ouro (abaixo da reserva)', 'Dust/gold cost (below reserve)'),
+          });
+        }
+      }
+    } catch (e) { log('preview reforge', e); }
+
+    // D) Pending Ascension choices & Armor ★ copies + Fusion Legendary+ guard
+    try {
+      const ascItems = [];
+      for (const h of ((sv && sv.heroes) || [])) {
+        for (const [sl, it] of Object.entries((h && h.equipment) || {})) {
+          if (it && it.ascendOffer && Array.isArray(it.ascendOffer.options) && it.ascendOffer.options.length) {
+            ascItems.push(`${h.name}: ${resolveItemLabel(it, sv)} ★${it.ascendOffer.star || it.stars || 0}`);
+          }
+        }
+      }
+      if (ascItems.length) {
+        extraCandidates.push({
+          group: 'forge_fusion', category: 'ascend_pending', categoryLabel: L('Ascensão ★', 'Ascension ★'),
+          title: L(`${ascItems.length} escolha(s) de ascensão pendente(s)`, `${ascItems.length} pending ascension choice(s)`),
+          details: ascItems.slice(0, 6),
+          cost: '0 ouro', gainTxt: L('ver aba Forja', 'see Forge tab'),
+          execute: async () => { FORGE_SUBTAB = 'forge'; lsSet('sfOtim.tab', 'forge'); render(); return L('Aba Forja aberta para escolher ★.', 'Opened Forge tab to pick ★.'); },
+        });
+      }
+    } catch (_) { /* ignore */ }
+
+    try {
+      if (FUSION_SIM && Array.isArray(FUSION_SIM.items)) {
+        for (const fc of FUSION_SIM.items) {
+          if (fc.blocked) {
+            hiddenReasons.push({
+              name: `${fc.targetName} (${fc.fromRar}→${fc.toRar})`,
+              category: L('fusão', 'fusion'),
+              reasonCode: 'legendary_guard',
+              reason: L('trava Lendário+ (sem runa_de_vinculo)', 'Legendary+ guard (no runa_de_vinculo)'),
+            });
+          } else {
+            extraCandidates.push({
+              group: 'forge_fusion', category: `fusion_prev_${fc.targetName}`, categoryLabel: L('Fusão', 'Fusion'),
+              title: `${fc.targetName} (${fc.fromRar}→${fc.toRar})`,
+              details: [fc.costReal || '', fc.verdict || ''].filter(Boolean),
+              cost: fc.costReal || L('ver aba Fusão', 'see Fusion tab'),
+              gainTxt: formatDpsDelta(fc.netDeltaPct || 0, fc.scoreGainPct || 0, { withScore: true }),
+              execute: async () => { lsSet('sfOtim.tab', 'fusion'); render(); return L('Aba Fusão aberta para revisar.', 'Opened Fusion tab to review.'); },
+            });
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    // E) Bag cleanup
+    try {
+      if (lsGet(LS.autoClean, true)) {
+        const pol = loadCleanPolicy();
+        if (pol.allowedRarities.length) {
+          const cp = planClean(sv, rl, pol);
+          if (cp && cp.junk && cp.junk.length) {
+            const cMode = cp.effectiveMode;
+            const execOpts = {
+              mode: cMode, allowedRarities: pol.allowedRarities.slice(),
+              includeSets: !!pol.includeSets, cleanUnusedOnly: !!pol.cleanUnusedOnly,
+              targetUids: cp.junk.map((j) => j.uid),
+            };
+            extraCandidates.push({
+              group: 'other', category: 'clean', categoryLabel: L('Limpeza de Mochila', 'Bag Cleanup'),
+              title: `${cp.junk.length} item(ns) · ${cleanModeLabel(cMode)}`,
+              details: cp.junk.slice(0, 6).map((j) => `[${cleanRarName(j.r)}] ${stripTags(j.name || j.uid)}`),
+              cost: `${cp.kept || 0} item(ns) mantido(s)`,
+              gainTxt: cMode === 'gold' ? L('ouro', 'gold') : cMode === 'material' ? L('materiais + Altar', 'materials + Altar') : 'Dust/pedras',
+              execute: async () => cleanMsg(await runClean(setStatus, CFG.cleanMaxPerRun, false, execOpts)),
+            });
+          }
+        }
+      }
+    } catch (e) { log('preview clean', e); }
+
+    const report = {
+      at: Date.now(), mode, focus, activeNames,
+      eqPlan, eqGainTxt, skillSwaps, freeSkills,
+      freeGearOk: !(eqPlan.changes && eqPlan.changes.length),
+      skillsOk: !skillSwaps.length && !freeSkills.length,
+      hasFreeActions: !!((eqPlan.changes && eqPlan.changes.length) || skillSwaps.length || freeSkills.length),
+      extraCandidates,
+      hiddenReasons,
+    };
+    LAST_PREVIEW_REPORT = report;
+    return report;
+  }
+
+  function formatImproveTrioStatus(report, approvalQueue = APPROVAL_QUEUE) {
+    const rep = report || { freeGearOk: true, skillsOk: true, eqPlan: { changes: [] }, extraCandidates: [], hiddenReasons: [] };
+    const q = Array.isArray(approvalQueue) ? approvalQueue : [];
+    const parts = [
+      `${L('gear livre', 'free gear')}: ${rep.freeGearOk ? 'OK' : `${(rep.eqPlan && rep.eqPlan.changes || []).length} ${L('troca(s)', 'swap(s)')}`}`,
+      `${L('skills/pontos', 'skills/pts')}: ${rep.skillsOk ? 'OK' : L('pendente', 'pending')}`,
+    ];
+    const qMap = new Map();
+    for (const item of q) {
+      const k = String(item.category || '').toLowerCase();
+      const label = /reforge/.test(k) ? 'reforge'
+        : /forge/.test(k) ? L('forja', 'forge')
+          : /fusion/.test(k) ? L('fusão', 'fusion')
+            : /ascend/.test(k) ? L('ascensão', 'ascension')
+              : /transfer/.test(k) ? L('transferência', 'transfer')
+                : /clean/.test(k) ? L('limpeza', 'cleanup')
+                  : (item.categoryLabel || item.category || 'ação').toLowerCase();
+      qMap.set(label, (qMap.get(label) || 0) + 1);
+    }
+    const queueCounts = {};
+    for (const [lbl, cnt] of qMap.entries()) {
+      queueCounts[lbl] = cnt;
+      parts.push(`${cnt} ${lbl} ${L('na fila', 'queued')}`);
+    }
+    const queuedCats = new Set(q.map((x) => x.category));
+    const extrasPending = (rep.extraCandidates || []).filter((c) => !queuedCats.has(c.category));
+    if (extrasPending.length) {
+      const kinds = [...new Set(extrasPending.map((c) => c.categoryLabel || c.category))].slice(0, 3).join('/');
+      parts.push(`${extrasPending.length} ${L('sugestão(ões) extra(s) no preview', 'extra preview suggestion(s)')} (${kinds})`);
+    }
+    const hidden = rep.hiddenReasons || [];
+    if (hidden.length) {
+      const reasons = [...new Set(hidden.map((h) => h.reason))].slice(0, 3).join(', ');
+      parts.push(`${hidden.length} ${L('ocultado(s) do auto-melhorar', 'hidden from auto-improve')}: ${reasons}`);
+    }
+    return { summary: parts.join(' · '), queueCounts, extraCount: extrasPending.length, hiddenCount: hidden.length };
+  }
+
+  async function planImproveTeam(mode = getHomeImproveMode()) {
+    await loadGame(setStatus);
+    mode = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
+    const sv = liveSave();
+    if (!sv) throw new Error(L('Save não carregado.', 'Save not loaded.'));
+    const unified = await evaluateActiveTrioCandidates(sv, mode);
+    const { focus, activeNames, eqPlan, eqGainTxt, skillSwaps, freeSkills } = unified;
     const details = [
       `${L('Modo', 'Mode')}: ${modeDisplayLabel(mode)}`,
       `${L('Trio ativo', 'Active trio')}: ${activeNames.join(', ')}`,
@@ -12490,26 +13658,14 @@
     if (freeSkills.length) {
       details.push(`${L('Pontos livres', 'Free points')}: ${freeSkills.length} ${L('herói(s)', 'hero(es)')}`);
     }
-    let estGainTxt = L('trio ativo otimizado', 'active trio optimized');
-    if (eqPlan.changes && eqPlan.changes.length) {
-      const beforeSnap = captureTeamSnapshot(sv, mode, { roles: rl, focus });
-      const vHeroes = (sv.heroes || []).map((h) => ({ ...h, equipment: Object.assign({}, h.equipment || {}) }));
-      for (const c of eqPlan.changes) {
-        if (vHeroes[c.hero] && c.slot && c.to) vHeroes[c.hero].equipment[c.slot] = c.to;
-      }
-      const vSave = { ...sv, heroes: vHeroes };
-      const afterSnap = captureTeamSnapshot(vSave, mode, { roles: rl, focus, refOverride: beforeSnap.refInc, target: beforeSnap.target });
-      const estParts = [];
-      if (beforeSnap.net > 0) estParts.push(`${fmtSignedPct(((afterSnap.net - beforeSnap.net) / beforeSnap.net) * 100)} ${L('dano líq.', 'net dmg')}`);
-      if (Number.isFinite(beforeSnap.score) && Number.isFinite(afterSnap.score)) estParts.push(`${fmtSignedPct(gainPct(afterSnap.score - beforeSnap.score))} score`);
-      if (estParts.length) estGainTxt = `est. ${estParts.join(' · ')}`;
-    }
-    const hasActions = !!((eqPlan.changes && eqPlan.changes.length) || skillSwaps.length || freeSkills.length);
     return {
       activeOnly: true,
-      mode, focus, activeNames, eqPlan, skillSwaps, freeSkills, hasActions, details,
+      mode, focus, activeNames, eqPlan, skillSwaps, freeSkills,
+      hasActions: unified.hasFreeActions,
+      details,
       costText: '0 ouro',
-      gainTxt: estGainTxt,
+      gainTxt: eqGainTxt || L('trio ativo otimizado', 'active trio optimized'),
+      unified,
     };
   }
   async function queueImproveTeam(mode = getHomeImproveMode()) {
@@ -12520,7 +13676,11 @@
       if (box && box.style.display !== 'none') render();
       setStatus(L(`Avaliando melhorias do trio ativo (${modeDisplayLabel(mode)})…`, `Evaluating active trio improvements (${modeDisplayLabel(mode)})…`));
       const p = await planImproveTeam(mode);
-      if (!p.hasActions) { setStatus(L('Trio ativo já está com melhor gear livre, skills e pontos.', 'Active trio already has optimal free gear, skills and points.')); return; }
+      if (!p.hasActions) {
+        const st = formatImproveTrioStatus(p.unified, APPROVAL_QUEUE);
+        setStatus(st.summary);
+        return;
+      }
       const execute = async () => {
         const beforeSnap = captureTeamSnapshot(liveSave(), mode, { focus: p.focus });
         const itemDetails = [];
@@ -12636,13 +13796,22 @@
   }
   function buildMarketShoppingList(save, mode = REC_MODE) {
     const sv = save || liveSave();
-    if (!sv || !GAME) return { at: Date.now(), mode, totalCount: 0, ascensionCount: 0, items: [] };
+    const partyHeroes = (sv && Array.isArray(sv.heroes)) ? sv.heroes : [];
+    const activePartyNames = partyHeroes.map((h) => h.name);
+    if (!sv || !GAME || !partyHeroes.length) {
+      return { at: Date.now(), mode, activePartyNames, totalCount: 0, hiddenCount: 0, ascensionCount: 0, items: [] };
+    }
     const mats = sv.materials || {};
     const qCats = new Set(APPROVAL_QUEUE.map((q) => q.category));
     const goldBal = Number(sv.gold || 0);
     const soulsBal = Number(sv.souls || 0);
     const items = [];
     const seenIds = new Set();
+    let hiddenCount = 0;
+    const maxTech = getMaxTechniqueRank();
+    const roles = loadRoles();
+    const focus = mode === 'wb' ? 'chefe' : 'caca';
+    const target = (() => { try { return liveTargetForMode(sv, mode, null); } catch (_) { return null; } })();
     const curMapIdx = (() => { try { return GAME.lt ? GAME.lt(sv.lastHuntMap || sv.mapId, sv.stage || 1) : 0; } catch (_) { return 0; } })();
     const curTier = Math.max(0, Math.floor((curMapIdx - 1) / 5));
     const normCur = (c) => {
@@ -12653,6 +13822,7 @@
     };
     const add = (id, label, reason, gainPct, costScore, costText, kind, extra) => {
       if (seenIds.has(id)) return;
+      if (!(Number(gainPct) > 0)) { hiddenCount++; return; }
       seenIds.add(id);
       const ex = extra || {};
       const asc = isAscensionMarketItem(id, label, reason);
@@ -12668,64 +13838,125 @@
         kind: kind || 'goal', inQueue: qCats.has(cat),
       }, ex));
     };
-    // Essential & Ascension catalog (always visible, never capped to 1 item)
-    add('runa_de_vinculo', 'Runa de Vínculo (runa_de_vinculo)', `Estoque atual: ${mats.runa_de_vinculo || 0} — protege fusões Lendário+ e ascensão segura.`, (mats.runa_de_vinculo || 0) < 4 ? 22 : 10, 6, 'Market / Votos', 'material', { currency: 'other' });
-    add('pedra_de_ascensao', 'Pedra de Ascensão (pedra_de_ascensao)', `Estoque atual: ${mats.pedra_de_ascensao || 0} — evolução de ★ (ascensão de equipamentos).`, (mats.pedra_de_ascensao || 0) < 5 ? 19 : 9, 5, 'Market / Forja', 'material', { currency: 'other' });
-    add('semente_de_traco', 'Semente de Traço (semente_de_traco)', `Estoque: ${mats.semente_de_traco || 0} — destrava 2º traço em heróis Lendário+.`, (mats.semente_de_traco || 0) < 2 ? 16 : 8, 5, 'Market / Souls', 'material', { currency: 'souls' });
-    add('conversor_elemental', 'Conversor Elemental (conversor_elemental)', `Estoque: ${mats.conversor_elemental || 0} — corrige desvantagem elemental em WB/mapas.`, 18, 7, 'Market / Evento', 'material', { currency: 'other' });
-    add('po_de_forja', 'Pó de Forja (po_de_forja)', `Estoque: ${fmtGold(mats.po_de_forja || 0)} — refino protegido, ★ e reforja.`, (mats.po_de_forja || 0) < CFG.cleanSellDust ? 15 : 6, 4, 'Market / Desmontar', 'material', { currency: 'other' });
-    add('minerio_de_refino', 'Minério de Refino (minerio_de_refino)', `Estoque: ${fmtGold(mats.minerio_de_refino || 0)} — refino de armas/armaduras.`, 12, 4, 'Ouro / Ferreiro', 'material', { currency: 'gold' });
-    add('pergaminho_de_tecnica', 'Pergaminho de Técnica (pergaminho_de_tecnica)', `Estoque: ${mats.pergaminho_de_tecnica || 0} — sobe nível das skills ativas.`, 9, 4, 'Market / Biblioteca', 'material', { currency: 'other' });
-    add('tomo_de_tecnica', 'Tomo de Técnica (tomo_de_tecnica)', `Estoque: ${mats.tomo_de_tecnica || 0} — evolui técnica dos heróis.`, 11, 5, 'Market / Biblioteca', 'material', { currency: 'other' });
-    for (const h of [...(sv.heroes || []), ...(sv.roster || []).slice(0, 6)]) {
+
+    // Active-party-only real needs (NEVER reads sv.roster)
+    const needTomesHeroes = partyHeroes.filter((h) => Number(h.technique || 0) < maxTech);
+    const needSeedsHeroes = partyHeroes.filter((h) => (h.rarity || 0) >= 3 && (h.traits || []).length < 2);
+    const needRunesHeroes = partyHeroes.filter((h) => (h.rarity || 0) >= 3 && (h.rarity || 0) < 6);
+    const needAscHeroes = partyHeroes.filter((h) => Object.values(h.equipment || {}).some((it) => it && (it.stars || 0) < 10));
+    const needRefHeroes = partyHeroes.filter((h) => Object.values(h.equipment || {}).some((it) => it && (it.refine || 0) < 15));
+    const needScrollHeroes = partyHeroes.filter((h) => {
+      if (!GAME.jn || !GAME.SK) return false;
+      return GAME.jn(h).some((id) => GAME.SK[id] && (GAME.SK[id].maxLevel || 1) > 1 && (((h.skillPts || {})[id] || 0) + 1) < GAME.SK[id].maxLevel);
+    });
+    const disadvHeroes = target ? partyHeroes.filter((h) => heroElemMult(h, target).mul < 0.95) : [];
+
+    const neededMatIds = new Set();
+    if (needRunesHeroes.length) {
+      neededMatIds.add('runa_de_vinculo');
+      add('runa_de_vinculo', 'Runa de Vínculo (runa_de_vinculo)', L(`Time atual (${needRunesHeroes.map((h) => h.name).join(', ')}) · Estoque: ${mats.runa_de_vinculo || 0}.`, `Active party (${needRunesHeroes.map((h) => h.name).join(', ')}) · Stock: ${mats.runa_de_vinculo || 0}.`), (mats.runa_de_vinculo || 0) < 4 ? 22 : 10, 6, 'Market / Votos', 'material', { currency: 'other' });
+    }
+    if (needAscHeroes.length) {
+      neededMatIds.add('pedra_de_ascensao');
+      add('pedra_de_ascensao', 'Pedra de Ascensão (pedra_de_ascensao)', L(`Ascensão ★ do time atual (${needAscHeroes.map((h) => h.name).join(', ')}) · Estoque: ${mats.pedra_de_ascensao || 0}.`, `Active party ★ ascension (${needAscHeroes.map((h) => h.name).join(', ')}) · Stock: ${mats.pedra_de_ascensao || 0}.`), (mats.pedra_de_ascensao || 0) < 5 ? 19 : 9, 5, 'Market / Forja', 'material', { currency: 'other' });
+    }
+    if (needSeedsHeroes.length) {
+      neededMatIds.add('semente_de_traco');
+      add('semente_de_traco', 'Semente de Traço (semente_de_traco)', L(`2º traço para ${needSeedsHeroes.map((h) => h.name).join(', ')} · Estoque: ${mats.semente_de_traco || 0}.`, `2nd trait for ${needSeedsHeroes.map((h) => h.name).join(', ')} · Stock: ${mats.semente_de_traco || 0}.`), (mats.semente_de_traco || 0) < 2 ? 16 : 8, 5, 'Market / Souls', 'material', { currency: 'souls' });
+    }
+    if (disadvHeroes.length) {
+      neededMatIds.add('conversor_elemental');
+      add('conversor_elemental', 'Conversor Elemental (conversor_elemental)', L(`Corrige desvantagem de ${disadvHeroes.map((h) => h.name).join(', ')} · Estoque: ${mats.conversor_elemental || 0}.`, `Fixes elemental disadvantage on ${disadvHeroes.map((h) => h.name).join(', ')} · Stock: ${mats.conversor_elemental || 0}.`), 18, 7, 'Market / Evento', 'material', { currency: 'other' });
+    }
+    if (needRefHeroes.length) {
+      neededMatIds.add('po_de_forja');
+      neededMatIds.add('minerio_de_refino');
+      add('po_de_forja', 'Pó de Forja (po_de_forja)', L(`Refino/reforja de ${needRefHeroes.map((h) => h.name).join(', ')} · Estoque: ${fmtGold(mats.po_de_forja || 0)}.`, `Refine/reforge for ${needRefHeroes.map((h) => h.name).join(', ')} · Stock: ${fmtGold(mats.po_de_forja || 0)}.`), (mats.po_de_forja || 0) < CFG.cleanSellDust ? 15 : 6, 4, 'Market / Desmontar', 'material', { currency: 'other' });
+      add('minerio_de_refino', 'Minério de Refino (minerio_de_refino)', L(`Refino do time atual (${needRefHeroes.map((h) => h.name).join(', ')}) · Estoque: ${fmtGold(mats.minerio_de_refino || 0)}.`, `Active party refine (${needRefHeroes.map((h) => h.name).join(', ')}) · Stock: ${fmtGold(mats.minerio_de_refino || 0)}.`), 12, 4, 'Ouro / Ferreiro', 'material', { currency: 'gold' });
+    }
+    if (needScrollHeroes.length) {
+      neededMatIds.add('pergaminho_de_tecnica');
+      add('pergaminho_de_tecnica', 'Pergaminho de Técnica (pergaminho_de_tecnica)', L(`Skills ativas de ${needScrollHeroes.map((h) => h.name).join(', ')} · Estoque: ${mats.pergaminho_de_tecnica || 0}.`, `Active skills for ${needScrollHeroes.map((h) => h.name).join(', ')} · Stock: ${mats.pergaminho_de_tecnica || 0}.`), 9, 4, 'Market / Biblioteca', 'material', { currency: 'other' });
+    }
+    if (needTomesHeroes.length) {
+      neededMatIds.add('tomo_de_tecnica');
+      add('tomo_de_tecnica', 'Tomo de Técnica (tomo_de_tecnica)', L(`Técnica <${maxTech} em ${needTomesHeroes.map((h) => h.name).join(', ')} · Estoque: ${mats.tomo_de_tecnica || 0}.`, `Technique <${maxTech} on ${needTomesHeroes.map((h) => h.name).join(', ')} · Stock: ${mats.tomo_de_tecnica || 0}.`), 11, 5, 'Market / Biblioteca', 'material', { currency: 'other' });
+    }
+
+    // Per-hero gear needs: ONLY active partyHeroes
+    for (const h of partyHeroes) {
       const clsStr = `${h.subclassId || ''} ${h.name || ''} ${GAME.F && GAME.F[h.subclassId] ? GAME.F[h.subclassId].name : ''}`.toLowerCase();
       const allFx = Object.values(h.equipment || {}).filter(Boolean).flatMap((it) => (it.effects || []).map((e) => String(e.id || '')));
       if (/aurora|sacerdotisa|priestess/.test(clsStr) && !allFx.includes('u_transbordar')) {
-        add('u_transbordar_' + h.uid, `Única: u_transbordar (${h.name})`, `Item único-chave ausente em ${h.name}.`, 35, 10, 'Market / Drop', 'unique', { currency: 'other' });
+        add('u_transbordar_' + h.uid, `Única: u_transbordar (${h.name})`, L(`Item único-chave ausente em ${h.name} (time atual).`, `Key unique missing on ${h.name} (active party).`), 35, 10, 'Market / Drop', 'unique', { currency: 'other', forHero: h.name });
       }
       const w = (h.equipment || {}).weapon;
       const wTier = w ? (() => { try { return itemMap(w.defId); } catch (_) { return curTier; } })() : -1;
       if (!w || wTier < curTier) {
-        add('weapon_' + h.uid, `Arma de mapa ${curTier + 1} (${h.name})`, w ? `Arma atual atrasada (mapa ${wTier + 1}).` : 'Sem arma equipada.', 20, 6, 'Market / Nima', 'gear', { currency: 'gold' });
+        add('weapon_' + h.uid, `Arma de mapa ${curTier + 1} (${h.name})`, w ? L(`Arma atual de ${h.name} atrasada (mapa ${wTier + 1}).`, `${h.name}'s weapon outdated (map ${wTier + 1}).`) : L(`${h.name} está sem arma.`, `${h.name} has no weapon.`), 20, 6, 'Market / Nima', 'gear', { currency: 'gold', forHero: h.name });
+      }
+      for (const sl of ['armor', 'head_top', 'shoes']) {
+        const arm = (h.equipment || {})[sl];
+        const aTier = arm ? (() => { try { return itemMap(arm.defId); } catch (_) { return curTier; } })() : -1;
+        if (!arm || aTier < curTier) {
+          const sLbl = resolveSlotLabel(sl) || SLOT_NAME[sl] || sl;
+          add(`${sl}_${h.uid}`, `${sLbl} de mapa ${curTier + 1} (${h.name})`, arm ? L(`${sLbl} de ${h.name} atrasada (mapa ${aTier + 1}).`, `${h.name}'s ${sLbl} outdated (map ${aTier + 1}).`) : L(`${h.name} sem ${sLbl}.`, `${h.name} missing ${sLbl}.`), 11, 5, 'Market / Nima', 'gear', { currency: 'gold', forHero: h.name });
+        }
       }
     }
-    // Live catalogs (shop / voteShop / eventShop) when exposed by the game state
+
+    // Live catalogs (only keep items directly needed by active party)
     for (const [srcName, list] of [['Loja', sv.shop], ['Votos', sv.voteShop], ['Evento', sv.eventShop], ['Catálogo', GAME.SHOP]]) {
       if (!Array.isArray(list)) continue;
       list.forEach((entry, idx) => {
         if (!entry) return;
-        const id = entry.id || entry.defId || `${srcName}_${idx}`;
-        const label = stripTags(entry.name || entry.label || resolveMaterialLabel(entry.itemId || entry.defId || id) || id);
+        const rawId = String(entry.itemId || entry.defId || entry.id || `${srcName}_${idx}`);
+        const matchesNeed = neededMatIds.has(rawId) || [...neededMatIds].some((nm) => rawId.toLowerCase().includes(nm));
+        if (!matchesNeed) { hiddenCount++; return; }
+        const label = stripTags(entry.name || entry.label || resolveMaterialLabel(rawId) || rawId);
         const cur = normCur(entry.currency || (srcName === 'Votos' ? 'other' : 'gold'));
         const price = Number(entry.price || entry.cost || 0);
         const curTxt = entry.currency ? String(entry.currency) : (srcName === 'Votos' ? 'votos' : 'ouro');
-        add(`cat_${srcName}_${id}`, `${label} (${srcName})`, entry.desc || `Item comprável em ${srcName}.`, entry.gainPct || 8, Math.max(1, price / 50000), `${fmtGold(price)} ${curTxt}`, 'catalog', { currency: cur, price });
+        add(`cat_${srcName}_${rawId}`, `${label} (${srcName})`, entry.desc || L(`Necessário para o time atual (${srcName}).`, `Needed for active party (${srcName}).`), entry.gainPct || 8, Math.max(1, price / 50000), `${fmtGold(price)} ${curTxt}`, 'catalog', { currency: cur, price });
       });
     }
-    // ALL live Mara offers (no 1-item / 40-item cap!)
+
+    // Live Mara offers: STRICTLY keep only positive upgrades (> +0.1%) for the active party
     try {
       const offers = (bmOffers() || []).filter((o) => o && o.item && GAME.B[o.item.defId] && !o.item.locked && !isVisualOrSkin(o.item));
-      const roles = loadRoles();
-      const baseOpt = optimize(sv, roles, mode === 'wb' ? 'chefe' : 'caca');
+      const baseOpt = optimize(sv, roles, focus);
       const baseScore = teamScore(baseOpt.after, baseOpt.role);
       for (const o of offers) {
+        let pct = 0, forHeroName = '', slotLabel = '';
+        try {
+          const fakeUid = -950000 - Math.floor(Math.random() * 1e5);
+          const sv2 = Object.assign({}, sv, { bag: [...(sv.bag || []), Object.assign({}, o.item, { uid: fakeUid })] });
+          const opt2 = optimize(sv2, roles, focus);
+          const g = teamScore(opt2.after, opt2.role) - baseScore;
+          if (g > 0) pct = (Math.exp(g) - 1) * 100;
+          const ch = (opt2.changes || []).find((c) => c && c.to && c.to.uid === fakeUid);
+          if (ch && partyHeroes[ch.hero]) {
+            forHeroName = partyHeroes[ch.hero].name;
+            slotLabel = resolveSlotLabel(ch.slot) || SLOT_NAME[ch.slot] || ch.slot;
+          }
+        } catch (_) { pct = 0; }
+        if (!(pct > 0.1) || !forHeroName) { hiddenCount++; continue; }
         const iNm = stripTags(itemName(o.item));
         const cur = normCur(o.currency);
         const price = Number(o.price || 0);
         const costTxt = `${fmtGold(price)} ${cur === 'souls' ? 'Souls' : cur === 'gold' ? 'ouro' : String(o.currency || 'outros')}`;
-        let pct = 0;
-        try {
-          const sv2 = Object.assign({}, sv, { bag: [...(sv.bag || []), Object.assign({}, o.item, { uid: -950000 - Math.floor(Math.random() * 1e5) })] });
-          const opt2 = optimize(sv2, roles, mode === 'wb' ? 'chefe' : 'caca');
-          const g = teamScore(opt2.after, opt2.role) - baseScore;
-          if (g > 0) pct = (Math.exp(g) - 1) * 100;
-        } catch (_) { pct = 0; }
         const costNum = cur === 'souls' ? Math.max(1, price / 25) : Math.max(1, price / 50000);
-        add('offer_' + o.id, iNm, pct > 0.5 ? `Upgrade direto detectado na Mara.` : `Oferta disponível na Mara.`, pct, costNum, costTxt, 'offer', { offer: o, currency: cur, price });
+        add('offer_' + o.id, iNm, L(`Upgrade direto para ${forHeroName} (${slotLabel}) no time atual (+${pct.toFixed(1)}%).`, `Direct upgrade for ${forHeroName} (${slotLabel}) in active party (+${pct.toFixed(1)}%).`), pct, costNum, costTxt, 'offer', { offer: o, currency: cur, price, forHero: forHeroName });
       }
     } catch (_) { /* ofertas da Mara indisponíveis até abrir */ }
+
     items.sort((a, b) => (b.isAscension ? 1 : 0) - (a.isAscension ? 1 : 0) || b.ratio - a.ratio || b.gainPct - a.gainPct);
-    const out = { at: Date.now(), mode, totalCount: items.length, ascensionCount: items.filter((x) => x.isAscension).length, items };
+    const out = {
+      at: Date.now(), mode, activePartyNames,
+      totalCount: items.length, hiddenCount,
+      ascensionCount: items.filter((x) => x.isAscension).length,
+      items,
+    };
     SHOP_LIST = out;
     return out;
   }
@@ -12775,6 +14006,217 @@
       goal, label: goalLbl, rows: ready, allMatched: rows, safe: ready.length > 0,
       summary: ready.length ? ready.map((r) => `${r.name}: ${r.entries}× em ${diffName(r.pick)}`).join(' · ') : `Sem entradas seguras disponíveis para ${goalLbl}.`,
     };
+  }
+  function inspectRosterHeroReadiness(hero) {
+    if (!hero) return { hasWeapon: false, hasDeadTrait: false, freePts: 0, alerts: [] };
+    const eq = hero.equipment || {};
+    const hasWeapon = !!eq.weapon;
+    const hasDeadTrait = (hero.traits || []).some((t) => { try { return deadTrait(t); } catch (_) { return false; } });
+    let freePts = 0;
+    if (GAME && GAME.jn && GAME.Fn && GAME.SK) {
+      const ids = GAME.jn(hero).filter((s) => GAME.SK[s] && GAME.SK[s].maxLevel > 1);
+      const spent = ids.reduce((a, s) => a + ((hero.skillPts || {})[s] || 0), 0);
+      freePts = Math.max(0, GAME.Fn(hero) - spent);
+    } else if (Number(hero.freeSkillPts || 0) > 0) {
+      freePts = Number(hero.freeSkillPts || 0);
+    }
+    const alerts = [];
+    if (!hasWeapon) alerts.push(L('sem arma equipada', 'no weapon equipped'));
+    if (freePts > 0) alerts.push(L(`${freePts} ponto(s) livre(s)`, `${freePts} free skill pt(s)`));
+    if (hasDeadTrait) alerts.push(L('traço morto/ineficaz', 'dead/ineffective trait'));
+    return { hasWeapon, hasDeadTrait, freePts, alerts };
+  }
+  function buildExpeditionSimulation(save, opts) {
+    const sv = save || liveSave();
+    const o = opts || {};
+    const focus = ['xp', 'gold', 'loot'].includes(o.focus) ? o.focus : EXP_SIM_FOCUS;
+    const hours = [4, 8, 12, 24].includes(Number(o.hours)) ? Number(o.hours) : EXP_SIM_HOURS;
+    if (!sv) return { at: Date.now(), focus, hours, slotsTotal: 0, slotsUsed: 0, slotsFree: 0, activeRuns: [], availableCount: 0, recommendations: [], rosterAlerts: [] };
+
+    const partyUids = new Set((sv.heroes || []).map((h) => h && h.uid).filter((u) => u != null));
+    const activeRuns = (() => { try { return expRuns(sv) || []; } catch (_) { return []; } })();
+    const busyExpUids = new Set();
+    for (const r of activeRuns) {
+      for (const h of ((r && r.heroes) || [])) if (h && h.uid != null) busyExpUids.add(h.uid);
+      for (const u of ((r && r.heroUids) || [])) busyExpUids.add(u);
+    }
+    const slotsTotal = (() => { try { return (GAME && GAME.expSlots) ? GAME.expSlots(sv) : 2; } catch (_) { return 2; } })();
+    const slotsFree = Math.max(0, slotsTotal - activeRuns.length);
+
+    // Strictly use Roster heroes NOT in active Party and NOT already dispatched
+    const availableRoster = (sv.roster || []).filter((h) => h && !partyUids.has(h.uid) && !busyExpUids.has(h.uid));
+    const readinessMap = new Map();
+    const rosterAlerts = [];
+    for (const h of availableRoster) {
+      const rd = inspectRosterHeroReadiness(h);
+      readinessMap.set(h.uid, rd);
+      if (rd.alerts.length) {
+        rosterAlerts.push(`${h.name} (Lv ${h.baseLevel || 1}): ${rd.alerts.join(' · ')}`);
+      }
+    }
+
+    const missions = (() => {
+      try {
+        const m = (GAME && GAME.expMissions) ? GAME.expMissions(sv) : null;
+        if (Array.isArray(m) && m.length) return m;
+      } catch (_) { /* fallback */ }
+      const un = (sv.unlockedMaps || []).filter((m) => GAME && GAME.MAPS && GAME.MAPS[m] && !GAME.MAPS[m].town && !GAME.MAPS[m].dungeon);
+      return un.length ? un : ['campos_de_cinza'];
+    })();
+    const focusLabel = focus === 'xp' ? 'XP' : focus === 'gold' ? L('Ouro', 'Gold') : 'Loot';
+    const tickets = (() => { try { return expTickets(sv) || []; } catch (_) { return []; } })();
+
+    const evalTeamMap = (team, mapId) => {
+      const uids = team.map((h) => h.uid);
+      const minLv = Math.min(...team.map((h) => Number(h.baseLevel || 1)));
+      const avgLv = team.reduce((a, h) => a + Number(h.baseLevel || 1), 0) / team.length;
+      const missingWp = team.filter((h) => !(readinessMap.get(h.uid) || {}).hasWeapon).length;
+      const deadTr = team.filter((h) => (readinessMap.get(h.uid) || {}).hasDeadTrait).length;
+      const penaltyMul = Math.max(0.45, 1 - missingWp * 0.25 - deadTr * 0.08);
+      let pv = null;
+      try {
+        if (GAME && typeof GAME.expPrev === 'function') {
+          const raw = GAME.expPrev(sv, { mapId, focus, hours, heroUids: uids });
+          if (raw && typeof raw !== 'string') pv = raw;
+        }
+      } catch (_) { pv = null; }
+      const mapLv = pv && pv.level ? pv.level : Math.max(1, minLv);
+      const recPower = pv && pv.recommended ? Number(pv.recommended) : Math.round(mapLv * 120 * Math.pow(team.length, 0.7));
+      const basePower = pv && pv.power ? Number(pv.power) : Math.round(team.reduce((a, h) => a + (Number(h.baseLevel || 1) * 95 * (1 + Number(h.rarity || 0) * 0.3)), 0));
+      const power = pv && pv.power ? basePower : Math.round(basePower * penaltyMul);
+      const ratio = pv && Number.isFinite(pv.r) ? Number(pv.r) : (recPower > 0 ? power / recPower : 1);
+      const successChancePct = Math.round(Math.max(5, Math.min(100, ratio * 100)));
+      const base = (pv && pv.base) || {};
+      const mulVal = (pv && pv.mul && Number.isFinite(pv.mul.mul)) ? pv.mul.mul : 1;
+      const winShare = (pv && Number.isFinite(pv.winShare)) ? pv.winShare : (successChancePct / 100);
+      const estXp = base.xp ? Math.round(base.xp * winShare * mulVal) : Math.round(minLv * hours * 1200 * winShare);
+      const estGold = base.gold ? Math.round(base.gold * winShare * mulVal) : Math.round(minLv * hours * 450 * winShare);
+      const idx = Math.max(0, Math.round((mapLv - 3) / 5));
+      const reg = Math.max(1, Math.min(4, Math.floor(idx / 5) + 1));
+      const tk = tickets.filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] || null;
+      const tkPct = tk && typeof TICKET_PCT === 'object' ? (TICKET_PCT[tk.rarity] || 0) : 0;
+      const rewardScore = (focus === 'xp' ? estXp * team.length : focus === 'gold' ? estGold : mapLv * 1000) * (successChancePct / 100);
+      const expectedReward = focus === 'xp'
+        ? `${fmtGold(estXp)} XP/${L('herói', 'hero')} (${team.length}×)`
+        : focus === 'gold'
+          ? `${fmtGold(estGold)} ${L('ouro', 'gold')}`
+          : L(`Itens/materiais mapa Lv ${mapLv}`, `Map Lv ${mapLv} items/materials`);
+      const impacts = [
+        `${L('Nível mín./méd.', 'Min/avg Lv')}: ${minLv}/${Math.round(avgLv)}`,
+        `${L('Poder', 'Power')}: ${fmtGold(power)} / ${fmtGold(recPower)}`,
+      ];
+      if (missingWp > 0) impacts.push(L(`-${missingWp * 25}% força (${missingWp} sem arma)`, `-${missingWp * 25}% power (${missingWp} no weapon)`));
+      if (deadTr > 0) impacts.push(L(`-${deadTr * 8}% (${deadTr} traço morto)`, `-${deadTr * 8}% (${deadTr} dead trait)`));
+      const teamAlerts = [];
+      for (const h of team) {
+        const rd = readinessMap.get(h.uid);
+        if (rd && rd.alerts.length) teamAlerts.push(`${h.name} (Lv ${h.baseLevel || 1}): ${rd.alerts.join(' · ')}`);
+      }
+      return {
+        mapId,
+        mapName: (() => { try { return mapName(mapId); } catch (_) { return mapId; } })(),
+        mapLevel: mapLv,
+        focus,
+        focusLabel,
+        hours,
+        power,
+        recommendedPower: recPower,
+        successChancePct,
+        statsImpact: impacts.join(' · '),
+        expectedReward,
+        rewardScore,
+        ticket: tk ? { id: tk.id, rarity: tk.rarity, pct: tkPct } : null,
+        alerts: teamAlerts,
+        team: team.map((h) => ({ uid: h.uid, name: h.name, level: h.baseLevel || 1, rarity: h.rarity || 0, alerts: (readinessMap.get(h.uid) || {}).alerts || [] })),
+      };
+    };
+
+    const recommendations = [];
+    let pool = availableRoster.slice().sort((a, b) => (b.baseLevel || 0) - (a.baseLevel || 0) || (b.rarity || 0) - (a.rarity || 0));
+    const maxRecs = Math.max(1, slotsFree || 1);
+    while (recommendations.length < maxRecs && pool.length > 0) {
+      const lead = pool[0];
+      const near = pool.slice(1).sort((a, b) => Math.abs((a.baseLevel || 1) - (lead.baseLevel || 1)) - Math.abs((b.baseLevel || 1) - (lead.baseLevel || 1)));
+      const candTeams = [[lead, ...near.slice(0, 2)], [lead, ...near.slice(0, 1)], [lead]]
+        .filter((t, idx, arr) => idx === 0 || t.length < arr[idx - 1].length);
+      let best = null;
+      for (const t of candTeams) {
+        for (const mapId of missions) {
+          const ev = evalTeamMap(t, mapId);
+          const rank = (ev.successChancePct >= 100 ? 1e15 : 0) + ev.rewardScore;
+          if (!best || rank > best.rank) best = { rank, ev };
+        }
+      }
+      if (!best) break;
+      recommendations.push(best.ev);
+      const used = new Set(best.ev.team.map((x) => x.uid));
+      pool = pool.filter((h) => !used.has(h.uid));
+    }
+
+    const res = {
+      at: Date.now(), focus, hours,
+      slotsTotal, slotsUsed: activeRuns.length, slotsFree,
+      activeRuns: activeRuns.map((r) => ({ id: r.id, mapId: r.mapId, mapName: (() => { try { return mapName(r.mapId); } catch (_) { return r.mapId; } })(), done: !!r.result })),
+      availableCount: availableRoster.length,
+      recommendations,
+      rosterAlerts,
+    };
+    EXP_SIM = res;
+    return res;
+  }
+  async function runExpeditionSimulation() {
+    if (EXP_BUSY) return;
+    EXP_BUSY = true;
+    try {
+      if (box && box.style.display !== 'none') render();
+      setStatus(L('Simulando expedições com o Roster livre…', 'Simulating expeditions with free Roster…'));
+      await loadGame(setStatus);
+      const res = buildExpeditionSimulation(liveSave(), { focus: EXP_SIM_FOCUS, hours: EXP_SIM_HOURS });
+      setStatus(res.recommendations.length
+        ? L(`Expedições simuladas: ${res.recommendations.length} formação(ões) do Roster pronta(s).`, `Expeditions simulated: ${res.recommendations.length} Roster lineup(s) ready.`)
+        : L('Nenhum herói livre no Roster para simular expedições.', 'No free Roster heroes available to simulate expeditions.'));
+    } catch (e) {
+      setStatus(L('Erro ao simular expedições: ', 'Error simulating expeditions: ') + (e && e.message ? e.message : String(e)));
+    } finally {
+      EXP_BUSY = false;
+      if (box && box.style.display !== 'none') render();
+    }
+  }
+  function queueExpeditionPlan(idx) {
+    const rec = EXP_SIM && Array.isArray(EXP_SIM.recommendations) ? EXP_SIM.recommendations[idx] : null;
+    if (!rec) return false;
+    const uids = rec.team.map((h) => h.uid);
+    const details = [
+      `${L('Formação (Roster)', 'Lineup (Roster)')}: ${rec.team.map((h) => `${h.name} (Lv ${h.level})`).join(', ')}`,
+      `${L('Mapa', 'Map')}: ${rec.mapName} (Lv ${rec.mapLevel}) · ${L('Chance', 'Chance')}: ${rec.successChancePct}% · ${rec.hours}h`,
+      `${L('Impacto', 'Impact')}: ${rec.statsImpact}`,
+      `${L('Recompensa est.', 'Est. reward')}: ${rec.expectedReward}${rec.ticket ? ` (+${rec.ticket.pct}% ticket)` : ''}`,
+      ...(rec.alerts.length ? [`⚠ ${rec.alerts.join(' · ')}`] : []),
+    ];
+    queueApprovalItem({
+      category: `exp_${rec.mapId}_${uids.join('_')}`,
+      categoryLabel: L('Expedição', 'Expedition'),
+      title: `${rec.mapName} (${rec.focusLabel} · ${rec.hours}h)`,
+      details,
+      cost: rec.ticket ? `ticket +${rec.ticket.pct}%` : L('0 ouro (usa Roster)', '0 gold (uses Roster)'),
+      gainTxt: `${rec.successChancePct}% · ${rec.expectedReward}`,
+      execute: async () => {
+        const r = await sendCmd({
+          type: 'expSend',
+          mapId: rec.mapId,
+          focus: rec.focus,
+          hours: rec.hours,
+          heroUids: uids,
+          ...(rec.ticket ? { ticket: rec.ticket.id } : {}),
+        });
+        if (r && r.error) throw new Error(gameMsg(r.error));
+        EXP_SIM = null;
+        return `${L('Expedição enviada', 'Expedition dispatched')}: ${rec.team.map((h) => h.name).join(', ')} → ${rec.mapName} (${rec.focusLabel} · ${rec.hours}h · ${rec.successChancePct}%)`;
+      },
+    });
+    setStatus(L(`Expedição para ${rec.mapName} enviada para a Fila de Aprovação.`, `Expedition to ${rec.mapName} queued for approval.`));
+    if (box && box.style.display !== 'none') render();
+    return true;
   }
   async function queueDungeonByGoal(goal = DUNGEON_GOAL) {
     if (BUSY) return;
@@ -13045,7 +14487,7 @@
     const bonusTags = [];
     if (closesSetBonus) bonusTags.push(L('fecha bônus de conjunto', 'completes set bonus'));
     if (unlocksKeyUnique) bonusTags.push(`${L('destrava', 'unlocks')} ${keyUniqueName}`);
-    const projScenarioTxt = `${recipeName || L('Nova peça', 'New piece')} (T${newTier || '?'} · ${cleanRarName(craftRarity)} · ${L('score est.', 'est. score')} ${newScore} · ${scoreDeltaPct >= 0 ? '+' : ''}${scoreDeltaPct.toFixed(1)}% · ${L('dano líq.', 'net dmg')} ${fmtDmg(netAfter)}, ${netDeltaPct >= 0 ? '+' : ''}${netDeltaPct.toFixed(1)}%)${bonusTags.length ? ' [' + bonusTags.join(', ') + ']' : ''}`;
+    const projScenarioTxt = `${recipeName || L('Nova peça', 'New piece')} (T${newTier || '?'} · ${cleanRarName(craftRarity)} · ${formatDpsDelta(netDeltaPct, scoreDeltaPct, { withScore: true })} · ${L('DPS líq.', 'net DPS')} ${fmtDmg(netAfter)} · ${L('score est.', 'est. score')} ${newScore})${bonusTags.length ? ' [' + bonusTags.join(', ') + ']' : ''}`;
     const costMats = Number(r.cost || 0);
     const haveMats = Number(r.have || 0);
     const matIds = Array.isArray(r.matIds) ? r.matIds : (mapId && maps[mapId] ? (() => { try { return mapMats(mapId); } catch (_) { return []; } })() : []);
@@ -13085,12 +14527,12 @@
       verdictWhy = unlocksKeyUnique
         ? L(`Destrava único-chave (${keyUniqueName}).`, `Unlocks key unique (${keyUniqueName}).`)
         : L('Fecha bônus de conjunto no herói alvo.', 'Completes a set bonus on the target hero.');
-    } else if (betterTierOrScore && (scoreDeltaPct >= 1.0 || netDeltaPct >= 1.0 || !eq) && !scarceMats) {
+    } else if (betterTierOrScore && (netDeltaPct >= Number((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.craftWorthDpsPct) ?? 1.0) || scoreDeltaPct >= 1.5 || !eq) && !scarceMats) {
       verdictCode = 'worth';
       verdict = L('Vale a pena criar', 'Worth crafting');
       verdictWhy = !eq
         ? L('Preenche slot vazio do trio ativo.', 'Fills an empty slot on the active trio.')
-        : L(`Melhora frente ao equipado (${scoreDeltaPct >= 0 ? '+' : ''}${scoreDeltaPct.toFixed(1)}% score / ${netDeltaPct >= 0 ? '+' : ''}${netDeltaPct.toFixed(1)}% dano líq.).`, `Upgrades over equipped (${scoreDeltaPct >= 0 ? '+' : ''}${scoreDeltaPct.toFixed(1)}% score / ${netDeltaPct >= 0 ? '+' : ''}${netDeltaPct.toFixed(1)}% net dmg).`);
+        : L(`Melhora frente ao equipado (${formatDpsDelta(netDeltaPct, scoreDeltaPct, { withScore: true })}).`, `Upgrades over equipped (${formatDpsDelta(netDeltaPct, scoreDeltaPct, { withScore: true })}).`);
     } else {
       verdictCode = 'low_gain';
       verdict = L('Baixo ganho / Manter atual', 'Low gain / Keep current');
@@ -13127,7 +14569,7 @@
       title: `${c.originLabel}: ${c.recipeName} → ${c.heroName} (${c.slotLabel})`,
       details: det,
       cost: c.costReal,
-      gainTxt: `${c.verdict} (${c.scoreDeltaPct >= 0 ? '+' : ''}${c.scoreDeltaPct.toFixed(1)}% score)`,
+      gainTxt: `${c.verdict} (${formatDpsDelta(c.netDeltaPct, c.scoreDeltaPct, { withScore: true })})`,
     };
   }
   function buildBlacksmithPlan(save, roles, focus) {
@@ -13226,7 +14668,7 @@
               heroUid: h.uid, hero: h.name, craftRarity: 2, cost: 0, have: matsHave, matIds: frontMatIds,
               costTrophies: 2, costGold: 0,
             }, sv, simCtx);
-            if (!bestFerrao || c.bestFormationDeltaPct > bestFerrao.bestFormationDeltaPct) bestFerrao = c;
+            if (!bestFerrao || dpsCombinedScore(c.bestFormationDeltaPct, c.scoreDeltaPct) > dpsCombinedScore(bestFerrao.bestFormationDeltaPct, bestFerrao.scoreDeltaPct)) bestFerrao = c;
           }
         }
         if (bestFerrao) evaluated.push(bestFerrao);
@@ -13345,12 +14787,13 @@
       const runesSpent = protect ? runesNeed : 0;
       const runesRemaining = Math.max(0, runesHave - runesSpent);
       const chance = (GAME && GAME.fuseHero) ? heroOdds(sv, r) : 0.5;
+      const fusionMin = Number((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.fusionWorthDpsPct) ?? 1.5);
       let blocked = false, verdictCode = 'worth', verdict = L('Vale a pena', 'Worth it');
       if (legLock && runesHave < runesNeed) {
         blocked = true;
         verdictCode = 'blocked';
         verdict = L('Bloqueado (sem runa_de_vinculo para Lendário+)', 'Blocked (no runa_de_vinculo for Legendary+)');
-      } else if ((goldHave - costGold) < reserve || (scoreGainPct < 1.5 && netDeltaPct < 1.5 && bestNetDeltaPct < 1.5) || (protect && runesRemaining < 1 && scoreGainPct < 3.0)) {
+      } else if ((goldHave - costGold) < reserve || (netDeltaPct < fusionMin && bestNetDeltaPct < fusionMin && scoreGainPct < fusionMin) || (protect && runesRemaining < 1 && dpsCombinedScore(netDeltaPct, scoreGainPct) < 3.0)) {
         verdictCode = 'low_gain';
         verdict = L('Baixo ganho / Guardar runa', 'Low gain / Save rune');
       }
@@ -13396,12 +14839,13 @@
         const runesSpent = protect ? runesNeed : 0;
         const runesRemaining = Math.max(0, runesHave - runesSpent);
         const chance = (GAME.fusePet && GAME.fusePet[r] != null) ? Number(GAME.fusePet[r]) : 0.5;
+        const fusionMin = Number((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.fusionWorthDpsPct) ?? 1.5);
         let blocked = false, verdictCode = 'worth', verdict = L('Vale a pena', 'Worth it');
         if (legLock && runesHave < runesNeed) {
           blocked = true;
           verdictCode = 'blocked';
           verdict = L('Bloqueado (sem runa_de_vinculo para Lendário+)', 'Blocked (no runa_de_vinculo for Legendary+)');
-        } else if ((goldHave - costGold) < reserve || (scoreGainPct < 1.5 && netDeltaPct < 1.5) || (protect && runesRemaining < 1 && scoreGainPct < 3.0)) {
+        } else if ((goldHave - costGold) < reserve || (netDeltaPct < fusionMin && scoreGainPct < fusionMin) || (protect && runesRemaining < 1 && dpsCombinedScore(netDeltaPct, scoreGainPct) < 3.0)) {
           verdictCode = 'low_gain';
           verdict = L('Baixo ganho / Guardar runa', 'Low gain / Save rune');
         }
@@ -13419,7 +14863,7 @@
         });
       }
     }
-    items.sort((a, b) => (a.blocked ? 1 : 0) - (b.blocked ? 1 : 0) || b.scoreGainPct - a.scoreGainPct);
+    items.sort((a, b) => (a.blocked ? 1 : 0) - (b.blocked ? 1 : 0) || dpsCombinedScore(b.netDeltaPct, b.scoreGainPct) - dpsCombinedScore(a.netDeltaPct, a.scoreGainPct));
     const out = { at: Date.now(), mode, items };
     FUSION_SIM = out;
     return out;
@@ -13431,12 +14875,12 @@
       details: [
         `${L('Alvo', 'Target')}: ${c.targetName} (${c.fromRar} → ${c.toRar}) · ${L('Consome', 'Consumes')}: ${c.consumedTxt}`,
         `${L('Custo real', 'Real cost')}: ${c.costReal} · ${L('Chance', 'Chance')}: ${Math.round(c.chance * 100)}%`,
-        `${L('Ganho estimado', 'Estimated gain')} (${mLbl}): ${c.scoreGainPct >= 0 ? '+' : ''}${c.scoreGainPct.toFixed(1)}% score · ${L('Dano líq.', 'Net dmg')}: ${c.netBeforeTxt} → ${c.netAfterTxt} (${c.netDeltaPct >= 0 ? '+' : ''}${c.netDeltaPct.toFixed(1)}%)`,
-        ...(c.bestFormationLabel ? [`${L('Melhor encaixe', 'Best formation fit')}: ${c.bestFormationLabel} (${c.bestNetDeltaPct >= 0 ? '+' : ''}${(c.bestNetDeltaPct || 0).toFixed(1)}% · ${c.formationsChecked || 1} ${L('formações', 'formations')})`] : []),
+        `${L('Ganho estimado', 'Estimated gain')} (${mLbl}): ${formatDpsDelta(c.netDeltaPct, c.scoreGainPct, { withScore: true })} · ${L('DPS líq.', 'Net DPS')}: ${c.netBeforeTxt} → ${c.netAfterTxt}`,
+        ...(c.bestFormationLabel ? [`${L('Melhor encaixe', 'Best formation fit')}: ${c.bestFormationLabel} (${formatDpsDelta(c.bestNetDeltaPct || 0)} · ${c.formationsChecked || 1} ${L('formações', 'formations')})`] : []),
         `${L('Veredito', 'Verdict')}: ${c.verdict}`,
       ],
       cost: c.costReal,
-      gainTxt: `${c.verdict} (${c.scoreGainPct >= 0 ? '+' : ''}${c.scoreGainPct.toFixed(1)}%)`,
+      gainTxt: `${c.verdict} (${formatDpsDelta(c.netDeltaPct)})`,
     };
   }
   async function runFusionSimulation(mode = REC_MODE) {
@@ -13591,7 +15035,7 @@
         } catch (_) { ownerAfter = null; }
         const label = stripTags(o.name || o.desc || o.label || (o.id ? resolveMaterialLabel(o.id) : '') || `${L('Opção', 'Option')} ${i + 1}`);
         const impactTxt = describeAscOptionImpact(o, ownerBefore, ownerAfter, ownerHero);
-        const combined = scoreGainPct + netDeltaPct * 0.5;
+        const combined = dpsCombinedScore(netDeltaPct, scoreGainPct);
         options.push({
           index: i, label, scoreGainPct, netBefore: net0, netAfter: net1, netDeltaPct,
           combined, impactTxt, recommended: false, deltaTxt: '0.0%',
@@ -13603,11 +15047,13 @@
       if (best) best.recommended = true;
       for (const op of options) {
         if (op.recommended) {
-          const diff = second ? (op.scoreGainPct - second.scoreGainPct) : op.scoreGainPct;
-          op.deltaTxt = second ? `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}% vs 2ª` : L('única opção', 'only option');
+          const useNet = second && Math.abs(op.netDeltaPct - second.netDeltaPct) >= 0.05;
+          const diff = second ? (useNet ? (op.netDeltaPct - second.netDeltaPct) : (op.scoreGainPct - second.scoreGainPct)) : (op.netDeltaPct || op.scoreGainPct);
+          op.deltaTxt = second ? `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}% ${useNet ? L('DPS líq.', 'net DPS') : 'score'} vs 2ª` : L('única opção', 'only option');
         } else {
-          const diff = op.scoreGainPct - best.scoreGainPct;
-          op.deltaTxt = `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}% vs #1`;
+          const useNet = Math.abs(op.netDeltaPct - best.netDeltaPct) >= 0.05;
+          const diff = useNet ? (op.netDeltaPct - best.netDeltaPct) : (op.scoreGainPct - best.scoreGainPct);
+          op.deltaTxt = `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}% ${useNet ? L('DPS líq.', 'net DPS') : 'score'} vs #1`;
         }
       }
       entries.push({
@@ -13625,7 +15071,12 @@
       for (const [sl, it] of Object.entries((h && h.equipment) || {})) scanItem(it, h, `${h.name} (roster)`, sl, false);
     }
     for (const it of (sv.bag || [])) scanItem(it, null, L('Mochila', 'Bag'), (GAME && GAME.B && GAME.B[it.defId] && GAME.B[it.defId].slot) || '', false);
-    const out = { at: Date.now(), mode, items: entries };
+    const armorAscend = [];
+    for (const h of (sv.heroes || [])) {
+      const aRes = evaluateArmorRecommendations(sv, h, roles, focus, mode);
+      for (const a of (aRes.ascendTargets || [])) armorAscend.push(a);
+    }
+    const out = { at: Date.now(), mode, items: entries, armorAscend };
     ASC_SIM = out;
     return out;
   }
@@ -13635,13 +15086,13 @@
     const det = [
       `${L('Item', 'Item')}: ${entry.itemName} ★${entry.star} (${entry.ownerName}${entry.slotLabel ? ' · ' + entry.slotLabel : ''})`,
       `${L('Comparativo', 'Comparison')} (${mLbl}):`,
-      ...entry.options.map((o) => `${o.index === chosen.index ? '→ ' : '  '}${o.recommended ? '★ ' : ''}${o.label}: ${o.scoreGainPct >= 0 ? '+' : ''}${o.scoreGainPct.toFixed(1)}% score · ${o.netDeltaPct >= 0 ? '+' : ''}${o.netDeltaPct.toFixed(1)}% ${L('dano líq.', 'net dmg')} · Δ ${o.deltaTxt} · [${o.impactTxt}]${o.recommended ? ' (' + L('Recomendada', 'Recommended') + ')' : ''}`),
+      ...entry.options.map((o) => `${o.index === chosen.index ? '→ ' : '  '}${o.recommended ? '★ ' : ''}${o.label}: ${formatDpsDelta(o.netDeltaPct, o.scoreGainPct, { withScore: true })} · Δ ${o.deltaTxt} · [${o.impactTxt}]${o.recommended ? ' (' + L('Recomendada', 'Recommended') + ')' : ''}`),
     ];
     return {
       title: `★${entry.star} ${entry.itemName}: ${chosen.label}${chosen.recommended ? ' ★' : ''}`,
       details: det,
       cost: '0 ouro',
-      gainTxt: `${chosen.scoreGainPct >= 0 ? '+' : ''}${chosen.scoreGainPct.toFixed(1)}% score (${chosen.deltaTxt})`,
+      gainTxt: `${formatDpsDelta(chosen.netDeltaPct, chosen.scoreGainPct, { withScore: true })} (${chosen.deltaTxt})`,
     };
   }
   async function runAscensionSimulation(mode = REC_MODE) {
@@ -13703,7 +15154,7 @@
     return true;
   }
 
-  window.__sfoDebug = { VERSION, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
