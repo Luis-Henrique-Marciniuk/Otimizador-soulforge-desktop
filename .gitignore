@@ -1,0 +1,13 @@
+﻿dist/
+release-out/
+release-build/
+.packages/
+.update/
+assets/
+*.old
+*.exe
+*.dll
+*.zip
+bug-report-*.md
+tabs-*.txt
+*.log
