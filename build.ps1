@@ -157,5 +157,38 @@ Write-Host "==> Copiando optimizer.user.js e update-source.txt para dist\"
 Copy-Item -LiteralPath (Join-Path $Root 'optimizer.user.js') -Destination $DistDir -Force
 Copy-Item -LiteralPath (Join-Path $Root 'update-source.txt') -Destination $DistDir -Force
 
+# Empacotamento mínimo para Release (somente binários e script estritamente necessários em runtime)
+# Usa as DLLs verificadas em .packages\ para não falhar caso dist\*.dll esteja em uso pelo app aberto.
+$MinZipPath = Join-Path $DistDir "OtimizadorSoulForge-v$AppVersion-win-x64.zip"
+$ZipAllowList = @(
+    $OutExe,
+    (Join-Path $Root 'optimizer.user.js'),
+    $CoreDll,
+    $WinFormsDll,
+    $LoaderDll
+)
+foreach ($zf in $ZipAllowList) {
+    if (-not (Test-Path -LiteralPath $zf)) {
+        throw "Arquivo obrigatório para o pacote mínimo não encontrado: $zf"
+    }
+}
+if (Test-Path -LiteralPath $MinZipPath) {
+    Remove-Item -LiteralPath $MinZipPath -Force
+}
+Write-Host "==> Gerando pacote mínimo para Release: $MinZipPath"
+Compress-Archive -LiteralPath $ZipAllowList -DestinationPath $MinZipPath -CompressionLevel Optimal -Force
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipHandle = [System.IO.Compression.ZipFile]::OpenRead($MinZipPath)
+try {
+    Write-Host "==> Conteúdo do pacote mínimo ($([math]::Round((Get-Item -LiteralPath $MinZipPath).Length / 1KB, 1)) KB):"
+    foreach ($entry in $zipHandle.Entries) {
+        Write-Host ("    - {0} ({1} bytes)" -f $entry.FullName, $entry.Length)
+    }
+} finally {
+    $zipHandle.Dispose()
+}
+
 Write-Host "==> Build concluído com sucesso: $OutExe"
+Write-Host "    Asset principal da Release: $MinZipPath (ou apenas OtimizadorSoulForge.exe se as DLLs WebView2 já estiverem na pasta)."
 Get-ChildItem -LiteralPath $DistDir | Select-Object Name, Length | Format-Table -AutoSize

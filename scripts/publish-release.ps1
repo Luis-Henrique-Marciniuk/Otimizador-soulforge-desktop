@@ -168,7 +168,7 @@ Write-Host "Commit msg:      $commitMsg"
 Write-Host "Incluir workflow: $([bool]$IncludeWorkflow)"
 Write-Host "Push automatico: $([bool]$Push)"
 
-$stageTargets = @('VERSION', 'optimizer.user.js', 'build.ps1', 'publicar.bat', 'README.md', '.gitignore', 'src/', 'scripts/')
+$stageTargets = @('VERSION', '.gitattributes', 'optimizer.user.js', 'build.ps1', 'publicar.bat', 'README.md', '.gitignore', 'src/', 'scripts/')
 if ($IncludeWorkflow) {
     $stageTargets += $workflowRelPath
 }

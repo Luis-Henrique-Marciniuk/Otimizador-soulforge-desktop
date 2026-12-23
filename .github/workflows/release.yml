@@ -81,13 +81,15 @@ jobs:
           $ver = $tag -replace '^v', ''
           $repo = $env:GITHUB_REPOSITORY
 
-          $zipPath = 'OtimizadorSoulForge-win-x64.zip'
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
+          $verZipName = "OtimizadorSoulForge-v$ver-win-x64.zip"
+          $verZipPath = Join-Path 'dist' $verZipName
+          if (-not (Test-Path -LiteralPath $verZipPath)) {
+            throw "Pacote minimo gerado pelo build.ps1 nao encontrado: $verZipPath"
           }
 
-          $distItems = Get-ChildItem -LiteralPath 'dist' | Where-Object { $_.Name -notlike '*.old' } | Select-Object -ExpandProperty FullName
-          Compress-Archive -Path $distItems -DestinationPath $zipPath -Force
+          $zipPath = 'OtimizadorSoulForge-win-x64.zip'
+          Copy-Item -LiteralPath $verZipPath -Destination $zipPath -Force
+          Copy-Item -LiteralPath $verZipPath -Destination $verZipName -Force
 
           function Get-FileEntry {
             param([string]$LocalPath, [string]$AssetName)
@@ -109,6 +111,7 @@ jobs:
             files = [ordered]@{
               'optimizer.user.js' = Get-FileEntry -LocalPath 'optimizer.user.js' -AssetName 'optimizer.user.js'
               'OtimizadorSoulForge.exe' = Get-FileEntry -LocalPath 'dist\OtimizadorSoulForge.exe' -AssetName 'OtimizadorSoulForge.exe'
+              "$verZipName" = Get-FileEntry -LocalPath $verZipName -AssetName $verZipName
               'OtimizadorSoulForge-win-x64.zip' = Get-FileEntry -LocalPath $zipPath -AssetName $zipPath
             }
           }
@@ -126,6 +129,7 @@ jobs:
           files: |
             optimizer.user.js
             dist/OtimizadorSoulForge.exe
+            OtimizadorSoulForge-v*-win-x64.zip
             OtimizadorSoulForge-win-x64.zip
             manifest.json
           generate_release_notes: true

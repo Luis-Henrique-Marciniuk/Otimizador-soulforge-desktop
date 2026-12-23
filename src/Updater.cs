@@ -28,6 +28,7 @@ namespace SoulForgeDesktop
     public static class Updater
     {
         public const string AppVersion = GeneratedVersion.AppVersion;
+        private const string DefaultUpdateRepo = "Luis-Henrique-Marciniuk/Otimizador-soulforge-desktop";
         private const string ScriptFileName = "optimizer.user.js";
         private const string UpdateSourceFileName = "update-source.txt";
 
@@ -86,21 +87,22 @@ namespace SoulForgeDesktop
             }
 
             string sourcePath = Path.Combine(appDir, UpdateSourceFileName);
+            string repo;
             if (!File.Exists(sourcePath))
             {
-                res.Error = Fail("Arquivo update-source.txt não encontrado em: " + sourcePath);
-                return res;
+                repo = DefaultUpdateRepo;
             }
-
-            string repo;
-            try
+            else
             {
-                repo = File.ReadAllText(sourcePath, Encoding.UTF8).Trim();
-            }
-            catch (Exception ex)
-            {
-                res.Error = Fail("Não foi possível ler update-source.txt: " + ex.Message);
-                return res;
+                try
+                {
+                    repo = File.ReadAllText(sourcePath, Encoding.UTF8).Trim();
+                }
+                catch (Exception ex)
+                {
+                    res.Error = Fail("Não foi possível ler update-source.txt: " + ex.Message);
+                    return res;
+                }
             }
 
             if (!RepoSlugRegex.IsMatch(repo))

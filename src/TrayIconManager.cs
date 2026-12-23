@@ -31,15 +31,17 @@ namespace SoulForgeDesktop
         private readonly ToolStripMenuItem _showItem;
         private readonly ToolStripMenuItem _accountsItem;
         private readonly ToolStripMenuItem _reloadItem;
-        private readonly ToolStripMenuItem _updateItem;
-        private readonly ToolStripMenuItem _revalidateShaItem;
         private readonly ToolStripMenuItem _autoUpdateItem;
         private readonly ToolStripMenuItem _langItem;
+        private readonly ToolStripMenuItem _diagMenu;
+        private readonly ToolStripMenuItem _updateItem;
+        private readonly ToolStripMenuItem _revalidateShaItem;
         private readonly ToolStripMenuItem _openFolderItem;
         private readonly ToolStripMenuItem _exitItem;
 
         private string _profileName;
         private string _lang;
+        private string _lastStateNote;
         private bool _autoUpdateEnabled;
         private bool _assistantOn;
         private int _pendingCount;
@@ -65,6 +67,7 @@ namespace SoulForgeDesktop
             _profileName = string.IsNullOrEmpty(profileName) ? "default" : profileName;
             _lang = I18n.Normalize(lang);
             _autoUpdateEnabled = autoUpdateEnabled;
+            _lastStateNote = string.Empty;
             _menu = new ContextMenuStrip();
 
             _headerItem = new ToolStripMenuItem();
@@ -86,12 +89,6 @@ namespace SoulForgeDesktop
             _reloadItem = new ToolStripMenuItem();
             _reloadItem.Click += delegate { if (onReload != null) onReload(); };
 
-            _updateItem = new ToolStripMenuItem();
-            _updateItem.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
-
-            _revalidateShaItem = new ToolStripMenuItem();
-            _revalidateShaItem.Click += delegate { if (onRevalidateSha != null) onRevalidateSha(); };
-
             _autoUpdateItem = new ToolStripMenuItem();
             _autoUpdateItem.CheckOnClick = false;
             _autoUpdateItem.Checked = autoUpdateEnabled;
@@ -100,8 +97,21 @@ namespace SoulForgeDesktop
             _langItem = new ToolStripMenuItem();
             _langItem.Click += delegate { if (onToggleLanguage != null) onToggleLanguage(); };
 
+            _diagMenu = new ToolStripMenuItem();
+
+            _updateItem = new ToolStripMenuItem();
+            _updateItem.Click += delegate { if (onCheckUpdate != null) onCheckUpdate(); };
+
+            _revalidateShaItem = new ToolStripMenuItem();
+            _revalidateShaItem.Click += delegate { if (onRevalidateSha != null) onRevalidateSha(); };
+
             _openFolderItem = new ToolStripMenuItem();
             _openFolderItem.Click += delegate { if (onOpenFolder != null) onOpenFolder(); };
+
+            _diagMenu.DropDownItems.Add(_updateItem);
+            _diagMenu.DropDownItems.Add(_revalidateShaItem);
+            _diagMenu.DropDownItems.Add(new ToolStripSeparator());
+            _diagMenu.DropDownItems.Add(_openFolderItem);
 
             _exitItem = new ToolStripMenuItem();
             _exitItem.Click += delegate { if (onExit != null) onExit(); };
@@ -113,11 +123,10 @@ namespace SoulForgeDesktop
             _menu.Items.Add(_showItem);
             _menu.Items.Add(_accountsItem);
             _menu.Items.Add(_reloadItem);
-            _menu.Items.Add(_updateItem);
-            _menu.Items.Add(_revalidateShaItem);
             _menu.Items.Add(_autoUpdateItem);
             _menu.Items.Add(_langItem);
-            _menu.Items.Add(_openFolderItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_diagMenu);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_exitItem);
 
@@ -153,6 +162,7 @@ namespace SoulForgeDesktop
             }
             _profileName = string.IsNullOrEmpty(profileName) ? "default" : profileName;
             _headerItem.Text = "Optimizer · [" + _profileName + "]";
+            UpdateTooltip();
         }
 
         public void ApplyLanguage(string lang)
@@ -167,6 +177,7 @@ namespace SoulForgeDesktop
             _showItem.Text = I18n.T(_lang, "tray.show");
             _accountsItem.Text = I18n.T(_lang, "tray.accounts");
             _reloadItem.Text = I18n.T(_lang, "tray.reload");
+            _diagMenu.Text = I18n.T(_lang, "tray.diag");
             _updateItem.Text = I18n.T(_lang, "tray.update");
             _revalidateShaItem.Text = I18n.T(_lang, "tray.revalidate");
             _langItem.Text = I18n.T(_lang, "tray.lang");
@@ -174,6 +185,7 @@ namespace SoulForgeDesktop
             _exitItem.Text = I18n.T(_lang, "tray.exit");
             SetAutoUpdateChecked(_autoUpdateEnabled);
             SetStatusSummary(_assistantOn, _pendingCount);
+            UpdateTooltip();
         }
 
         public void SetAutoUpdateChecked(bool enabled)
@@ -185,6 +197,7 @@ namespace SoulForgeDesktop
             _autoUpdateEnabled = enabled;
             _autoUpdateItem.Checked = enabled;
             _autoUpdateItem.Text = I18n.T(_lang, enabled ? "tray.autoupdate.on" : "tray.autoupdate.off");
+            UpdateTooltip();
         }
 
         public void SetStatusSummary(bool assistantOn, int pendingCount)
@@ -197,6 +210,7 @@ namespace SoulForgeDesktop
             _pendingCount = pendingCount > 0 ? pendingCount : 0;
             _assistantStatusItem.Text = I18n.T(_lang, _assistantOn ? "tray.assistant.on" : "tray.assistant.off");
             _pendingStatusItem.Text = I18n.Format(_lang, "tray.pending", _pendingCount);
+            UpdateTooltip();
         }
 
         public void SetState(TrayState state, string tooltip)
@@ -207,10 +221,31 @@ namespace SoulForgeDesktop
             }
 
             _state = state;
+            _lastStateNote = string.IsNullOrEmpty(tooltip)
+                ? string.Empty
+                : tooltip.Replace("SoulForge Desktop - ", "").Replace("SoulForge - ", "").Trim();
             ApplyIconForState(state);
-            string prefix = "Optimizer · [" + _profileName + "] - ";
-            string body = string.IsNullOrEmpty(tooltip) ? I18n.T(_lang, "tray.state.running") : tooltip.Replace("SoulForge Desktop - ", "").Replace("SoulForge - ", "");
-            _notifyIcon.Text = TruncateTooltip(prefix + body);
+            UpdateTooltip();
+        }
+
+        private void UpdateTooltip()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            string autoPart = I18n.T(_lang, _autoUpdateEnabled ? "tray.tooltip.auto.on" : "tray.tooltip.auto.off");
+            string queuePart = I18n.Format(_lang, "tray.tooltip.queue", _pendingCount);
+            string baseText = string.Format("Optimizer [{0}] · {1} · {2}", _profileName, autoPart, queuePart);
+            if (_state == TrayState.SafetyStop || _state == TrayState.UpdateAvailable)
+            {
+                if (!string.IsNullOrEmpty(_lastStateNote))
+                {
+                    baseText = string.Format("[{0}] {1} · {2}", _profileName, _lastStateNote, queuePart);
+                }
+            }
+            _notifyIcon.Text = TruncateTooltip(baseText);
         }
 
         public void ShowBalloon(string title, string message, ToolTipIcon icon)

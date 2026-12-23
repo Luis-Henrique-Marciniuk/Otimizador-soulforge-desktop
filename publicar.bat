@@ -19,9 +19,9 @@ if "%INTERACTIVE%"=="1" if "%MSG%"=="" (
 echo.
 echo Publicando release com bump=%BUMP%...
 if "%MSG%"=="" (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\publish-release.ps1" -Bump %BUMP% -Push
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\publish-release.ps1" -Bump %BUMP% -IncludeWorkflow -Push
 ) else (
-  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\publish-release.ps1" -Bump %BUMP% -Message "%MSG%" -Push
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\publish-release.ps1" -Bump %BUMP% -Message "%MSG%" -IncludeWorkflow -Push
 )
 
 set "EXITCODE=%ERRORLEVEL%"

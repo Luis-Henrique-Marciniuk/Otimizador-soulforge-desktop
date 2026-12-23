@@ -12,7 +12,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace SoulForgeDesktop
 {
-    public sealed class AccountTabPage : TabPage
+    public sealed class AccountTabPage : Panel
     {
         private const string GameUrl = "https://jogar.soulforgeidle.com/";
         private const string GameOrigin = "https://jogar.soulforgeidle.com";
@@ -33,6 +33,7 @@ namespace SoulForgeDesktop
         private bool _initialized;
         private bool _assistantModeOn;
         private int _pendingCount;
+        private string _pendingSummary;
         private TrayState _baseTrayState;
         private string _lastApprovalBalloonSig;
         private string _lastSafetyBalloonSig;
@@ -54,7 +55,8 @@ namespace SoulForgeDesktop
             _json.MaxJsonLength = 2 * 1024 * 1024;
             _baseTrayState = TrayState.Paused;
 
-            Text = _profileName;
+            _pendingSummary = string.Empty;
+            Dock = DockStyle.Fill;
             BackColor = Color.FromArgb(18, 14, 28);
             Padding = Padding.Empty;
 
@@ -71,6 +73,7 @@ namespace SoulForgeDesktop
         public bool IsInitialized { get { return _initialized; } }
         public bool AssistantModeOn { get { return _assistantModeOn; } }
         public int PendingCount { get { return _pendingCount; } }
+        public string PendingSummary { get { return _pendingSummary ?? string.Empty; } }
         public TrayState BaseTrayState { get { return _baseTrayState; } }
         public string LastLoadedScriptSha { get { return _lastLoadedScriptSha; } }
         public CoreWebView2 CoreWebView2 { get { return _webView != null ? _webView.CoreWebView2 : null; } }
@@ -179,6 +182,11 @@ namespace SoulForgeDesktop
                 + _json.Serialize(_profileName)
                 + ",\"bus\":" + safeBus + "}";
             PostHostMessage(envelope);
+        }
+
+        public void FocusApprovalQueue()
+        {
+            PostHostMessage("{\"source\":\"sfo_host\",\"type\":\"focus_approval_queue\"}");
         }
 
         private void PostHostMessage(string envelope)
@@ -383,12 +391,14 @@ namespace SoulForgeDesktop
         {
             int count = ReadInt(msg, "count");
             _pendingCount = count > 0 ? count : 0;
-            RaiseStateChanged();
 
             if (count > 0)
             {
                 string title = ReadString(msg, "title");
                 string summary = ReadString(msg, "summary");
+                _pendingSummary = BuildPendingSummary(msg, summary);
+                RaiseStateChanged();
+
                 if (string.IsNullOrEmpty(title))
                 {
                     title = I18n.Format(_lang, "msg.pendingTitle", count);
@@ -406,8 +416,54 @@ namespace SoulForgeDesktop
             }
             else
             {
+                _pendingSummary = string.Empty;
                 _lastApprovalBalloonSig = string.Empty;
+                RaiseStateChanged();
             }
+        }
+
+        private static string BuildPendingSummary(Dictionary<string, object> msg, string fallback)
+        {
+            object itemsObj;
+            if (msg.TryGetValue("items", out itemsObj) && itemsObj is System.Collections.IEnumerable && !(itemsObj is string))
+            {
+                StringBuilder sb = new StringBuilder();
+                int added = 0;
+                foreach (object o in (System.Collections.IEnumerable)itemsObj)
+                {
+                    Dictionary<string, object> it = o as Dictionary<string, object>;
+                    if (it == null)
+                    {
+                        continue;
+                    }
+                    string cat = ReadString(it, "category");
+                    string ttl = ReadString(it, "title");
+                    if (string.IsNullOrEmpty(ttl))
+                    {
+                        continue;
+                    }
+                    if (sb.Length > 0)
+                    {
+                        sb.Append("\n");
+                    }
+                    sb.Append("• ");
+                    if (!string.IsNullOrEmpty(cat))
+                    {
+                        sb.Append("[").Append(cat).Append("] ");
+                    }
+                    sb.Append(ttl);
+                    added++;
+                    if (added >= 4)
+                    {
+                        break;
+                    }
+                }
+                if (sb.Length > 0)
+                {
+                    return sb.ToString();
+                }
+            }
+            return fallback ?? string.Empty;
         }
 
         private void HandleSafetyStop(Dictionary<string, object> msg)

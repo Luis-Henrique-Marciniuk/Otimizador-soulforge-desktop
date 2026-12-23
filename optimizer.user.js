@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.1.3
+// @version      1.2.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.1.3'; // app/optimizer release version
+  const VERSION = '1.2.0'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -11574,10 +11574,25 @@
           if (box && box.style.display !== 'none' && lsGet('sfOtim.tab', 'home') === 'swap') render();
         } else if (msg.type === 'set_lang' && msg.lang) {
           setLang(msg.lang, true);
+        } else if (msg.type === 'focus_approval_queue') {
+          if (box) {
+            box.style.display = 'flex';
+            lsSet('sfOtim.tab', 'home');
+            placeAround();
+            render();
+            const apv = box.querySelector('.card.apv');
+            const paneEl = box.querySelector('.pane');
+            if (apv && typeof apv.scrollIntoView === 'function') {
+              apv.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            } else if (paneEl) {
+              paneEl.scrollTop = 0;
+            }
+          }
         }
       } catch (_) { /* ignore malformed host message */ }
     });
   }
+  setTimeout(() => { try { notifyDesktopApproval(); } catch (_) { /* idle */ } }, 4000);
   setInterval(() => { try { if (liveSave() && GAME) publishRosterSnapshot(); } catch (_) { /* idle */ } }, 30000);
 
   async function planImproveTeam(mode = REC_MODE) {

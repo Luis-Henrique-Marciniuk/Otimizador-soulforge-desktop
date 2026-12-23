@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
@@ -15,35 +16,35 @@ namespace SoulForgeDesktop
         private const string ScriptFileName = "optimizer.user.js";
         private const int AutoUpdateIntervalMs = 30 * 60 * 1000;
         private const int WatcherDebounceMs = 600;
-        private const string AddTabTag = "ADD_TAB";
 
         private readonly string _appDir;
         private readonly string _primaryProfileName;
         private readonly string _autoUpdatePrefPath;
         private readonly uint _activateMsgId;
 
-        private readonly ToolStrip _toolStrip;
-        private readonly ToolStripButton _profileBadgeItem;
-        private readonly ToolStripButton _accountsItem;
-        private readonly ToolStripButton _reloadItem;
-        private readonly ToolStripButton _updateItem;
-        private readonly ToolStripButton _revalidateShaItem;
-        private readonly ToolStripButton _autoUpdateItem;
-        private readonly ToolStripButton _langItem;
-        private readonly ToolStripLabel _assistantBadgeItem;
-        private readonly ToolStripLabel _pendingBadgeItem;
-        private readonly ToolStripButton _openFolderItem;
-        private readonly ToolStripButton _exitItem;
+        private readonly ToolTip _toolTip;
+        private readonly Panel _hubBar;
+        private readonly FlowLayoutPanel _tabsFlow;
+        private readonly FlowLayoutPanel _controlsFlow;
+        private readonly HubPillButton _addTabBtn;
+        private readonly HubPillButton _reloadBtn;
+        private readonly HubPillButton _autoUpdateBtn;
+        private readonly HubPillButton _langBtn;
+        private readonly HubPillButton _queueBtn;
+        private readonly HubPillButton _exitBtn;
+        private readonly Panel _contentHost;
 
-        private readonly TabControl _tabControl;
-        private readonly TabPage _addTabPage;
         private readonly List<AccountTabPage> _accountTabs;
+        private readonly Dictionary<AccountTabPage, AccountTabChip> _tabChips;
         private AccountTabPage _activeTab;
 
         private readonly TrayIconManager _tray;
         private readonly Timer _updateTimer;
         private readonly Timer _reloadDebounceTimer;
         private FileSystemWatcher _fileWatcher;
+
+        private readonly Font _uiFont;
+        private readonly Font _uiBoldFont;
 
         private string _lang;
         private bool _busy;
@@ -52,54 +53,327 @@ namespace SoulForgeDesktop
         private bool _updateAvailable;
         private bool _autoUpdateEnabled;
         private bool _suppressWatcher;
-        private bool _handlingAddTab;
 
-        private sealed class DarkColorTable : ProfessionalColorTable
+        private static GraphicsPath CreateRoundedPath(Rectangle rect, int radius)
         {
-            private static readonly Color Bg = Color.FromArgb(25, 20, 38);
-            private static readonly Color BgHover = Color.FromArgb(44, 36, 66);
-            private static readonly Color BgPressed = Color.FromArgb(58, 46, 86);
-            private static readonly Color Border = Color.FromArgb(62, 50, 88);
-
-            public override Color ToolStripDropDownBackground { get { return Bg; } }
-            public override Color ToolStripGradientBegin { get { return Bg; } }
-            public override Color ToolStripGradientMiddle { get { return Bg; } }
-            public override Color ToolStripGradientEnd { get { return Bg; } }
-            public override Color ToolStripBorder { get { return Border; } }
-            public override Color ButtonSelectedHighlight { get { return BgHover; } }
-            public override Color ButtonSelectedBorder { get { return Color.FromArgb(130, 108, 178); } }
-            public override Color ButtonSelectedGradientBegin { get { return BgHover; } }
-            public override Color ButtonSelectedGradientMiddle { get { return BgHover; } }
-            public override Color ButtonSelectedGradientEnd { get { return BgHover; } }
-            public override Color ButtonPressedGradientBegin { get { return BgPressed; } }
-            public override Color ButtonPressedGradientMiddle { get { return BgPressed; } }
-            public override Color ButtonPressedGradientEnd { get { return BgPressed; } }
-            public override Color ButtonCheckedGradientBegin { get { return Color.FromArgb(27, 77, 50); } }
-            public override Color ButtonCheckedGradientMiddle { get { return Color.FromArgb(27, 77, 50); } }
-            public override Color ButtonCheckedGradientEnd { get { return Color.FromArgb(27, 77, 50); } }
-            public override Color SeparatorDark { get { return Border; } }
-            public override Color SeparatorLight { get { return Color.FromArgb(35, 28, 52); } }
+            GraphicsPath path = new GraphicsPath();
+            int d = radius * 2;
+            if (d > rect.Width) d = rect.Width;
+            if (d > rect.Height) d = rect.Height;
+            if (d <= 0)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
-        private sealed class DarkToolStripRenderer : ToolStripProfessionalRenderer
+        private sealed class HubPillButton : Control
         {
-            public DarkToolStripRenderer() : base(new DarkColorTable())
+            private Color _fill;
+            private Color _hoverFill;
+            private Color _border;
+            private Color _textColor;
+            private bool _hovered;
+            private bool _pressed;
+            private int _padX = 11;
+            private int _minW = 0;
+
+            public HubPillButton(string text, Font font, int height, int padX, int minWidth)
             {
-                RoundedEdges = false;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+                Font = font;
+                Height = height;
+                _padX = padX;
+                _minW = minWidth;
+                Cursor = Cursors.Hand;
+                BackColor = Color.FromArgb(20, 16, 32);
+                _fill = Color.FromArgb(38, 31, 58);
+                _hoverFill = Color.FromArgb(54, 44, 80);
+                _border = Color.FromArgb(72, 58, 102);
+                _textColor = Color.FromArgb(242, 236, 228);
+                Margin = new Padding(0, 6, 6, 6);
+                Text = text;
+                FitWidth();
             }
 
-            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            public void SetPalette(Color fill, Color hoverFill, Color border, Color textColor)
             {
-                using (Pen p = new Pen(Color.FromArgb(62, 50, 88), 1f))
+                _fill = fill;
+                _hoverFill = hoverFill;
+                _border = border;
+                _textColor = textColor;
+                Invalidate();
+            }
+
+            protected override void OnTextChanged(EventArgs e)
+            {
+                base.OnTextChanged(e);
+                FitWidth();
+                Invalidate();
+            }
+
+            protected override void OnFontChanged(EventArgs e)
+            {
+                base.OnFontChanged(e);
+                FitWidth();
+                Invalidate();
+            }
+
+            private void FitWidth()
+            {
+                Size sz = TextRenderer.MeasureText(Text ?? string.Empty, Font, new Size(int.MaxValue, Height), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                int w = sz.Width + (_padX * 2);
+                if (w < _minW) w = _minW;
+                Width = w;
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                _hovered = true;
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                _hovered = false;
+                _pressed = false;
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left)
                 {
-                    e.Graphics.DrawLine(p, 0, e.ToolStrip.Height - 1, e.ToolStrip.Width, e.ToolStrip.Height - 1);
+                    _pressed = true;
+                    Invalidate();
                 }
+                base.OnMouseDown(e);
             }
 
-            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            protected override void OnMouseUp(MouseEventArgs e)
             {
-                e.TextColor = e.Item.Enabled ? e.Item.ForeColor : Color.FromArgb(120, 112, 138);
-                base.OnRenderItemText(e);
+                _pressed = false;
+                Invalidate();
+                base.OnMouseUp(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
+
+                Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+                Color bg = !Enabled ? Color.FromArgb(30, 26, 40) : (_pressed ? ControlPaint.Dark(_hoverFill, 0.08f) : (_hovered ? _hoverFill : _fill));
+                Color fg = !Enabled ? Color.FromArgb(124, 118, 138) : _textColor;
+                Color bd = !Enabled ? Color.FromArgb(52, 44, 68) : (_hovered ? ControlPaint.Light(_border, 0.18f) : _border);
+
+                using (GraphicsPath path = CreateRoundedPath(rect, 7))
+                {
+                    using (SolidBrush br = new SolidBrush(bg))
+                    {
+                        e.Graphics.FillPath(br, path);
+                    }
+                    using (Pen pen = new Pen(bd, 1f))
+                    {
+                        e.Graphics.DrawPath(pen, path);
+                    }
+                }
+
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    Text ?? string.Empty,
+                    Font,
+                    new Rectangle(0, 0, Width, Height),
+                    fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            }
+        }
+
+        private sealed class AccountTabChip : Control
+        {
+            private readonly AccountTabPage _tab;
+            private readonly Font _boldFont;
+            private bool _active;
+            private bool _showClose;
+            private bool _hovered;
+            private bool _closeHovered;
+
+            public event Action<AccountTabPage> Activated;
+            public event Action<AccountTabPage> CloseRequested;
+
+            public AccountTabChip(AccountTabPage tab, Font font, Font boldFont)
+            {
+                _tab = tab;
+                _boldFont = boldFont;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+                Font = font;
+                Height = 32;
+                Margin = new Padding(0, 6, 5, 6);
+                Cursor = Cursors.Hand;
+                BackColor = Color.FromArgb(20, 16, 32);
+                RecalcWidth();
+            }
+
+            public void UpdateVisual(bool active, bool showClose)
+            {
+                _active = active;
+                _showClose = showClose;
+                RecalcWidth();
+                Invalidate();
+            }
+
+            private void RecalcWidth()
+            {
+                string label = GetDisplayText();
+                Size sz = TextRenderer.MeasureText(label, _boldFont, new Size(220, Height), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                int w = 26 + Math.Min(140, sz.Width) + (_showClose ? 24 : 12);
+                if (w < 86) w = 86;
+                Width = w;
+            }
+
+            private string GetDisplayText()
+            {
+                if (_tab.PendingCount > 0)
+                {
+                    return _tab.ProfileName + " (" + _tab.PendingCount + ")";
+                }
+                return _tab.ProfileName;
+            }
+
+            private Rectangle GetCloseRect()
+            {
+                return new Rectangle(Width - 22, (Height - 16) / 2, 16, 16);
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                _hovered = true;
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                bool overClose = _showClose && GetCloseRect().Contains(e.Location);
+                if (overClose != _closeHovered)
+                {
+                    _closeHovered = overClose;
+                    Invalidate();
+                }
+                base.OnMouseMove(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                _hovered = false;
+                _closeHovered = false;
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    if (_showClose && GetCloseRect().Contains(e.Location))
+                    {
+                        Action<AccountTabPage> closeHandler = CloseRequested;
+                        if (closeHandler != null) closeHandler(_tab);
+                        return;
+                    }
+                    Action<AccountTabPage> actHandler = Activated;
+                    if (actHandler != null) actHandler(_tab);
+                }
+                else if (e.Button == MouseButtons.Middle && _showClose)
+                {
+                    Action<AccountTabPage> closeHandler = CloseRequested;
+                    if (closeHandler != null) closeHandler(_tab);
+                }
+                base.OnMouseDown(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
+
+                Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+                Color bg = _active
+                    ? Color.FromArgb(46, 36, 70)
+                    : (_hovered ? Color.FromArgb(35, 28, 54) : Color.FromArgb(26, 21, 40));
+                Color border = _active ? Color.FromArgb(148, 118, 62) : (_hovered ? Color.FromArgb(78, 64, 110) : Color.FromArgb(48, 39, 68));
+
+                using (GraphicsPath path = CreateRoundedPath(rect, 7))
+                {
+                    using (SolidBrush br = new SolidBrush(bg))
+                    {
+                        e.Graphics.FillPath(br, path);
+                    }
+                    using (Pen pen = new Pen(border, 1f))
+                    {
+                        e.Graphics.DrawPath(pen, path);
+                    }
+                }
+
+                if (_active)
+                {
+                    using (SolidBrush accent = new SolidBrush(Color.FromArgb(243, 181, 74)))
+                    {
+                        e.Graphics.FillRectangle(accent, 10, Height - 3, Width - 20, 2);
+                    }
+                }
+
+                Color dotColor = Color.FromArgb(79, 214, 122);
+                if (_tab.BaseTrayState == TrayState.SafetyStop) dotColor = Color.FromArgb(224, 82, 79);
+                else if (_tab.PendingCount > 0) dotColor = Color.FromArgb(245, 185, 66);
+                else if (_tab.AssistantModeOn) dotColor = Color.FromArgb(79, 195, 247);
+                else if (!_tab.IsInitialized) dotColor = Color.FromArgb(146, 140, 162);
+
+                using (SolidBrush dot = new SolidBrush(dotColor))
+                {
+                    e.Graphics.FillEllipse(dot, 10, (Height - 8) / 2, 8, 8);
+                }
+
+                int textRightPad = _showClose ? 24 : 10;
+                Rectangle textRect = new Rectangle(23, 0, Math.Max(20, Width - 23 - textRightPad), Height - (_active ? 2 : 0));
+                Color fg = _active ? Color.FromArgb(252, 248, 242) : (_hovered ? Color.FromArgb(225, 218, 238) : Color.FromArgb(174, 166, 192));
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    GetDisplayText(),
+                    _active ? _boldFont : Font,
+                    textRect,
+                    fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+
+                if (_showClose)
+                {
+                    Rectangle cr = GetCloseRect();
+                    if (_closeHovered)
+                    {
+                        using (GraphicsPath cp = CreateRoundedPath(cr, 4))
+                        using (SolidBrush cbg = new SolidBrush(Color.FromArgb(110, 44, 58)))
+                        {
+                            e.Graphics.FillPath(cbg, cp);
+                        }
+                    }
+                    TextRenderer.DrawText(
+                        e.Graphics,
+                        "×",
+                        _boldFont,
+                        cr,
+                        _closeHovered ? Color.White : Color.FromArgb(176, 160, 178),
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                }
             }
         }
 
@@ -116,104 +390,118 @@ namespace SoulForgeDesktop
             _lang = I18n.LoadProfileLang(_primaryProfileName);
             _autoUpdateEnabled = LoadAutoUpdatePreference();
             _accountTabs = new List<AccountTabPage>();
+            _tabChips = new Dictionary<AccountTabPage, AccountTabChip>();
+
+            _uiFont = new Font("Segoe UI", 9f, FontStyle.Regular);
+            _uiBoldFont = new Font("Segoe UI", 9f, FontStyle.Bold);
+
+            _toolTip = new ToolTip();
+            _toolTip.InitialDelay = 250;
+            _toolTip.ReshowDelay = 120;
+            _toolTip.AutoPopDelay = 10000;
+            _toolTip.ShowAlways = true;
 
             ProfileManager.EnsureProfileSaved(_primaryProfileName);
             CleanupOldExecutable();
 
             Width = 1320;
             Height = 840;
+            MinimumSize = new Size(820, 560);
             BackColor = Color.FromArgb(18, 14, 28);
             StartPosition = FormStartPosition.CenterScreen;
 
-            Font barFont = new Font("Segoe UI", 8.75f, FontStyle.Regular);
-            Font boldFont = new Font("Segoe UI", 8.75f, FontStyle.Bold);
+            // HUB superior único: abas de contas à esquerda + 5 controles essenciais à direita
+            _hubBar = new Panel();
+            _hubBar.Dock = DockStyle.Top;
+            _hubBar.Height = 44;
+            _hubBar.BackColor = Color.FromArgb(20, 16, 32);
+            _hubBar.Padding = new Padding(8, 0, 4, 1);
+            _hubBar.Paint += OnHubBarPaint;
 
-            _toolStrip = new ToolStrip();
-            _toolStrip.Dock = DockStyle.Top;
-            _toolStrip.GripStyle = ToolStripGripStyle.Hidden;
-            _toolStrip.RenderMode = ToolStripRenderMode.Professional;
-            _toolStrip.Renderer = new DarkToolStripRenderer();
-            _toolStrip.BackColor = Color.FromArgb(25, 20, 38);
-            _toolStrip.ForeColor = Color.FromArgb(243, 238, 230);
-            _toolStrip.Padding = new Padding(6, 4, 6, 4);
-            _toolStrip.AutoSize = false;
-            _toolStrip.Height = 36;
-            _toolStrip.Font = barFont;
+            _controlsFlow = new FlowLayoutPanel();
+            _controlsFlow.Dock = DockStyle.Right;
+            _controlsFlow.AutoSize = true;
+            _controlsFlow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            _controlsFlow.WrapContents = false;
+            _controlsFlow.FlowDirection = FlowDirection.LeftToRight;
+            _controlsFlow.BackColor = Color.FromArgb(20, 16, 32);
+            _controlsFlow.Padding = new Padding(6, 0, 0, 0);
 
-            _profileBadgeItem = MakeBarButton("[" + _primaryProfileName + "]", boldFont, Color.FromArgb(243, 181, 74), Color.FromArgb(52, 38, 18));
-            _profileBadgeItem.Click += OnManageAccountsClick;
+            _reloadBtn = new HubPillButton("Recarregar", _uiFont, 32, 11, 86);
+            _reloadBtn.SetPalette(
+                Color.FromArgb(38, 31, 58),
+                Color.FromArgb(56, 46, 84),
+                Color.FromArgb(72, 58, 104),
+                Color.FromArgb(242, 236, 228));
+            _reloadBtn.Click += OnReloadClick;
 
-            _accountsItem = MakeBarButton("Contas", barFont, Color.FromArgb(243, 238, 230), Color.FromArgb(36, 29, 54));
-            _accountsItem.Click += OnManageAccountsClick;
+            _autoUpdateBtn = new HubPillButton("", _uiBoldFont, 32, 11, 134);
+            _autoUpdateBtn.Click += OnToggleAutoUpdateClick;
 
-            _reloadItem = MakeBarButton("Recarregar", barFont, Color.FromArgb(243, 238, 230), Color.FromArgb(36, 29, 54));
-            _reloadItem.Click += OnReloadClick;
+            _langBtn = new HubPillButton("PT-BR", _uiBoldFont, 32, 11, 62);
+            _langBtn.SetPalette(
+                Color.FromArgb(25, 48, 72),
+                Color.FromArgb(35, 66, 98),
+                Color.FromArgb(62, 108, 150),
+                Color.FromArgb(182, 226, 255));
+            _langBtn.Click += OnToggleLanguageClick;
 
-            _updateItem = MakeBarButton("Atualizar", barFont, Color.FromArgb(243, 238, 230), Color.FromArgb(36, 29, 54));
-            _updateItem.Click += OnCheckUpdateClick;
+            _queueBtn = new HubPillButton("Fila: 0", _uiBoldFont, 32, 11, 74);
+            _queueBtn.Click += OnQueueButtonClick;
 
-            _revalidateShaItem = MakeBarButton("Revalidar SHA-256", barFont, Color.FromArgb(204, 194, 224), Color.FromArgb(36, 29, 54));
-            _revalidateShaItem.Click += OnRevalidateShaClick;
+            _exitBtn = new HubPillButton("Sair", _uiFont, 32, 11, 56);
+            _exitBtn.Margin = new Padding(2, 6, 4, 6);
+            _exitBtn.SetPalette(
+                Color.FromArgb(56, 26, 36),
+                Color.FromArgb(84, 34, 48),
+                Color.FromArgb(120, 52, 70),
+                Color.FromArgb(255, 182, 188));
+            _exitBtn.Click += OnExitClick;
 
-            _autoUpdateItem = MakeBarButton("", boldFont, Color.FromArgb(124, 242, 163), Color.FromArgb(27, 77, 50));
-            _autoUpdateItem.CheckOnClick = false;
-            _autoUpdateItem.Click += OnToggleAutoUpdateClick;
+            _controlsFlow.Controls.Add(_reloadBtn);
+            _controlsFlow.Controls.Add(_autoUpdateBtn);
+            _controlsFlow.Controls.Add(_langBtn);
+            _controlsFlow.Controls.Add(_queueBtn);
+            _controlsFlow.Controls.Add(_exitBtn);
 
-            _langItem = MakeBarButton("", boldFont, Color.FromArgb(182, 224, 255), Color.FromArgb(29, 52, 76));
-            _langItem.Click += OnToggleLanguageClick;
+            _tabsFlow = new FlowLayoutPanel();
+            _tabsFlow.Dock = DockStyle.Fill;
+            _tabsFlow.WrapContents = false;
+            _tabsFlow.FlowDirection = FlowDirection.LeftToRight;
+            _tabsFlow.BackColor = Color.FromArgb(20, 16, 32);
+            _tabsFlow.Padding = Padding.Empty;
+            _tabsFlow.AutoScroll = false;
 
-            _exitItem = MakeBarButton("Sair", barFont, Color.FromArgb(255, 166, 166), Color.FromArgb(58, 28, 36));
-            _exitItem.Alignment = ToolStripItemAlignment.Right;
-            _exitItem.Click += OnExitClick;
+            _addTabBtn = new HubPillButton("+", _uiBoldFont, 32, 8, 32);
+            _addTabBtn.SetPalette(
+                Color.FromArgb(34, 27, 50),
+                Color.FromArgb(58, 44, 72),
+                Color.FromArgb(148, 118, 62),
+                Color.FromArgb(243, 181, 74));
+            _addTabBtn.Click += delegate { PromptOpenNewAccountTab(); };
+            _addTabBtn.MouseUp += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Right)
+                {
+                    ShowAccountsManagerDialog();
+                }
+            };
+            _tabsFlow.Controls.Add(_addTabBtn);
 
-            _openFolderItem = MakeBarButton("Pasta", barFont, Color.FromArgb(220, 212, 236), Color.FromArgb(36, 29, 54));
-            _openFolderItem.Alignment = ToolStripItemAlignment.Right;
-            _openFolderItem.Click += OnOpenFolderClick;
+            _hubBar.Controls.Add(_tabsFlow);
+            _hubBar.Controls.Add(_controlsFlow);
 
-            _pendingBadgeItem = MakeBarLabel("", boldFont, Color.FromArgb(165, 156, 184), Color.FromArgb(34, 28, 48));
-            _pendingBadgeItem.Alignment = ToolStripItemAlignment.Right;
+            _contentHost = new Panel();
+            _contentHost.Dock = DockStyle.Fill;
+            _contentHost.BackColor = Color.FromArgb(18, 14, 28);
 
-            _assistantBadgeItem = MakeBarLabel("", boldFont, Color.FromArgb(165, 156, 184), Color.FromArgb(34, 28, 48));
-            _assistantBadgeItem.Alignment = ToolStripItemAlignment.Right;
+            Controls.Add(_contentHost);
+            Controls.Add(_hubBar);
+            _contentHost.BringToFront();
 
-            _toolStrip.Items.Add(_profileBadgeItem);
-            _toolStrip.Items.Add(_accountsItem);
-            _toolStrip.Items.Add(new ToolStripSeparator());
-            _toolStrip.Items.Add(_reloadItem);
-            _toolStrip.Items.Add(_updateItem);
-            _toolStrip.Items.Add(_revalidateShaItem);
-            _toolStrip.Items.Add(_autoUpdateItem);
-            _toolStrip.Items.Add(_langItem);
-            _toolStrip.Items.Add(_exitItem);
-            _toolStrip.Items.Add(_openFolderItem);
-            _toolStrip.Items.Add(_pendingBadgeItem);
-            _toolStrip.Items.Add(_assistantBadgeItem);
-
-            // Barra de abas estilo navegador (multi-conta isolada por perfil)
-            _tabControl = new TabControl();
-            _tabControl.Dock = DockStyle.Fill;
-            _tabControl.DrawMode = TabDrawMode.OwnerDrawFixed;
-            _tabControl.SizeMode = TabSizeMode.Fixed;
-            _tabControl.ItemSize = new Size(164, 30);
-            _tabControl.Padding = new Point(8, 4);
-            _tabControl.Appearance = TabAppearance.Normal;
-            _tabControl.DrawItem += OnTabControlDrawItem;
-            _tabControl.MouseDown += OnTabControlMouseDown;
-            _tabControl.SelectedIndexChanged += OnTabControlSelectedIndexChanged;
-
-            AccountTabPage primaryTab = CreateAccountTab(_primaryProfileName, true);
+            AccountTabPage primaryTab = AddAccountTabControl(_primaryProfileName, true);
             _activeTab = primaryTab;
-            _tabControl.TabPages.Add(primaryTab);
-
-            _addTabPage = new TabPage("+");
-            _addTabPage.Tag = AddTabTag;
-            _addTabPage.BackColor = Color.FromArgb(18, 14, 28);
-            _tabControl.TabPages.Add(_addTabPage);
-            _tabControl.SelectedTab = primaryTab;
-
-            Controls.Add(_tabControl);
-            Controls.Add(_toolStrip);
-            _tabControl.BringToFront();
+            SelectAccountTab(primaryTab);
 
             _tray = new TrayIconManager(
                 _primaryProfileName,
@@ -230,7 +518,7 @@ namespace SoulForgeDesktop
                 delegate { ExitApplication(); });
 
             ApplyLanguageToUi();
-            UpdateTopBarVisuals();
+            UpdateHubVisuals();
 
             _reloadDebounceTimer = new Timer();
             _reloadDebounceTimer.Interval = WatcherDebounceMs;
@@ -243,7 +531,15 @@ namespace SoulForgeDesktop
             Shown += OnMainFormShown;
         }
 
-        private AccountTabPage CreateAccountTab(string profileName, bool isPrimary)
+        private void OnHubBarPaint(object sender, PaintEventArgs e)
+        {
+            using (Pen pen = new Pen(Color.FromArgb(58, 46, 86), 1f))
+            {
+                e.Graphics.DrawLine(pen, 0, _hubBar.Height - 1, _hubBar.Width, _hubBar.Height - 1);
+            }
+        }
+
+        private AccountTabPage AddAccountTabControl(string profileName, bool isPrimary)
         {
             AccountTabPage tab = new AccountTabPage(profileName, isPrimary);
             tab.StateChanged += OnAccountTabStateChanged;
@@ -251,33 +547,70 @@ namespace SoulForgeDesktop
             tab.RosterBusUpdated += OnRosterBusUpdated;
             tab.LanguageChanged += OnAccountTabLanguageChanged;
             tab.InitFailed += OnAccountTabInitFailed;
+            tab.Visible = false;
+
+            AccountTabChip chip = new AccountTabChip(tab, _uiFont, _uiBoldFont);
+            chip.Activated += SelectAccountTab;
+            chip.CloseRequested += CloseAccountTab;
+
             _accountTabs.Add(tab);
+            _tabChips[tab] = chip;
+            _contentHost.Controls.Add(tab);
+
+            int addIdx = _tabsFlow.Controls.IndexOf(_addTabBtn);
+            _tabsFlow.Controls.Add(chip);
+            if (addIdx >= 0)
+            {
+                _tabsFlow.Controls.SetChildIndex(chip, addIdx);
+            }
+
+            RefreshTabChips();
             return tab;
         }
 
-        private static ToolStripButton MakeBarButton(string text, Font font, Color fore, Color back)
+        private void SelectAccountTab(AccountTabPage tab)
         {
-            ToolStripButton btn = new ToolStripButton(text);
-            btn.DisplayStyle = ToolStripItemDisplayStyle.Text;
-            btn.Font = font;
-            btn.ForeColor = fore;
-            btn.BackColor = back;
-            btn.Padding = new Padding(7, 2, 7, 2);
-            btn.Margin = new Padding(2, 2, 2, 2);
-            btn.AutoSize = true;
-            return btn;
+            if (tab == null || IsDisposed || !_accountTabs.Contains(tab))
+            {
+                return;
+            }
+
+            _activeTab = tab;
+            for (int i = 0; i < _accountTabs.Count; i++)
+            {
+                AccountTabPage cur = _accountTabs[i];
+                bool isSel = cur == tab;
+                cur.Visible = isSel;
+                if (isSel)
+                {
+                    cur.BringToFront();
+                }
+            }
+
+            _lang = tab.Language;
+            if (_tray != null)
+            {
+                ApplyLanguageToUi();
+                RestoreSteadyTrayState();
+            }
+            else
+            {
+                RefreshTabChips();
+            }
         }
 
-        private static ToolStripLabel MakeBarLabel(string text, Font font, Color fore, Color back)
+        private void RefreshTabChips()
         {
-            ToolStripLabel lbl = new ToolStripLabel(text);
-            lbl.Font = font;
-            lbl.ForeColor = fore;
-            lbl.BackColor = back;
-            lbl.Padding = new Padding(7, 3, 7, 3);
-            lbl.Margin = new Padding(3, 2, 3, 2);
-            lbl.AutoSize = true;
-            return lbl;
+            bool showClose = _accountTabs.Count > 1;
+            for (int i = 0; i < _accountTabs.Count; i++)
+            {
+                AccountTabPage tab = _accountTabs[i];
+                AccountTabChip chip;
+                if (_tabChips.TryGetValue(tab, out chip))
+                {
+                    chip.UpdateVisual(tab == _activeTab, showClose);
+                }
+            }
         }
 
         private void ApplyLanguageToUi()
@@ -289,31 +622,23 @@ namespace SoulForgeDesktop
 
             string prof = _activeTab != null ? _activeTab.ProfileName : _primaryProfileName;
             Text = "Optimizer · [" + prof + "] — SoulForge Desktop";
-            _profileBadgeItem.Text = "[" + prof + "]";
-            _profileBadgeItem.ToolTipText = I18n.T(_lang, "tip.profile");
-            _accountsItem.Text = I18n.T(_lang, "btn.accounts");
-            _accountsItem.ToolTipText = I18n.T(_lang, "tip.accounts");
-            _reloadItem.Text = I18n.T(_lang, "btn.reload");
-            _reloadItem.ToolTipText = I18n.T(_lang, "tip.reload");
-            _updateItem.Text = I18n.T(_lang, "btn.update");
-            _updateItem.ToolTipText = I18n.T(_lang, "tip.update");
-            _revalidateShaItem.Text = I18n.T(_lang, "btn.revalidate");
-            _revalidateShaItem.ToolTipText = I18n.T(_lang, "tip.revalidate");
-            _autoUpdateItem.ToolTipText = I18n.T(_lang, "tip.autoupdate");
-            _langItem.Text = I18n.T(_lang, "btn.lang");
-            _langItem.ToolTipText = I18n.T(_lang, "tip.lang");
-            _openFolderItem.Text = I18n.T(_lang, "btn.folder");
-            _openFolderItem.ToolTipText = I18n.T(_lang, "tip.folder");
-            _exitItem.Text = I18n.T(_lang, "btn.exit");
-            _exitItem.ToolTipText = I18n.T(_lang, "tip.exit");
-            _addTabPage.ToolTipText = I18n.T(_lang, "tip.addtab");
+
+            _reloadBtn.Text = I18n.T(_lang, "btn.reload");
+            _langBtn.Text = I18n.T(_lang, "btn.lang");
+            _exitBtn.Text = I18n.T(_lang, "btn.exit");
+
+            _toolTip.SetToolTip(_reloadBtn, I18n.T(_lang, "tip.reload"));
+            _toolTip.SetToolTip(_autoUpdateBtn, I18n.T(_lang, "tip.autoupdate"));
+            _toolTip.SetToolTip(_langBtn, I18n.T(_lang, "tip.lang"));
+            _toolTip.SetToolTip(_exitBtn, I18n.T(_lang, "tip.exit"));
+            _toolTip.SetToolTip(_addTabBtn, I18n.T(_lang, "tip.addtab"));
 
             _tray.SetActiveProfile(prof);
             _tray.ApplyLanguage(_lang);
-            UpdateTopBarVisuals();
+            UpdateHubVisuals();
         }
 
-        private void UpdateTopBarVisuals()
+        private void UpdateHubVisuals()
         {
             if (IsDisposed)
             {
@@ -322,217 +647,58 @@ namespace SoulForgeDesktop
 
             bool assistantOn = _activeTab != null && _activeTab.AssistantModeOn;
             int pendingCount = _activeTab != null ? _activeTab.PendingCount : 0;
+            string pendingSummary = _activeTab != null ? _activeTab.PendingSummary : string.Empty;
 
-            _autoUpdateItem.Checked = _autoUpdateEnabled;
             if (_autoUpdateEnabled)
             {
-                _autoUpdateItem.Text = I18n.T(_lang, "btn.autoupdate.on");
-                _autoUpdateItem.ForeColor = Color.FromArgb(124, 242, 163);
-                _autoUpdateItem.BackColor = Color.FromArgb(27, 77, 50);
+                _autoUpdateBtn.Text = I18n.T(_lang, "btn.autoupdate.on");
+                _autoUpdateBtn.SetPalette(
+                    Color.FromArgb(24, 70, 46),
+                    Color.FromArgb(30, 88, 58),
+                    Color.FromArgb(62, 148, 96),
+                    Color.FromArgb(148, 246, 180));
             }
             else
             {
-                _autoUpdateItem.Text = I18n.T(_lang, "btn.autoupdate.off");
-                _autoUpdateItem.ForeColor = Color.FromArgb(238, 166, 178);
-                _autoUpdateItem.BackColor = Color.FromArgb(59, 36, 48);
-            }
-
-            if (assistantOn)
-            {
-                _assistantBadgeItem.Text = I18n.T(_lang, "badge.assistant.on");
-                _assistantBadgeItem.ForeColor = Color.FromArgb(127, 216, 255);
-                _assistantBadgeItem.BackColor = Color.FromArgb(26, 69, 94);
-            }
-            else
-            {
-                _assistantBadgeItem.Text = I18n.T(_lang, "badge.assistant.off");
-                _assistantBadgeItem.ForeColor = Color.FromArgb(165, 156, 184);
-                _assistantBadgeItem.BackColor = Color.FromArgb(34, 28, 48);
+                _autoUpdateBtn.Text = I18n.T(_lang, "btn.autoupdate.off");
+                _autoUpdateBtn.SetPalette(
+                    Color.FromArgb(56, 32, 46),
+                    Color.FromArgb(74, 42, 60),
+                    Color.FromArgb(124, 68, 86),
+                    Color.FromArgb(240, 174, 186));
             }
 
             if (pendingCount > 0)
             {
-                _pendingBadgeItem.Text = I18n.Format(_lang, "badge.pending.n", pendingCount);
-                _pendingBadgeItem.ForeColor = Color.FromArgb(255, 209, 102);
-                _pendingBadgeItem.BackColor = Color.FromArgb(92, 61, 18);
+                _queueBtn.Text = I18n.Format(_lang, "badge.pending.n", pendingCount);
+                _queueBtn.SetPalette(
+                    Color.FromArgb(88, 58, 18),
+                    Color.FromArgb(112, 74, 22),
+                    Color.FromArgb(224, 168, 62),
+                    Color.FromArgb(255, 220, 128));
+                _toolTip.SetToolTip(_queueBtn, I18n.Format(_lang, "tip.queue.pending", pendingCount, string.IsNullOrEmpty(pendingSummary) ? "-" : pendingSummary));
             }
             else
             {
-                _pendingBadgeItem.Text = I18n.T(_lang, "badge.pending.zero");
-                _pendingBadgeItem.ForeColor = Color.FromArgb(165, 156, 184);
-                _pendingBadgeItem.BackColor = Color.FromArgb(34, 28, 48);
+                _queueBtn.Text = I18n.T(_lang, "badge.pending.zero");
+                _queueBtn.SetPalette(
+                    Color.FromArgb(34, 28, 48),
+                    Color.FromArgb(48, 39, 68),
+                    Color.FromArgb(66, 54, 92),
+                    Color.FromArgb(174, 166, 194));
+                _toolTip.SetToolTip(_queueBtn, I18n.T(_lang, "tip.queue.empty"));
             }
 
             _tray.SetAutoUpdateChecked(_autoUpdateEnabled);
             _tray.SetStatusSummary(assistantOn, pendingCount);
-            _tabControl.Invalidate();
+            RefreshTabChips();
         }
 
-        private void OnTabControlDrawItem(object sender, DrawItemEventArgs e)
+        private void OnQueueButtonClick(object sender, EventArgs e)
         {
-            TabPage page = _tabControl.TabPages[e.Index];
-            Rectangle rect = e.Bounds;
-            bool isSelected = e.Index == _tabControl.SelectedIndex;
-            bool isAddTab = string.Equals(Convert.ToString(page.Tag), AddTabTag, StringComparison.Ordinal);
-
-            Color bg = isSelected ? Color.FromArgb(43, 35, 64) : Color.FromArgb(28, 22, 42);
-            if (isAddTab)
+            if (_activeTab != null)
             {
-                bg = Color.FromArgb(32, 26, 48);
-            }
-
-            using (SolidBrush br = new SolidBrush(bg))
-            {
-                e.Graphics.FillRectangle(br, rect);
-            }
-
-            using (Pen border = new Pen(Color.FromArgb(62, 50, 88), 1f))
-            {
-                e.Graphics.DrawRectangle(border, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
-            }
-
-            if (isSelected && !isAddTab)
-            {
-                using (SolidBrush accent = new SolidBrush(Color.FromArgb(243, 181, 74)))
-                {
-                    e.Graphics.FillRectangle(accent, rect.X, rect.Y, rect.Width, 3);
-                }
-            }
-
-            if (isAddTab)
-            {
-                using (Font plusFont = new Font("Segoe UI", 12f, FontStyle.Bold))
-                using (SolidBrush tb = new SolidBrush(Color.FromArgb(243, 181, 74)))
-                {
-                    StringFormat sf = new StringFormat();
-                    sf.Alignment = StringAlignment.Center;
-                    sf.LineAlignment = StringAlignment.Center;
-                    e.Graphics.DrawString("+", plusFont, tb, rect, sf);
-                }
-                return;
-            }
-
-            AccountTabPage acct = page as AccountTabPage;
-            Color dotColor = Color.FromArgb(79, 214, 122);
-            if (acct != null)
-            {
-                if (acct.BaseTrayState == TrayState.SafetyStop) dotColor = Color.FromArgb(224, 82, 79);
-                else if (acct.PendingCount > 0) dotColor = Color.FromArgb(245, 185, 66);
-                else if (acct.AssistantModeOn) dotColor = Color.FromArgb(79, 195, 247);
-                else if (!acct.IsInitialized) dotColor = Color.FromArgb(150, 150, 165);
-            }
-
-            using (SolidBrush dot = new SolidBrush(dotColor))
-            {
-                e.Graphics.FillEllipse(dot, rect.X + 10, rect.Y + (rect.Height - 8) / 2, 8, 8);
-            }
-
-            string title = page.Text;
-            if (acct != null && acct.PendingCount > 0)
-            {
-                title = title + " (" + acct.PendingCount + ")";
-            }
-
-            Color textColor = isSelected ? Color.FromArgb(250, 246, 240) : Color.FromArgb(182, 174, 200);
-            Rectangle textRect = new Rectangle(rect.X + 24, rect.Y, rect.Width - 46, rect.Height);
-            using (Font f = new Font("Segoe UI", 8.75f, isSelected ? FontStyle.Bold : FontStyle.Regular))
-            using (SolidBrush tb = new SolidBrush(textColor))
-            {
-                StringFormat sf = new StringFormat();
-                sf.Alignment = StringAlignment.Near;
-                sf.LineAlignment = StringAlignment.Center;
-                sf.Trimming = StringTrimming.EllipsisCharacter;
-                sf.FormatFlags = StringFormatFlags.NoWrap;
-                e.Graphics.DrawString(title, f, tb, textRect, sf);
-            }
-
-            if (_accountTabs.Count > 1)
-            {
-                Rectangle closeRect = GetCloseButtonRect(rect);
-                using (Font xf = new Font("Segoe UI", 8.5f, FontStyle.Bold))
-                using (SolidBrush xb = new SolidBrush(Color.FromArgb(185, 160, 170)))
-                {
-                    StringFormat sf = new StringFormat();
-                    sf.Alignment = StringAlignment.Center;
-                    sf.LineAlignment = StringAlignment.Center;
-                    e.Graphics.DrawString("×", xf, xb, closeRect, sf);
-                }
-            }
-        }
-
-        private static Rectangle GetCloseButtonRect(Rectangle tabRect)
-        {
-            return new Rectangle(tabRect.Right - 22, tabRect.Y + (tabRect.Height - 16) / 2, 16, 16);
-        }
-
-        private void OnTabControlMouseDown(object sender, MouseEventArgs e)
-        {
-            if (e.Button != MouseButtons.Left)
-            {
-                return;
-            }
-
-            for (int i = 0; i < _tabControl.TabPages.Count; i++)
-            {
-                Rectangle rect = _tabControl.GetTabRect(i);
-                if (!rect.Contains(e.Location))
-                {
-                    continue;
-                }
-
-                TabPage page = _tabControl.TabPages[i];
-                if (string.Equals(Convert.ToString(page.Tag), AddTabTag, StringComparison.Ordinal))
-                {
-                    BeginInvoke(new Action(PromptOpenNewAccountTab));
-                    return;
-                }
-
-                AccountTabPage acct = page as AccountTabPage;
-                if (acct != null && _accountTabs.Count > 1 && GetCloseButtonRect(rect).Contains(e.Location))
-                {
-                    CloseAccountTab(acct);
-                    return;
-                }
-            }
-        }
-
-        private void OnTabControlSelectedIndexChanged(object sender, EventArgs e)
-        {
-            TabPage sel = _tabControl.SelectedTab;
-            if (sel == null)
-            {
-                return;
-            }
-
-            if (string.Equals(Convert.ToString(sel.Tag), AddTabTag, StringComparison.Ordinal))
-            {
-                if (_handlingAddTab)
-                {
-                    return;
-                }
-                _handlingAddTab = true;
-                try
-                {
-                    if (_activeTab != null && _tabControl.TabPages.Contains(_activeTab))
-                    {
-                        _tabControl.SelectedTab = _activeTab;
-                    }
-                    BeginInvoke(new Action(PromptOpenNewAccountTab));
-                }
-                finally
-                {
-                    _handlingAddTab = false;
-                }
-                return;
-            }
-
-            AccountTabPage acct = sel as AccountTabPage;
-            if (acct != null)
-            {
-                _activeTab = acct;
-                _lang = acct.Language;
-                ApplyLanguageToUi();
-                RestoreSteadyTrayState();
+                _activeTab.FocusApprovalQueue();
             }
         }
 
@@ -543,17 +709,21 @@ namespace SoulForgeDesktop
                 return;
             }
 
-            int idx = _tabControl.TabPages.IndexOf(tab);
-            _tabControl.TabPages.Remove(tab);
+            int idx = _accountTabs.IndexOf(tab);
+            AccountTabChip chip;
+            if (_tabChips.TryGetValue(tab, out chip))
+            {
+                _tabsFlow.Controls.Remove(chip);
+                _tabChips.Remove(tab);
+                chip.Dispose();
+            }
+
+            _contentHost.Controls.Remove(tab);
             _accountTabs.Remove(tab);
             tab.Dispose();
 
             int nextIdx = Math.Max(0, Math.Min(idx - 1, _accountTabs.Count - 1));
-            _activeTab = _accountTabs[nextIdx];
-            _tabControl.SelectedTab = _activeTab;
-            _lang = _activeTab.Language;
-            ApplyLanguageToUi();
-            RestoreSteadyTrayState();
+            SelectAccountTab(_accountTabs[nextIdx]);
         }
 
         private async Task<bool> OpenAccountInTabAsync(string profileName)
@@ -561,22 +731,30 @@ namespace SoulForgeDesktop
             string safe = Program.SanitizeProfileName(profileName);
             ProfileManager.EnsureProfileSaved(safe);
 
-            // Se já está aberta em uma aba desta janela, apenas seleciona
             for (int i = 0; i < _accountTabs.Count; i++)
             {
                 if (string.Equals(_accountTabs[i].ProfileName, safe, StringComparison.OrdinalIgnoreCase))
                 {
-                    _tabControl.SelectedTab = _accountTabs[i];
+                    SelectAccountTab(_accountTabs[i]);
                     return true;
                 }
             }
 
-            // Se já estiver aberta em outra janela, foca aquela janela
-            AccountTabPage tab = CreateAccountTab(safe, false);
+            AccountTabPage tab = AddAccountTabControl(safe, false);
             if (!tab.TryAcquireSecondaryMutex())
             {
+                AccountTabChip chip;
+                if (_tabChips.TryGetValue(tab, out chip))
+                {
+                    _tabsFlow.Controls.Remove(chip);
+                    _tabChips.Remove(tab);
+                    chip.Dispose();
+                }
+                _contentHost.Controls.Remove(tab);
                 _accountTabs.Remove(tab);
                 tab.Dispose();
+                RefreshTabChips();
+
                 ProfileManager.SignalActivateProfile(safe);
                 MessageBox.Show(
                     I18n.Format(_lang, "acct.alreadyOtherWin", safe),
@@ -586,17 +764,7 @@ namespace SoulForgeDesktop
                 return false;
             }
 
-            int insertIdx = _tabControl.TabPages.IndexOf(_addTabPage);
-            if (insertIdx < 0)
-            {
-                _tabControl.TabPages.Add(tab);
-            }
-            else
-            {
-                _tabControl.TabPages.Insert(insertIdx, tab);
-            }
-
-            _tabControl.SelectedTab = tab;
+            SelectAccountTab(tab);
             await tab.InitializeAsync(_appDir);
             return true;
         }
@@ -606,8 +774,8 @@ namespace SoulForgeDesktop
             using (Form dlg = new Form())
             {
                 dlg.Text = I18n.T(_lang, "acct.quickTitle");
-                dlg.Width = 360;
-                dlg.Height = 165;
+                dlg.Width = 370;
+                dlg.Height = 170;
                 dlg.BackColor = Color.FromArgb(24, 19, 36);
                 dlg.ForeColor = Color.FromArgb(243, 238, 230);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -619,12 +787,12 @@ namespace SoulForgeDesktop
                 lbl.Text = I18n.T(_lang, "acct.quickPrompt");
                 lbl.Left = 14;
                 lbl.Top = 14;
-                lbl.Width = 320;
+                lbl.Width = 330;
 
                 ComboBox cb = new ComboBox();
                 cb.Left = 14;
-                cb.Top = 40;
-                cb.Width = 315;
+                cb.Top = 42;
+                cb.Width = 325;
                 cb.DropDownStyle = ComboBoxStyle.DropDown;
                 cb.BackColor = Color.FromArgb(16, 13, 26);
                 cb.ForeColor = Color.FromArgb(243, 238, 230);
@@ -638,8 +806,8 @@ namespace SoulForgeDesktop
 
                 Button ok = new Button();
                 ok.Text = I18n.T(_lang, "acct.openBtn");
-                ok.Left = 165;
-                ok.Top = 80;
+                ok.Left = 175;
+                ok.Top = 84;
                 ok.Width = 85;
                 ok.Height = 28;
                 ok.FlatStyle = FlatStyle.Flat;
@@ -649,8 +817,8 @@ namespace SoulForgeDesktop
 
                 Button cancel = new Button();
                 cancel.Text = I18n.T(_lang, "acct.cancelBtn");
-                cancel.Left = 256;
-                cancel.Top = 80;
+                cancel.Left = 266;
+                cancel.Top = 84;
                 cancel.Width = 73;
                 cancel.Height = 28;
                 cancel.FlatStyle = FlatStyle.Flat;
@@ -685,12 +853,12 @@ namespace SoulForgeDesktop
             }
             if (tab == _activeTab)
             {
-                UpdateTopBarVisuals();
+                UpdateHubVisuals();
                 RestoreSteadyTrayState();
             }
             else
             {
-                _tabControl.Invalidate();
+                RefreshTabChips();
             }
         }
 
@@ -738,20 +906,12 @@ namespace SoulForgeDesktop
             if (ex is WebView2RuntimeNotFoundException)
             {
                 _tray.SetState(TrayState.SafetyStop, "WebView2");
-                MessageBox.Show(
-                    I18n.T(_lang, "msg.wv2Missing"),
-                    "SoulForge Desktop",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
+                MessageBox.Show(I18n.T(_lang, "msg.wv2Missing"), "SoulForge Desktop", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
                 _tray.SetState(TrayState.SafetyStop, I18n.T(_lang, "msg.error"));
-                MessageBox.Show(
-                    ex.Message,
-                    "SoulForge Desktop - " + I18n.T(_lang, "msg.error"),
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
+                MessageBox.Show(ex.Message, "SoulForge Desktop - " + I18n.T(_lang, "msg.error"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -827,7 +987,7 @@ namespace SoulForgeDesktop
         {
             _autoUpdateEnabled = !_autoUpdateEnabled;
             SaveAutoUpdatePreference(_autoUpdateEnabled);
-            UpdateTopBarVisuals();
+            UpdateHubVisuals();
 
             _tray.ShowBalloon(
                 I18n.T(_lang, "msg.autoUpdTitle"),
@@ -1123,11 +1283,6 @@ namespace SoulForgeDesktop
             }
         }
 
-        private async void OnCheckUpdateClick(object sender, EventArgs e)
-        {
-            await CheckUpdateInteractiveAsync();
-        }
-
         private async void BeginCheckUpdateFromTray()
         {
             await CheckUpdateInteractiveAsync();
@@ -1172,22 +1327,11 @@ namespace SoulForgeDesktop
 
             if (result.Updated && _activeTab != null && _activeTab.CoreWebView2 != null)
             {
-                DialogResult answer = MessageBox.Show(
-                    I18n.T(_lang, "msg.reloadAfterUpd"),
-                    I18n.T(_lang, "msg.updateTitle"),
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question);
-
-                if (answer == DialogResult.Yes)
+                if (MessageBox.Show(I18n.T(_lang, "msg.reloadAfterUpd"), I18n.T(_lang, "msg.updateTitle"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
                     await ReloadAllTabsAsync();
                 }
             }
-        }
-
-        private async void OnRevalidateShaClick(object sender, EventArgs e)
-        {
-            await RevalidateReleaseShaInteractiveAsync();
         }
 
         private async void BeginRevalidateShaFromTray()
@@ -1291,11 +1435,6 @@ namespace SoulForgeDesktop
                     await ReloadAllTabsAsync();
                 }
             }
-        }
-
-        private void OnManageAccountsClick(object sender, EventArgs e)
-        {
-            ShowAccountsManagerDialog();
         }
 
         private void ShowAccountsManagerDialog()
@@ -1486,11 +1625,6 @@ namespace SoulForgeDesktop
             return result;
         }
 
-        private void OnOpenFolderClick(object sender, EventArgs e)
-        {
-            OpenAppFolder();
-        }
-
         private void OpenAppFolder()
         {
             try
@@ -1566,21 +1700,27 @@ namespace SoulForgeDesktop
                 _fileWatcher.Dispose();
                 _fileWatcher = null;
             }
+            foreach (AccountTabChip chip in _tabChips.Values)
+            {
+                try { chip.Dispose(); } catch { }
+            }
+            _tabChips.Clear();
             for (int i = 0; i < _accountTabs.Count; i++)
             {
                 try { _accountTabs[i].Dispose(); } catch { }
             }
             _accountTabs.Clear();
+            _toolTip.Dispose();
             _tray.Dispose();
+            _uiFont.Dispose();
+            _uiBoldFont.Dispose();
             base.OnFormClosed(e);
         }
 
         private void SetBusy(bool busy)
         {
             _busy = busy;
-            _reloadItem.Enabled = !busy;
-            _updateItem.Enabled = !busy;
-            _revalidateShaItem.Enabled = !busy;
+            _reloadBtn.Enabled = !busy;
         }
     }
 }

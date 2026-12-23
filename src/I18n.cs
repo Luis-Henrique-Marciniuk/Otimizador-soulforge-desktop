@@ -104,7 +104,7 @@ namespace SoulForgeDesktop
             d["btn.autoupdate.on"] = "✓ Auto-Update: ON";
             d["btn.autoupdate.off"] = "✕ Auto-Update: OFF";
             d["tip.autoupdate"] = "Baixa e aplica automaticamente novas versões mais recentes";
-            d["btn.lang"] = "🌐 PT-BR";
+            d["btn.lang"] = "PT-BR";
             d["tip.lang"] = "Alternar idioma entre PT-BR e EN";
             d["btn.folder"] = "Pasta";
             d["tip.folder"] = "Abre a pasta local do aplicativo";
@@ -113,8 +113,15 @@ namespace SoulForgeDesktop
             d["badge.assistant.on"] = "Assistente: ON";
             d["badge.assistant.off"] = "Assistente: OFF";
             d["badge.pending.zero"] = "Fila: 0";
-            d["badge.pending.n"] = "Fila: {0} pendente(s)";
-            d["tip.addtab"] = "Abrir outra conta em nova aba (+)";
+            d["badge.pending.n"] = "Fila: {0}";
+            d["tip.queue.empty"] = "Nenhuma ação pendente na fila. Clique para abrir o painel do Optimizer.";
+            d["tip.queue.pending"] = "{0} ação(ões) aguardando aprovação:\n{1}\n\nClique para abrir a Fila de Aprovação.";
+            d["tip.addtab"] = "Abrir outra conta em nova aba (+) · botão direito: gerenciar contas";
+
+            d["tray.diag"] = "Diagnóstico / Avançado";
+            d["tray.tooltip.auto.on"] = "Auto:ON";
+            d["tray.tooltip.auto.off"] = "Auto:OFF";
+            d["tray.tooltip.queue"] = "Fila:{0}";
 
             d["tray.show"] = "Mostrar janela";
             d["tray.accounts"] = "Gerenciar contas...";
@@ -192,7 +199,7 @@ namespace SoulForgeDesktop
             d["btn.autoupdate.on"] = "✓ Auto-Update: ON";
             d["btn.autoupdate.off"] = "✕ Auto-Update: OFF";
             d["tip.autoupdate"] = "Automatically download and apply newer SemVer releases";
-            d["btn.lang"] = "🌐 EN";
+            d["btn.lang"] = "EN";
             d["tip.lang"] = "Switch language between PT-BR and EN";
             d["btn.folder"] = "Folder";
             d["tip.folder"] = "Open the local application folder";
@@ -201,8 +208,15 @@ namespace SoulForgeDesktop
             d["badge.assistant.on"] = "Assistant: ON";
             d["badge.assistant.off"] = "Assistant: OFF";
             d["badge.pending.zero"] = "Queue: 0";
-            d["badge.pending.n"] = "Queue: {0} pending";
-            d["tip.addtab"] = "Open another account in a new tab (+)";
+            d["badge.pending.n"] = "Queue: {0}";
+            d["tip.queue.empty"] = "No actions pending in the queue. Click to open the Optimizer panel.";
+            d["tip.queue.pending"] = "{0} action(s) awaiting approval:\n{1}\n\nClick to open the Approval Queue.";
+            d["tip.addtab"] = "Open another account in a new tab (+) · right-click: manage accounts";
+
+            d["tray.diag"] = "Diagnostics / Advanced";
+            d["tray.tooltip.auto.on"] = "Auto:ON";
+            d["tray.tooltip.auto.off"] = "Auto:OFF";
+            d["tray.tooltip.queue"] = "Queue:{0}";
 
             d["tray.show"] = "Show window";
             d["tray.accounts"] = "Manage accounts...";
