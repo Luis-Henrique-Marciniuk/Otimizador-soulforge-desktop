@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.0
+// @version      1.5.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.0'; // app/optimizer release version
+  const VERSION = '1.5.1'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -151,6 +151,32 @@
       autoMinDpsGainPct: 0.3,
       craftWorthDpsPct: 1.0,
       fusionWorthDpsPct: 1.5,
+    },
+    reforgePriorityWeights: {
+      dps: {
+        dps: 1.0,
+        surv: 0.0,
+        tough: 0.0,
+        ehp: 0.0,
+        sustain: 0.0,
+        heal: 0.0,
+        wastedPenalty: 0.35,
+        overcapPenalty: 0.018,
+        heroDpsBonus: 0.90,
+        roleSurvScale: { dps: 0.0, tank: 0.0, heal: 0.0 },
+      },
+      balanced: {
+        dps: 0.72,
+        surv: 0.24,
+        tough: 0.16,
+        ehp: 0.18,
+        sustain: 0.10,
+        heal: 0.22,
+        wastedPenalty: 0.20,
+        overcapPenalty: 0.014,
+        heroDpsBonus: 0.45,
+        roleSurvScale: { dps: 0.75, tank: 1.45, heal: 1.15 },
+      },
     },
   };
   function getClassCap(stat, heroOrClassId) {
@@ -665,8 +691,29 @@
     return next;
   };
   const modeDisplayLabel = (m) => (m === 'wb' ? 'World Boss' : m === 'depths' ? L('Profundezas', 'Depths') : 'Farm');
+  const REFORGE_PRIO_KEY = 'sfo.reforgePriority';
+  const REFORGE_PRIO_MODES = ['dps', 'balanced'];
+  const reforgePriorityProfileKey = () => `${REFORGE_PRIO_KEY}.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
+  const getReforgePriority = () => {
+    const raw = lsGet(reforgePriorityProfileKey(), 'dps');
+    return REFORGE_PRIO_MODES.includes(raw) ? raw : 'dps';
+  };
+  const setReforgePriority = (mode) => {
+    const next = REFORGE_PRIO_MODES.includes(mode) ? mode : 'dps';
+    lsSet(reforgePriorityProfileKey(), next);
+    SMITH_PLAN = null;
+    LAST_PREVIEW_REPORT = null;
+    return next;
+  };
+  const reforgePriorityTag = (mode = getReforgePriority()) => (mode === 'balanced' ? L('[DPS+Sobrev.]', '[DPS+Surv.]') : '[DPS]');
+  const reforgePriorityLabel = (mode = getReforgePriority()) => (mode === 'balanced'
+    ? L('DPS + Sobrevivência (Balanceado)', 'DPS + Survivability (Balanced)')
+    : L('DPS Puro (Foco total em dano)', 'Pure DPS (Full damage focus)'));
+  const reforgePriorityDesc = (mode = getReforgePriority()) => (mode === 'balanced'
+    ? L('Mantém o dano como base, mas pontua HP, Defesa, Resistências, Esquiva e Sustentação conforme o papel do herói.', 'Keeps damage as base while also scoring HP, Defense, Resistances, Evasion and Sustain by hero role.')
+    : L('Prioriza exclusivamente atributos que aumentam dano líquido (ATQ, Crítico, Dano Crítico, Vel. de Ataque, etc.), com peso zero para sobrevivência.', 'Prioritizes only attributes that increase net damage (ATK, Crit, Crit DMG, Attack Speed, etc.), with zero weight on survivability.'));
   let CROSS_BUS = { updatedAt: 0, accounts: {} }, CROSS_MATCHES = { outgoing: [], incoming: [], peerCount: 0 };
-  let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false;
+  let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false, PREVIEW_BUSY = false, SMITH_BUSY = false;
   let FUSION_SIM = null, FUSION_BUSY = false, NIMA_BUSY = false;
   let ASC_SIM = null, ASC_BUSY = false;
   let EXP_SIM = null, EXP_BUSY = false, EXP_SIM_FOCUS = 'xp', EXP_SIM_HOURS = 8, FORGE_SUBTAB = 'forge';
@@ -951,10 +998,12 @@
     APPROVAL_RUNNING = true;
     BUSY = true;
     postDesktop('approval_running', { running: true });
+    beginUiFeedback(L('Executando ação…', 'Running action…'), { step: item.title, current: 1, total: 1 });
+    if (box && box.style.display !== 'none') render();
     try {
       let msg = item.title;
       if (item.execute) {
-        setStatus(`Executando: ${item.title}…`);
+        updateUiFeedback(L(`Executando: ${item.title}…`, `Running: ${item.title}…`), { current: 1, total: 1 });
         const res = await item.execute();
         if (res) msg = res;
       }
@@ -965,11 +1014,11 @@
       FORGE = null;
       forgeLogAdd(msg);
       notify(msg);
-      try { setStatus(msg); } catch (_) { /* UI not ready */ }
+      finishUiFeedback('success', msg, { title: L('Ação executada', 'Action executed'), detail: APPROVAL_QUEUE.length ? L(`${APPROVAL_QUEUE.length} ação(ões) restante(s) na fila.`, `${APPROVAL_QUEUE.length} action(s) remaining in queue.`) : '' });
     } catch (e) {
       const err = `${item.title}: ${e && e.message ? e.message : String(e)}`;
       forgeLogAdd('Erro: ' + err);
-      try { setStatus('Erro: ' + err); } catch (_) { /* UI not ready */ }
+      finishUiFeedback('error', err, { title: L('Erro ao executar', 'Execution failed') });
     } finally {
       APPROVAL_RUNNING = false;
       BUSY = false;
@@ -996,11 +1045,14 @@
     BUSY = true;
     postDesktop('approval_running', { running: true });
     const ranIds = new Set(), done = [], errs = [];
+    beginUiFeedback(L('Executando fila…', 'Running queue…'), { step: L(`Preparando ${todo.length} ação(ões)…`, `Preparing ${todo.length} action(s)…`), current: 0, total: todo.length });
+    if (box && box.style.display !== 'none') render();
     try {
-      for (const q of todo) {
+      for (let ti = 0; ti < todo.length; ti++) {
+        const q = todo[ti];
         if (!q.execute) { ranIds.add(q.id); continue; }
         try {
-          setStatus(`Executando: ${q.title}…`);
+          updateUiFeedback(L(`Executando: ${q.title}…`, `Running: ${q.title}…`), { current: ti + 1, total: todo.length });
           const res = await q.execute();
           ranIds.add(q.id);
           done.push(res || q.title);
@@ -1017,7 +1069,11 @@
       const msg = (done.length ? `Executado (${done.length}): ${done.join(' · ')}` : '')
         + (errs.length ? `${done.length ? ' | ' : ''}Erros: ${errs.join(' · ')}` : '');
       if (msg) { forgeLogAdd(msg); notify(msg); }
-      try { setStatus(msg || 'Nenhuma ação executada.'); } catch (_) { /* UI not ready */ }
+      const fbState = errs.length && !done.length ? 'error' : (errs.length || !done.length ? 'warn' : 'success');
+      finishUiFeedback(fbState, msg || L('Nenhuma ação executada.', 'No actions executed.'), {
+        title: fbState === 'error' ? L('Erro na fila', 'Queue failed') : (done.length ? L(`Fila concluída (${done.length}/${todo.length})`, `Queue finished (${done.length}/${todo.length})`) : L('Sem alterações', 'No changes')),
+        detail: errs.length ? L(`${errs.length} erro(s) durante o lote.`, `${errs.length} error(s) during batch.`) : (APPROVAL_QUEUE.length ? L(`${APPROVAL_QUEUE.length} ação(ões) restante(s) na fila.`, `${APPROVAL_QUEUE.length} action(s) remaining in queue.`) : ''),
+      });
     } finally {
       APPROVAL_RUNNING = false;
       BUSY = false;
@@ -1174,7 +1230,7 @@
   function loadDriftSnapshot() {
     try {
       const snap = lsGet(driftProfileKey(), null);
-      if (!snap || typeof snap !== 'object' || snap.snapVersion !== 2 || typeof snap.schemaSignature !== 'string' || !snap.schemaSignature) {
+      if (!snap || typeof snap !== 'object' || snap.snapVersion !== 3 || typeof snap.schemaSignature !== 'string' || !snap.schemaSignature) {
         return null;
       }
       if (!snap.moduleKeys || typeof snap.moduleKeys !== 'object') snap.moduleKeys = {};
@@ -1413,7 +1469,7 @@
             addInvalid('forge', 'smithReforge', 'invalid shape');
           }
         }
-        moduleKeys.forge = save.smithReforge && typeof save.smithReforge === 'object' ? driftSortedKeys(save.smithReforge, 16) : (save.materials ? ['materials'] : []);
+        moduleKeys.forge = corePresent(save, ['gold', 'materials']);
         if (g) {
           if (!g.B || typeof g.B !== 'object') addMissing('forge', 'GAME.B');
           if (typeof g.tx !== 'function') addMissing('forge', 'GAME.tx');
@@ -1428,7 +1484,7 @@
           if (!Array.isArray(save.pets)) {
             addInvalid('fusion', 'pets', 'non-array');
           } else {
-            moduleKeys.fusion = save.pets[0] ? driftSortedKeys(save.pets[0], 20) : [];
+            moduleKeys.fusion = save.pets[0] ? corePresent(save.pets[0], ['uid', 'speciesId', 'rarity']) : [];
             for (let i = 0; i < Math.min(save.pets.length, 25); i++) {
               const p = save.pets[i];
               if (p && 'rarity' in p && (!Number.isFinite(Number(p.rarity)) || Number(p.rarity) < 0 || Number(p.rarity) > 10)) {
@@ -1459,7 +1515,7 @@
           if (!Array.isArray(offers)) {
             addInvalid('market', 'bmOffers', 'non-array');
           } else {
-            moduleKeys.market = offers[0] ? driftSortedKeys(offers[0], 20) : [];
+            moduleKeys.market = offers[0] ? corePresent(offers[0], ['price', 'currency', 'expiresAt']) : [];
             for (let i = 0; i < Math.min(offers.length, 25); i++) {
               const of = offers[i];
               if (!of || typeof of !== 'object' || ('price' in of && !Number.isFinite(Number(of.price)))) {
@@ -1479,7 +1535,7 @@
         if (save.expRuns != null && !Array.isArray(save.expRuns)) {
           addInvalid('expeditions', 'expRuns', 'non-array');
         }
-        moduleKeys.expeditions = expObj && typeof expObj === 'object' ? driftSortedKeys(expObj, 20) : [];
+        moduleKeys.expeditions = expObj && typeof expObj === 'object' && !Array.isArray(expObj) ? corePresent(expObj, ['runs']) : [];
         if (g && g.expSlots && typeof g.expSlots !== 'function') {
           addInvalid('expeditions', 'GAME.expSlots', 'non-function');
         }
@@ -1523,7 +1579,7 @@
       const sigChanged = !prevSnap || prevSnap.schemaSignature !== schemaSignature;
       if (sigChanged || (now - LAST_DRIFT_SAVE_AT) >= DRIFT_SAVE_INTERVAL_MS) {
         saveDriftSnapshot({
-          snapVersion: 2,
+          snapVersion: 3,
           scriptVersion: VERSION,
           profile,
           schemaSignature,
@@ -1555,7 +1611,10 @@
       invalidValues: [],
     };
     const driftErrs = getDriftLog().slice(0, 10).map((e) => `[${e.v}] ${e.module}/${e.kind}: ${e.msg}${e.n > 1 ? ` (x${e.n})` : ''}`);
-    const runtimeErrs = (typeof lsGet === 'function' ? (lsGet(ERR_KEY, []) || []) : []).slice(0, 5).map((x) => `[${x.v || VERSION}] ${x.kind || 'err'}: ${String(x.what || '').slice(0, 100)}`);
+    const runtimeErrs = (typeof lsGet === 'function' ? (lsGet(ERR_KEY, []) || []) : []).slice(0, 5).map((x) => {
+      const det = x && x.detail ? ` — ${String(x.detail).slice(0, 140)}` : '';
+      return `[${x.v || VERSION}] ${x.kind || 'err'}: ${String(x.what || '').slice(0, 100)}${det}`;
+    });
     return {
       scriptVersion: VERSION,
       profile: typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default',
@@ -2810,11 +2869,11 @@
 
     // available items: bag + equipped on active heroes
     const pool = [];
-    for (const it of save.bag) {
+    for (const it of (save.bag || [])) {
       const d = B[it.defId];
       if (d && SLOTS.includes(d.slot)) pool.push(it);
     }
-    H.forEach((h, i) => { if (active[i]) for (const s of SLOTS) if (eq[i][s]) pool.push(eq[i][s]); });
+    H.forEach((h, i) => { if (active[i]) for (const s of SLOTS) if (eq[i][s] && B[eq[i][s].defId]) pool.push(eq[i][s]); });
 
     const holder = (uid) => { // index of the hero holding the item, or -1 (bag)
       for (let i = 0; i < H.length; i++) for (const s of SLOTS) if (eq[i][s] && eq[i][s].uid === uid) return i;
@@ -2878,7 +2937,7 @@
           let best = null;
           const tried = CFG.statCache ? new Set() : null; // bag copies already tried here (see dupKey)
           for (const cand of pool) {
-            if (B[cand.defId].slot !== slot || (mine && cand.uid === mine.uid) || !canUse(i, cand)) continue;
+            if (!B[cand.defId] || B[cand.defId].slot !== slot || (mine && cand.uid === mine.uid) || !canUse(i, cand)) continue;
             const j = holder(cand.uid);
             if (j >= 0 && (!CFG.moveBetweenHeroes || locked(j, slot))) continue;
             // an exact copy of a bag item already tried gives the very same score, and only a strictly better try
@@ -3042,8 +3101,8 @@
       const out = party.filter((h) => !ids.has(h.uid));
       const inc = lineup.filter((h) => !isParty.has(h.uid));
       const heroes = lineup.map((h) => { const c = { ...h, equipment: { ...h.equipment }, skillPts: { ...(h.skillPts || {}) } }; delete c.__sim; delete c.__realLevel; return c; });
-      const bag = [...save.bag];
-      const outCopies = out.map((h) => { for (const s of SLOTS) if (h.equipment[s]) bag.push(h.equipment[s]); return { ...h, equipment: {} }; });
+      const bag = [...(save.bag || [])];
+      const outCopies = out.map((h) => { const heq = h.equipment || {}; for (const s of SLOTS) if (heq[s]) bag.push(heq[s]); return { ...h, equipment: {} }; });
       const pets = [];
       inc.forEach((h, k) => {
         const from = outCopies[k], v = heroes.find((x) => x.uid === h.uid);
@@ -3397,21 +3456,233 @@
   // you see the new roll and choose. Same roll as the game: each line is an attribute (the item
   // class's main one weighs 3×) with an integer value between the item's min and max. Nothing is lost.
   const AFX = ['for', 'agi', 'vit', 'int', 'des', 'sor'];
-  function reforgeOptions(save, roles, focus = lsGet(LS.focus, 'caca')) {
+  const STAT_SHORT_LABEL = { for: 'FOR', agi: 'AGI', vit: 'VIT', int: 'INT', des: 'DES', sor: 'SOR' };
+  const formatAffixList = (affixes) => {
+    const arr = Array.isArray(affixes) ? affixes.filter((a) => a && a.stat) : [];
+    if (!arr.length) return L('(sem linhas)', '(no lines)');
+    return arr.map((a) => `${STAT_SHORT_LABEL[a.stat] || String(a.stat).toUpperCase()} +${a.value}`).join(', ');
+  };
+  let LAST_REFORGE_CAP_REPORT = null;
+  function detectHeroReforgeCaps(hero, st, role, priority = getReforgePriority()) {
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    const s = (st && typeof st === 'object') ? st : {};
+    const fx = (s.fx && typeof s.fx === 'object') ? s.fx : {};
+    const Ftbl = (typeof GAME !== 'undefined' && GAME && GAME.F) || {};
+    const clsDef = (hero && hero.classId && Ftbl[hero.classId]) || null;
+    const primary = (clsDef && clsDef.primary) || null;
+    const magic = isHeroMagic(hero, s);
+
+    const critBaseCap = getClassCap('crit', hero);
+    const critCap = effectiveStatCap('crit', hero, Number.isFinite(critBaseCap) ? critBaseCap : 0.75, fx.passiveCritOverflow || s.passiveCritOverflow || 0) || 0.75;
+    const aspdBaseCap = getClassCap('aspd', hero);
+    const aspdCap = effectiveStatCap('aspd', hero, Number.isFinite(aspdBaseCap) ? aspdBaseCap : 3.0, fx.passiveAspdOverflow || 0) || 3.0;
+    const evadeBaseCap = Math.min(getClassCap('evade', hero), 0.50);
+    const evadeCap = effectiveStatCap('evade', hero, Number.isFinite(evadeBaseCap) ? evadeBaseCap : 0.50, fx.passiveEvadeOverflow || 0) || 0.50;
+    const cdrItemCap = Math.min(getClassCap('cdr', hero), 0.50);
+    const cdrTotalCap = effectiveStatCap('cdr', hero, 0.625, fx.passiveCdrOverflow || 0) || 0.625;
+    const lifestealCap = Math.min(getClassCap('lifesteal', hero), 0.30);
+    const elemResCap = Math.min(getClassCap('elemRes', hero), 0.75);
+
+    const curCrit = Math.max(0, Number(s.crit || 0));
+    const curAspd = Math.max(0, Number(s.aspd || 0));
+    const curEvade = Math.max(0, Number(s.evade || 0));
+    const curCdr = Math.max(0, Number(s.cdr || 0));
+    const curCdrTotal = Math.max(0, Number(s.cdrTotal != null ? s.cdrTotal : (1 - (1 - Number(fx.cdr || 0)) * (1 - curCdr))));
+
+    const critHeadroom = Math.max(0, critCap - curCrit);
+    const aspdHeadroom = Math.max(0, aspdCap - curAspd);
+    const evadeHeadroom = Math.max(0, evadeCap - curEvade);
+    const cdrHeadroom = Math.max(0, cdrTotalCap - curCdrTotal);
+    const sorToCap = Math.max(0, critHeadroom / 0.004);
+
+    const critAtCap = curCrit >= critCap - 1e-4;
+    const aspdAtCap = curAspd >= aspdCap - 1e-4;
+    const evadeAtCap = curEvade >= evadeCap - 1e-4;
+    const cdrAtCap = curCdrTotal >= cdrTotalCap - 0.005;
+
+    // 0.0 = uncapped / useful, 1.0 = completely saturated / zero marginal gain
+    const saturation = {
+      sor: critAtCap ? 1.0 : +Math.max(0, Math.min(0.95, curCrit / Math.max(0.01, critCap))).toFixed(3),
+      agi: primary === 'agi'
+        ? (aspdAtCap ? 0.25 : 0.0)
+        : (prio === 'dps'
+          ? (aspdAtCap ? 0.90 : 0.0)
+          : ((aspdAtCap && evadeAtCap) ? 0.95 : (aspdAtCap ? 0.45 : (evadeAtCap ? 0.35 : 0.0)))),
+      des: primary === 'des'
+        ? 0.0
+        : (cdrAtCap ? 0.85 : +Math.max(0, Math.min(0.60, (curCdrTotal / Math.max(0.01, cdrTotalCap)) * 0.40)).toFixed(3)),
+      for: magic ? 1.0 : 0.0,
+      int: magic ? 0.0 : 1.0,
+      vit: prio === 'dps' ? 1.0 : 0.0,
+    };
+
+    const saturatedStats = [];
+    if (critAtCap) saturatedStats.push(`SOR (Crit ${Math.round(curCrit * 100)}%/${Math.round(critCap * 100)}%)`);
+    if (aspdAtCap && primary !== 'agi' && (prio === 'dps' || evadeAtCap)) {
+      saturatedStats.push(`AGI (ASPD ${curAspd.toFixed(2)}/${aspdCap.toFixed(2)}${evadeAtCap ? `, Ev ${Math.round(curEvade * 100)}%` : ''})`);
+    }
+    if (cdrAtCap && primary !== 'des') saturatedStats.push(`DES (CDR ${Math.round(curCdrTotal * 100)}%/${Math.round(cdrTotalCap * 100)}%)`);
+    if (magic) saturatedStats.push('FOR (off-stat)');
+    else saturatedStats.push('INT (off-stat)');
+    if (prio === 'dps') saturatedStats.push('VIT (dps-only)');
+
+    return {
+      uid: hero ? hero.uid : null,
+      name: hero ? hero.name : '',
+      role: role || 'dps',
+      classId: hero ? hero.classId : '',
+      primary,
+      magic,
+      priority: prio,
+      caps: { crit: critCap, aspd: aspdCap, evade: evadeCap, cdrItem: cdrItemCap, cdrTotal: cdrTotalCap, lifesteal: lifestealCap, elemRes: elemResCap },
+      current: { crit: +curCrit.toFixed(4), aspd: +curAspd.toFixed(3), evade: +curEvade.toFixed(4), cdr: +curCdr.toFixed(4), cdrTotal: +curCdrTotal.toFixed(4) },
+      headroom: { crit: +critHeadroom.toFixed(4), sorToCap: +sorToCap.toFixed(2), aspd: +aspdHeadroom.toFixed(3), evade: +evadeHeadroom.toFixed(4), cdr: +cdrHeadroom.toFixed(4) },
+      atCap: { crit: critAtCap, aspd: aspdAtCap, evade: evadeAtCap, cdr: cdrAtCap },
+      saturation,
+      saturatedStats,
+    };
+  }
+  function evaluateReforgeAffixSaturation(affixes, capProfile, priority = getReforgePriority()) {
+    const arr = Array.isArray(affixes) ? affixes.filter((a) => a && a.stat && Number(a.value) > 0) : [];
+    if (!arr.length || !capProfile) return { totalVal: 0, usefulVal: 0, wastedVal: 0, wastedRatio: 0, overcappedStats: [] };
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    const sat = capProfile.saturation || {};
+    const atCap = capProfile.atCap || {};
+    let sorLeft = Math.max(0, Number((capProfile.headroom && capProfile.headroom.sorToCap) ?? Infinity));
+    let totalVal = 0;
+    let wastedVal = 0;
+    const overSet = new Set();
+    for (const a of arr) {
+      const k = String(a.stat).toLowerCase();
+      const val = Math.max(0, Number(a.value || 0));
+      if (!val) continue;
+      totalVal += val;
+      if (k === 'sor') {
+        const useful = Math.min(val, sorLeft);
+        const waste = val - useful;
+        sorLeft = Math.max(0, sorLeft - useful);
+        if (waste > 0) {
+          wastedVal += waste;
+          overSet.add(atCap.crit ? 'SOR (Crit cap)' : `SOR (+${Math.round(waste)} over cap)`);
+        }
+      } else if (k === 'for' || k === 'int') {
+        if ((sat[k] || 0) >= 0.99) {
+          wastedVal += val;
+          overSet.add(`${STAT_SHORT_LABEL[k] || k.toUpperCase()} (off-stat)`);
+        }
+      } else if (k === 'vit') {
+        if (prio === 'dps') {
+          wastedVal += val;
+          overSet.add('VIT (dps-only)');
+        }
+      } else if (k === 'agi') {
+        const agiSat = Number(sat.agi || 0);
+        if (atCap.aspd && capProfile.primary !== 'agi' && agiSat > 0) {
+          wastedVal += val * agiSat;
+          overSet.add('AGI (ASPD cap)');
+        }
+      } else if (k === 'des') {
+        const desSat = Number(sat.des || 0);
+        if (capProfile.primary !== 'des' && desSat >= 0.85) {
+          wastedVal += val * desSat;
+          overSet.add('DES (CDR cap)');
+        }
+      }
+    }
+    const usefulVal = Math.max(0, totalVal - wastedVal);
+    return {
+      totalVal,
+      usefulVal: +usefulVal.toFixed(2),
+      wastedVal: +wastedVal.toFixed(2),
+      wastedRatio: totalVal > 0 ? +(wastedVal / totalVal).toFixed(4) : 0,
+      overcappedStats: [...overSet],
+    };
+  }
+  function reforgeTeamScore(rs, role, priority = getReforgePriority(), capCtx = null) {
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    const allW = (BALANCE_CONFIG && BALANCE_CONFIG.reforgePriorityWeights) || {};
+    const pw = allW[prio] || {
+      dps: 1.0, surv: 0.0, tough: 0.0, ehp: 0.0, sustain: 0.0, heal: 0.0,
+      wastedPenalty: 0.35, overcapPenalty: prio === 'balanced' ? 0.014 : 0.018,
+      heroDpsBonus: 0.80, roleSurvScale: { dps: 0.0, tank: 0.0, heal: 0.0 },
+    };
+    const roleScales = pw.roleSurvScale || {};
+    let dmg = 0;
+    let s = 0;
+    const healed = role.includes('heal');
+    rs.forEach((r, i) => {
+      const m = r.m || {};
+      dmg += Math.max(0, Number(m.dps || 0));
+      const rl = role[i];
+      if (rl === 'off') return;
+      const rScale = Number(roleScales[rl] ?? (rl === 'tank' ? 1.0 : rl === 'heal' ? 0.8 : 0.5));
+      if (prio === 'balanced' && rScale > 0) {
+        const survFactor = healed && rl === 'dps' ? 0.65 : 1.0;
+        if (pw.surv > 0) s += pw.surv * rScale * survFactor * Math.log(Math.max(1e-6, Number(m.surv || 1)));
+        if (pw.tough > 0) s += pw.tough * rScale * survFactor * Math.log(Math.max(1e-6, Number(m.tough || 1)));
+        if (pw.ehp > 0) s += pw.ehp * rScale * survFactor * Math.log(Math.max(1, Number(m.ehp || 1)));
+        if (pw.sustain > 0) s += pw.sustain * rScale * Math.log(1 + Math.max(0, Number(m.sustain || 0)));
+        if (rl === 'heal' && pw.heal > 0) s += pw.heal * Math.log(1 + Math.max(0, Number(m.heal || 0)));
+      }
+      if (rl === 'dps' && Number(m.wastedPenalty || 0) > 0 && Number(pw.wastedPenalty || 0) > 0) {
+        s -= Number(m.wastedPenalty) * Number(pw.wastedPenalty);
+      }
+    });
+    if (capCtx && Array.isArray(capCtx.affixes) && capCtx.baseCapProfile) {
+      const satEval = evaluateReforgeAffixSaturation(capCtx.affixes, capCtx.baseCapProfile, prio);
+      const ovPen = Number(pw.overcapPenalty ?? (prio === 'balanced' ? 0.014 : 0.018));
+      if (satEval.wastedRatio > 0 && ovPen > 0) {
+        s -= ovPen * satEval.wastedRatio;
+      }
+    }
+    return s + Number(pw.dps ?? 1.0) * Math.log(Math.max(1e-6, dmg));
+  }
+  function reforgeOptions(save, roles, focus = lsGet(LS.focus, 'caca'), priority = getReforgePriority()) {
     const { B, F, tx, lJ } = GAME;
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    const prioTag = reforgePriorityTag(prio);
+    const pw = ((BALANCE_CONFIG && BALANCE_CONFIG.reforgePriorityWeights) || {})[prio] || {};
     const H = save.heroes;
     const role = H.map((h) => roleOf(h, roles));
     const mk = makeEval(save, role, focus);
     const eq = H.map((h) => ({ ...h.equipment }));
     const E = mk(eq);
-    const base = E.score(E.evalAll());
-    const scoreWith = (i, sl, affixes) => {
+    const baseEval = E.evalAll();
+    const base = reforgeTeamScore(baseEval, role, prio);
+    const baseDps = Math.max(1e-6, baseEval.reduce((a, r) => a + ((r.m && r.m.dps) || 0), 0));
+    const heroCaps = H.map((h, i) => detectHeroReforgeCaps(h, baseEval[i] && baseEval[i].st, role[i], prio));
+    const evalWith = (i, sl, affixes) => {
       const old = eq[i][sl];
       eq[i][sl] = { ...old, affixes };
-      const v = E.score(E.evalAll());
+      const rs = E.evalAll();
       eq[i][sl] = old;
-      return v;
+      return rs;
     };
+    const slotCapsMap = new Map();
+    const slotBaseMap = new Map();
+    const getSlotCapProfile = (i, sl) => {
+      const k = `${i}:${sl}`;
+      if (!slotCapsMap.has(k)) {
+        const rsNoAff = evalWith(i, sl, []);
+        slotCapsMap.set(k, detectHeroReforgeCaps(H[i], rsNoAff[i] && rsNoAff[i].st, role[i], prio));
+      }
+      return slotCapsMap.get(k);
+    };
+    const baseFor = (i, sl) => {
+      const k = `${i}:${sl}`;
+      if (slotBaseMap.has(k)) return slotBaseMap.get(k);
+      const it = H[i] && H[i].equipment && H[i].equipment[sl];
+      if (!it) return base;
+      const capProf = getSlotCapProfile(i, sl);
+      const val = reforgeTeamScore(baseEval, role, prio, { heroIdx: i, affixes: it.affixes || [], baseCapProfile: capProf });
+      slotBaseMap.set(k, val);
+      return val;
+    };
+    const scoreWith = (i, sl, affixes) => {
+      const capProf = getSlotCapProfile(i, sl);
+      return reforgeTeamScore(evalWith(i, sl, affixes), role, prio, { heroIdx: i, affixes: affixes || [], baseCapProfile: capProf });
+    };
+    const pendingRef = save && save.smithReforge && save.smithReforge.uid != null ? save.smithReforge : null;
     const out = [];
     H.forEach((h, i) => {
       if (role[i] === 'off') return;
@@ -3420,75 +3691,157 @@
         const d = it && B[it.defId];
         const n = it && (it.affixes || []).length;
         if (!d || !n) continue;
+        const slotCapProfile = getSlotCapProfile(i, sl);
+        const slotBase = baseFor(i, sl);
+        const beforeSat = evaluateReforgeAffixSaturation(it.affixes || [], slotCapProfile, prio);
         const { min, max } = tx(it.defId, it.rarity);
         const prim = d.classId && F[d.classId] ? F[d.classId].primary : null;
         const w = AFX.map((x) => (x === prim ? 3 : 1)), W = w.reduce((a, b) => a + b, 0);
         const roll = () => { let r = Math.random() * W, k = 0; while (r >= w[k]) r -= w[k++]; return AFX[k]; };
         let sum = 0;
+        let sumDpsGain = 0;
+        let bestRoll = null;
         for (let k = 0; k < CFG.reforgeSamples; k++) {
           const aff = Array.from({ length: n }, () => ({ stat: roll(), value: min + Math.floor(Math.random() * (max - min + 1)) }));
-          sum += Math.max(0, scoreWith(i, sl, aff) - base);
+          const rs = evalWith(i, sl, aff);
+          const scDiff = reforgeTeamScore(rs, role, prio, { heroIdx: i, affixes: aff, baseCapProfile: slotCapProfile }) - slotBase;
+          if (scDiff > 0) {
+            sum += scDiff;
+            const dTot = Math.max(1e-6, rs.reduce((a, r) => a + ((r.m && r.m.dps) || 0), 0));
+            const dpsPct = ((dTot - baseDps) / baseDps) * 100;
+            sumDpsGain += dpsPct;
+            if (!bestRoll || scDiff > bestRoll.gain) bestRoll = { affixes: aff, gain: scDiff, dpsPct };
+          }
         }
-        out.push({ i, sl, uid: it.uid, hero: h.name, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), exp: sum / CFG.reforgeSamples, cost: lJ(it), range: [min, max] });
+        const pendingAff = (pendingRef && pendingRef.uid === it.uid && Array.isArray(pendingRef.affixes)) ? pendingRef.affixes : null;
+        const beforeAffixes = (it.affixes || []).map((a) => ({ stat: a.stat, value: a.value }));
+        const targetAffixes = pendingAff || (bestRoll && bestRoll.affixes) || null;
+        const afterSat = evaluateReforgeAffixSaturation(targetAffixes || [], slotCapProfile, prio);
+        let targetNetDpsPct = bestRoll ? bestRoll.dpsPct : 0;
+        if (pendingAff) {
+          const pRs = evalWith(i, sl, pendingAff);
+          const pDps = Math.max(1e-6, pRs.reduce((a, r) => a + ((r.m && r.m.dps) || 0), 0));
+          targetNetDpsPct = ((pDps - baseDps) / baseDps) * 100;
+        }
+        out.push({
+          i, sl, slot: sl, uid: it.uid, hero: h.name,
+          name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'),
+          exp: sum / CFG.reforgeSamples,
+          expDpsRawPct: +(sumDpsGain / CFG.reforgeSamples).toFixed(2),
+          targetNetDpsPct: +targetNetDpsPct.toFixed(2),
+          cost: lJ(it), range: [min, max],
+          priority: prio, priorityTag: prioTag,
+          beforeAffixes, beforeText: formatAffixList(beforeAffixes),
+          targetAffixes, afterText: pendingAff ? formatAffixList(pendingAff) : (bestRoll ? formatAffixList(bestRoll.affixes) : L('melhor roll esperado', 'best expected roll')),
+          isPending: !!pendingAff,
+          capInfo: {
+            saturatedStats: slotCapProfile.saturatedStats,
+            saturation: slotCapProfile.saturation,
+            headroom: slotCapProfile.headroom,
+            beforeWastedPct: Math.round(beforeSat.wastedRatio * 100),
+            afterWastedPct: Math.round(afterSat.wastedRatio * 100),
+            overcappedBefore: beforeSat.overcappedStats,
+            overcappedAfter: afterSat.overcappedStats,
+          },
+        });
       }
     });
     const dg = dustGold(save);
     const perPct = Math.max(CFG.reforgeGoldPerPct, reforgeSpare(save) / CFG.reforgeGoldShare);
-    const dpsW = Number((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.reforgeDpsWeight) ?? 0.80);
+    const dpsW = Number(pw.heroDpsBonus ?? ((BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.reforgeDpsWeight) ?? 0.80));
     for (const o of out) {
       o.price = o.cost.gold + o.cost.dust * dg;
       o.need = Math.max(CFG.reforgeMinExp, o.price / (perPct * 100));
-      o.expDpsPct = +((Math.exp(o.exp) - 1) * 100).toFixed(2);
+      o.expDpsPct = Number.isFinite(o.expDpsRawPct) && o.expDpsRawPct !== 0
+        ? o.expDpsRawPct
+        : +((Math.exp(o.exp) - 1) * 100).toFixed(2);
     }
-    // the best DPS-weighted gain per price first, a tie going to the DPS
+    LAST_REFORGE_CAP_REPORT = {
+      at: new Date().toISOString(),
+      priority: prio,
+      priorityTag: prioTag,
+      overcapPenalty: Number(pw.overcapPenalty ?? (prio === 'balanced' ? 0.014 : 0.018)),
+      heroes: heroCaps,
+    };
+    // the best priority-weighted gain per price first, a tie going to the DPS
     return {
-      base, scoreWith, eq,
+      base, baseFor, scoreWith, eq, priority: prio, priorityTag: prioTag, heroCaps,
       opts: benefitOrder(out, (o) => (o.exp * (isDps(H[o.i], roles) ? (1 + dpsW) : 1)) / Math.max(1, o.price), (o) => isDps(H[o.i], roles)),
     };
+  }
+  function getReforgeCapsDebug(save, roles, focus = lsGet(LS.focus, 'caca'), priority = getReforgePriority()) {
+    const sv = save || liveSave();
+    if (!sv || !GAME || !GAME.X5) return LAST_REFORGE_CAP_REPORT;
+    const rl = roles || loadRoles();
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    const H = sv.heroes || [];
+    const role = H.map((h) => roleOf(h, rl));
+    const pw = ((BALANCE_CONFIG && BALANCE_CONFIG.reforgePriorityWeights) || {})[prio] || {};
+    const heroes = H.map((h, i) => {
+      let st = null;
+      try { st = GAME.X5(sv, h); } catch (_) { st = null; }
+      return detectHeroReforgeCaps(h, st, role[i], prio);
+    });
+    LAST_REFORGE_CAP_REPORT = {
+      at: new Date().toISOString(),
+      priority: prio,
+      priorityTag: reforgePriorityTag(prio),
+      overcapPenalty: Number(pw.overcapPenalty ?? (prio === 'balanced' ? 0.014 : 0.018)),
+      heroes,
+    };
+    return LAST_REFORGE_CAP_REPORT;
   }
   // Dust in gold: what it buys elsewhere (ore at the shop's 60 gold for 40 Dust), dearer when little is left
   const dustGold = (save) => (60 / 40) * Math.max(1, CFG.dustComfort / Math.max(1, (save.materials || {}).po_de_forja || 0));
   // gold the reforge may use: never the forge reserve, nor the gold the gear target's elevations still need
   const reforgeSpare = (save) => { let el = 0; try { el = (gearTarget(save) || {}).gold || 0; } catch (_) { /* no target */ } return Math.max(0, (save.gold || 0) - CFG.forgeReserve - el); };
   const reforgeBudget = (save) => ({ dust: (save.materials.po_de_forja || 0) - CFG.reforgeDustReserve, gold: reforgeSpare(save) });
-  const reforgeNext = (save, focus = lsGet(LS.focus, 'caca')) => {
+  const reforgeNext = (save, focus = lsGet(LS.focus, 'caca'), priority = getReforgePriority()) => {
     const b = reforgeBudget(save);
     // an attempt must pay for itself: expected gain worth at least what the forge gets for the same gold elsewhere
-    return reforgeOptions(save, loadRoles(), focus).opts.find((o) => o.exp >= o.need && o.cost.dust <= b.dust && o.cost.gold <= b.gold) || null;
+    return reforgeOptions(save, loadRoles(), focus, priority).opts.find((o) => o.exp >= o.need && o.cost.dust <= b.dust && o.cost.gold <= b.gold) || null;
   };
 
   /** Runs up to CFG.reforgeMaxPerRun reforges, always on the item with the best expected gain per Dust. */
-  async function runReforge(status, focus = lsGet(LS.focus, 'caca')) {
+  async function runReforge(status, focus = lsGet(LS.focus, 'caca'), priority = getReforgePriority()) {
     const S = store();
-    if (status !== setStatus && !townDue()) return { tries: 0, took: 0, gain: 0, dust: 0, gold: 0, errs: [], later: true };
+    const prio = REFORGE_PRIO_MODES.includes(priority) ? priority : getReforgePriority();
+    if (status !== setStatus && !townDue()) return { tries: 0, took: 0, gain: 0, dust: 0, gold: 0, errs: [], later: true, priority: prio, priorityTag: reforgePriorityTag(prio), swaps: [] };
     const send = async (cmd) => {
       let r;
       await clickPause();
       for (let k = 0; k < 4; k++) { r = await gameSend(cmd); if (!(r && r.error && /conex/i.test(r.error))) break; await sleep(1500); }
       return r;
     };
-    const res = { tries: 0, took: 0, gain: 0, dust: 0, gold: 0, errs: [] };
+    const res = { tries: 0, took: 0, gain: 0, dust: 0, gold: 0, errs: [], priority: prio, priorityTag: reforgePriorityTag(prio), swaps: [] };
     const choose = async () => { // settles the pending reforge: keeps the new roll only if the team improves
       const save = liveSave(), p = save.smithReforge;
       const i = save.heroes.findIndex((h) => SLOTS.some((sl) => h.equipment[sl] && h.equipment[sl].uid === p.uid));
       if (i < 0) return false; // reforge of a bag item you started: leaves the choice to you
       const sl = SLOTS.find((x) => save.heroes[i].equipment[x] && save.heroes[i].equipment[x].uid === p.uid);
-      const ro = reforgeOptions(save, loadRoles(), focus);
-      const g = ro.scoreWith(i, sl, p.affixes) - ro.base;
+      const oldIt = save.heroes[i].equipment[sl];
+      const oldText = formatAffixList(oldIt && oldIt.affixes);
+      const newText = formatAffixList(p.affixes);
+      const ro = reforgeOptions(save, loadRoles(), focus, prio);
+      const g = ro.scoreWith(i, sl, p.affixes) - (typeof ro.baseFor === 'function' ? ro.baseFor(i, sl) : ro.base);
       const keepOld = !(g > 1e-6);
       const r = await send({ type: 'reforgeChoose', keepOld });
       if (r && r.error) { res.errs.push(r.error); return false; }
       for (let t = 0; t < 30 && liveSave().smithReforge; t++) await sleep(80);
-      if (!keepOld) { res.took++; res.gain += g; }
+      if (!keepOld) {
+        res.took++;
+        res.gain += g;
+        res.swaps.push(`${stripTags(itemName(oldIt))}: ${oldText} → ${newText}`);
+      }
       return true;
     };
     if (!(await ensureCamp())) throw new Error("couldn't open the Camp");
     if (liveSave().smithReforge && !(await choose())) return res;
     for (let k = 0; k < CFG.reforgeMaxPerRun; k++) {
       if (!S.getState().atCamp && !(await ensureCamp())) { res.errs.push('left the Camp'); break; }
-      const o = reforgeNext(liveSave(), focus);
+      const o = reforgeNext(liveSave(), focus, prio);
       if (!o) break;
-      status(`Reforging ${o.hero}'s ${o.name}… (${k + 1})`);
+      status(`Reforging ${o.priorityTag} ${o.hero}'s ${o.name}… (${k + 1})`);
       const r = await send({ type: 'reforge', uid: o.uid });
       if (r && r.error) { res.errs.push(`reforge ${o.name}: ${r.error}`); break; }
       for (let t = 0; t < 30 && !liveSave().smithReforge; t++) await sleep(80);
@@ -3498,8 +3851,9 @@
     }
     return res;
   }
-  const reforgeMsg = (r) => `Reforge: ${r.tries} attempt(s), kept ${r.took} new roll(s)`
+  const reforgeMsg = (r) => `Reforge ${r.priorityTag || reforgePriorityTag(r.priority)}: ${r.tries} attempt(s), kept ${r.took} new roll(s)`
     + (r.took ? ` (${formatDpsDelta((Math.exp(r.gain) - 1) * 100)})` : '') + ` · ${r.dust} Dust · ${r.gold.toLocaleString('en-US')} gold`
+    + (r.swaps && r.swaps.length ? ` · ${r.swaps.slice(0, 2).join('; ')}` : '')
     + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
 
   // --------------------------------------------------------- transfer
@@ -4601,9 +4955,9 @@
   #sfo .log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--sf-muted)}
   #sfo .up{color:var(--sf-good)}#sfo .down{color:var(--sf-bad)}#sfo .muted{color:var(--sf-muted)}
   #sfo table{width:100%;border-collapse:collapse}
-  /* status line: dark/gold toast without dry truncation */
-  #sfo .st{display:flex;align-items:center;gap:8px;flex:none;padding:7px 10px;font-weight:800;font-size:12px;line-height:1.35;color:var(--sf-text);
-    background:#1D1A28;border:1px solid #2E2A40;border-radius:6px;box-shadow:0 2px 10px #0006}
+  /* status line (footer): readable last-action quick log complement */
+  #sfo .st{display:flex;align-items:center;gap:8px;flex:none;padding:6px 10px;font-weight:700;font-size:12px;line-height:1.4;color:#E6E1F2;
+    background:#171420;border:1px solid #35304A;border-radius:6px;box-shadow:0 2px 8px #0005}
   #sfo .st:empty{display:none}
   /* sub-views inside a tab: a compact segmented control */
   #sfo .seg{display:flex;border:1px solid var(--sf-line);border-radius:6px;overflow:hidden;background:#14121C}
@@ -4683,7 +5037,35 @@
   #sfo .sfo-cprev{margin-top:8px;padding:7px 9px;border:1px solid color-mix(in srgb,var(--sf-accent) 45%,transparent);background:#00000033;border-radius:6px;font-size:11.5px;line-height:1.35}
   #sfo .sfo-cprev .sfo-scroll{max-height:170px;overflow-y:auto;margin-top:5px;border-top:1px solid #ffffff12;padding-top:4px}
   #sfo .sfo-guide{display:flex;flex-direction:column;gap:3px;margin-top:6px;padding:6px 8px;border:1px solid #ffffff12;background:#00000028;border-radius:6px;font-size:11px;line-height:1.35;color:var(--sf-muted)}
-  #sfo .sfo-guide b{color:var(--sf-text)}`;
+  #sfo .sfo-guide b{color:var(--sf-text)}
+  /* prominent optimization feedback & progress banner + button spinners */
+  @keyframes sfoSpin{to{transform:rotate(360deg)}}
+  @keyframes sfoIndet{0%{transform:translateX(-100%)}100%{transform:translateX(260%)}}
+  @keyframes sfoApvFlash{0%,100%{box-shadow:inset 0 0 0 1px #F5B73B22}40%{box-shadow:0 0 0 2px #F5B73BCC,0 0 18px #F5B73B55}}
+  #sfo .sfo-spin{display:inline-block;width:13px;height:13px;flex:none;border-radius:50%;border:2px solid #F5B73B40;border-top-color:var(--sf-accent2,#F5B73B);animation:sfoSpin .75s linear infinite}
+  #sfo .sfo-btn-spin{display:inline-block;width:12px;height:12px;flex:none;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;opacity:.9;animation:sfoSpin .75s linear infinite;vertical-align:-2px;margin-right:4px}
+  #sfo #sfo-fb-slot:empty{display:none}
+  #sfo .sfo-fb{display:flex;flex-direction:column;gap:5px;padding:9px 11px;border-radius:8px;border:1px solid #F5B73B66;background:#211C2E;box-shadow:0 4px 14px #0006;flex:none}
+  #sfo .sfo-fb.running{border-color:#F5B73BAA;background:linear-gradient(180deg,#2A2218 0%,#1E1928 100%)}
+  #sfo .sfo-fb.success{border-color:#34C77B88;background:linear-gradient(180deg,#162822 0%,#1A1926 100%)}
+  #sfo .sfo-fb.warn{border-color:#E5A43B88;background:linear-gradient(180deg,#2A2316 0%,#1B1826 100%)}
+  #sfo .sfo-fb.error{border-color:#E0526099;background:linear-gradient(180deg,#2D181E 0%,#1B1826 100%)}
+  #sfo .sfo-fb-hd{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  #sfo .sfo-fb-ico{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;font-size:12px;font-weight:900;border-radius:50%}
+  #sfo .sfo-fb.success .sfo-fb-ico{color:var(--sf-good,#34C77B);background:#34C77B22}
+  #sfo .sfo-fb.warn .sfo-fb-ico{color:var(--sf-warn,#E5A43B);background:#E5A43B22}
+  #sfo .sfo-fb.error .sfo-fb-ico{color:var(--sf-bad,#E05260);background:#E0526022}
+  #sfo .sfo-fb-title{font-size:12.5px;font-weight:900;color:var(--sf-text,#F2F0F7);letter-spacing:.15px}
+  #sfo .sfo-fb-cnt{font-size:10.5px;font-weight:800;padding:1px 6px;border-radius:999px;background:#ffffff14;border:1px solid #ffffff20;color:var(--sf-accent2,#F5B73B);font-variant-numeric:tabular-nums}
+  #sfo .sfo-fb-acts{display:flex;align-items:center;gap:5px;margin-left:auto}
+  #sfo .sfo-fb-x{background:none;border:0;color:var(--sf-muted);font-size:13px;line-height:1;padding:2px 5px;border-radius:4px;cursor:pointer}
+  #sfo .sfo-fb-x:hover{color:var(--sf-text);background:#ffffff14}
+  #sfo .sfo-fb-step{font-size:12.5px;line-height:1.4;color:#EFEBF8;word-break:break-word}
+  #sfo .sfo-fb-det{font-size:11.5px;line-height:1.35;color:var(--sf-muted);word-break:break-word}
+  #sfo .sfo-fb-bar{position:relative;height:4px;border-radius:999px;background:#ffffff14;overflow:hidden;margin-top:2px}
+  #sfo .sfo-fb-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#D99A2B,#FFD27D);transition:width .25s ease}
+  #sfo .sfo-fb-fill.indet{width:38%;animation:sfoIndet 1.2s ease-in-out infinite}
+  #sfo .card.apv.sfo-apv-flash{animation:sfoApvFlash 1.4s ease}`;
   const style = document.createElement('style');
   // hidden until you're signed in and the game has loaded your save (sign-in screen, loading screen: nothing shows)
   style.textContent = css + '\nhtml:not(.sfo-in) #sfo-btn,html:not(.sfo-in) #sfo-rbtn,html:not(.sfo-in) #sfo-tac,html:not(.sfo-in) #sfo,html:not(.sfo-in) #sfo-note{display:none!important}';
@@ -4966,7 +5348,144 @@
   setInterval(paintStat, 15000);
   // while something runs, the line updates every second (the time left, the time spent); idle, every 15 s
   setInterval(() => { if (NOW.text && Date.now() - NOW.at < 10 * 60 * 1000 && (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING))) paintStat(); }, 1000);  
-  const formatShortStatus = (txt, maxLen = 84) => {
+  const UI_FEEDBACK = {
+    active: false,
+    state: 'idle', // 'idle' | 'running' | 'success' | 'warn' | 'error'
+    title: '',
+    step: '',
+    detail: '',
+    current: 0,
+    total: 0,
+    queuedAdded: 0,
+    at: 0,
+    dismissed: false,
+    _syncing: false,
+  };
+  const renderUiFeedbackHtml = () => {
+    if (!UI_FEEDBACK.active || UI_FEEDBACK.dismissed) return '';
+    const st = UI_FEEDBACK.state || 'running';
+    const isRun = st === 'running';
+    const icoHtml = isRun
+      ? '<span class="sfo-spin" aria-hidden="true"></span>'
+      : `<span class="sfo-fb-ico" aria-hidden="true">${st === 'success' ? '✓' : st === 'error' ? '✕' : '⚠'}</span>`;
+    const cntHtml = UI_FEEDBACK.total > 0
+      ? `<span class="sfo-fb-cnt">${UI_FEEDBACK.current}/${UI_FEEDBACK.total}</span>`
+      : '';
+    const showQueueBtn = !isRun && UI_FEEDBACK.queuedAdded > 0 && APPROVAL_QUEUE.length > 0;
+    const actsHtml = `<div class="sfo-fb-acts">`
+      + (showQueueBtn ? `<button type="button" class="b sm pri" data-act="fb-queue">${L(`Ver fila (${APPROVAL_QUEUE.length})`, `View queue (${APPROVAL_QUEUE.length})`)}</button>` : '')
+      + (!isRun ? `<button type="button" class="sfo-fb-x" data-act="fb-dismiss" aria-label="${L('Fechar', 'Dismiss')}" title="${L('Fechar aviso', 'Dismiss notice')}">✕</button>` : '')
+      + `</div>`;
+    let barHtml = '';
+    if (isRun) {
+      if (UI_FEEDBACK.total > 0 && UI_FEEDBACK.current > 0) {
+        const pctW = Math.max(5, Math.min(100, Math.round((UI_FEEDBACK.current / UI_FEEDBACK.total) * 100)));
+        barHtml = `<div class="sfo-fb-bar"><div class="sfo-fb-fill" style="width:${pctW}%"></div></div>`;
+      } else {
+        barHtml = `<div class="sfo-fb-bar"><div class="sfo-fb-fill indet"></div></div>`;
+      }
+    }
+    return `<div class="sfo-fb ${esc(st)}" role="status" aria-live="polite">`
+      + `<div class="sfo-fb-hd">${icoHtml}<span class="sfo-fb-title">${esc(UI_FEEDBACK.title)}</span>${cntHtml}${actsHtml}</div>`
+      + (UI_FEEDBACK.step ? `<div class="sfo-fb-step">${esc(UI_FEEDBACK.step)}</div>` : '')
+      + (UI_FEEDBACK.detail ? `<div class="sfo-fb-det">${esc(UI_FEEDBACK.detail)}</div>` : '')
+      + barHtml
+      + `</div>`;
+  };
+  const focusApprovalQueue = () => {
+    if (!box) return;
+    if (!box.querySelector('.card.apv') && APPROVAL_QUEUE.length > 0) {
+      lsSet('sfOtim.tab', 'home');
+      render();
+    }
+    const card = box.querySelector('.card.apv');
+    if (card) {
+      try { card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) { /* ignore */ }
+      card.classList.remove('sfo-apv-flash');
+      void card.offsetWidth;
+      card.classList.add('sfo-apv-flash');
+      setTimeout(() => { try { card.classList.remove('sfo-apv-flash'); } catch (_) { /* ignore */ } }, 1450);
+    }
+  };
+  const dismissUiFeedback = () => {
+    UI_FEEDBACK.dismissed = true;
+    UI_FEEDBACK.active = false;
+    syncUiFeedbackDom();
+  };
+  const bindUiFeedbackEvents = (root) => {
+    if (!root || !root.querySelector) return;
+    const qBtn = root.querySelector('[data-act="fb-queue"]');
+    if (qBtn) qBtn.onclick = focusApprovalQueue;
+    const dBtn = root.querySelector('[data-act="fb-dismiss"]');
+    if (dBtn) dBtn.onclick = dismissUiFeedback;
+  };
+  const syncUiFeedbackDom = () => {
+    if (!box) return;
+    const slot = box.querySelector('#sfo-fb-slot');
+    if (!slot) return;
+    slot.innerHTML = renderUiFeedbackHtml();
+    bindUiFeedbackEvents(slot);
+  };
+  const beginUiFeedback = (title, opts) => {
+    const o = opts || {};
+    UI_FEEDBACK.active = true;
+    UI_FEEDBACK.dismissed = false;
+    UI_FEEDBACK.state = 'running';
+    UI_FEEDBACK.title = String(title || L('Otimizando…', 'Optimizing…'));
+    UI_FEEDBACK.step = o.step ? String(o.step) : '';
+    UI_FEEDBACK.detail = o.detail ? String(o.detail) : '';
+    UI_FEEDBACK.current = Number.isFinite(Number(o.current)) ? Math.max(0, Math.floor(Number(o.current))) : 0;
+    UI_FEEDBACK.total = Number.isFinite(Number(o.total)) ? Math.max(0, Math.floor(Number(o.total))) : 0;
+    UI_FEEDBACK.queuedAdded = 0;
+    UI_FEEDBACK.at = Date.now();
+    syncUiFeedbackDom();
+    UI_FEEDBACK._syncing = true;
+    try { setStatus(UI_FEEDBACK.step || UI_FEEDBACK.title); } finally { UI_FEEDBACK._syncing = false; }
+  };
+  const updateUiFeedback = (step, opts) => {
+    const o = opts || {};
+    if (!UI_FEEDBACK.active) {
+      beginUiFeedback(o.title || L('Otimizando…', 'Optimizing…'), { step, detail: o.detail, current: o.current, total: o.total });
+      return;
+    }
+    UI_FEEDBACK.dismissed = false;
+    if (o.title != null) UI_FEEDBACK.title = String(o.title);
+    if (step != null) UI_FEEDBACK.step = String(step);
+    if (o.detail !== undefined) UI_FEEDBACK.detail = o.detail ? String(o.detail) : '';
+    if (o.current !== undefined) UI_FEEDBACK.current = Number.isFinite(Number(o.current)) ? Math.max(0, Math.floor(Number(o.current))) : 0;
+    if (o.total !== undefined) UI_FEEDBACK.total = Number.isFinite(Number(o.total)) ? Math.max(0, Math.floor(Number(o.total))) : 0;
+    UI_FEEDBACK.at = Date.now();
+    syncUiFeedbackDom();
+    if (step) {
+      UI_FEEDBACK._syncing = true;
+      try { setStatus(String(step)); } finally { UI_FEEDBACK._syncing = false; }
+    }
+  };
+  const finishUiFeedback = (state, summary, opts) => {
+    const o = opts || {};
+    const st = (state === 'success' || state === 'warn' || state === 'error') ? state : 'success';
+    const defTitle = st === 'error'
+      ? L('Erro', 'Error')
+      : st === 'warn'
+        ? L('Sem alterações', 'No changes')
+        : L('Concluído', 'Done');
+    UI_FEEDBACK.active = true;
+    UI_FEEDBACK.dismissed = false;
+    UI_FEEDBACK.state = st;
+    UI_FEEDBACK.title = String(o.title || defTitle);
+    UI_FEEDBACK.step = String(summary || '');
+    UI_FEEDBACK.detail = o.detail ? String(o.detail) : '';
+    if (o.current !== undefined) UI_FEEDBACK.current = Number.isFinite(Number(o.current)) ? Math.max(0, Math.floor(Number(o.current))) : UI_FEEDBACK.current;
+    if (o.total !== undefined) UI_FEEDBACK.total = Number.isFinite(Number(o.total)) ? Math.max(0, Math.floor(Number(o.total))) : UI_FEEDBACK.total;
+    UI_FEEDBACK.queuedAdded = Number.isFinite(Number(o.queuedAdded)) ? Math.max(0, Math.floor(Number(o.queuedAdded))) : 0;
+    UI_FEEDBACK.at = Date.now();
+    syncUiFeedbackDom();
+    if (summary) {
+      UI_FEEDBACK._syncing = true;
+      try { setStatus(String(summary)); } finally { UI_FEEDBACK._syncing = false; }
+    }
+  };
+  const formatShortStatus = (txt, maxLen = 110) => {
     const s = String(txt || '').replace(/\s+/g, ' ').trim();
     if (s.length <= maxLen) return s;
     const slice = s.slice(0, maxLen);
@@ -4977,11 +5496,15 @@
     const el = box.querySelector('.st');
     const fullTxt = d ? t + ' · ' + d : String(t || '');
     if (el) {
-      const shortTxt = formatShortStatus(fullTxt, 84);
+      const shortTxt = formatShortStatus(fullTxt, 110);
       el.dataset.full = fullTxt;
       el.dataset.short = shortTxt;
       el.textContent = el.classList.contains('full') ? fullTxt : shortTxt;
-      el.title = fullTxt + '\n' + L('Clique para expandir/recolher', 'Click to expand/collapse');
+      el.title = fullTxt + '\n' + L('Última ação · clique para expandir/recolher', 'Last action · click to expand/collapse');
+    }
+    if (UI_FEEDBACK.active && UI_FEEDBACK.state === 'running' && !UI_FEEDBACK._syncing && fullTxt) {
+      UI_FEEDBACK.step = fullTxt;
+      syncUiFeedbackDom();
     }
     doing(t, f, d);
   };
@@ -5209,6 +5732,7 @@
     if (TABS.length > 1) {
       html += `<div class="tabs" role="tablist">${TABS.map(([id, icon, label, tip]) => `<button role="tab" aria-selected="${tab === id}" data-tab="${id}" class="${tab === id ? 'on' : ''}" title="${esc(tip || label)}">${ic(icon)}${label}</button>`).join('')}</div>`;
     }
+    html += `<div id="sfo-fb-slot">${renderUiFeedbackHtml()}</div>`;
     const pane = (id, body) => (tab === id ? `<div class="pane" role="tabpanel" data-pane="${id}">${body}</div>` : '');
 
     // Shared localized cards across real tabs
@@ -5242,12 +5766,12 @@
             + visibleQ.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
               + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `${L('Custo', 'Cost')}: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
               + (q.details && q.details.length ? `<div class="d">${q.details.map(esc).join('<br>')}</div>` : '')
-              + `</div><button class="b sm" data-apv-one="${esc(q.id)}"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar', 'Run')}</button></div>`).join('')
+              + `</div><button class="b sm" data-apv-one="${esc(q.id)}"${(assistOn || APPROVAL_RUNNING || BUSY) ? ` disabled title="${assistOn ? L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute') : L('Aguarde a execução atual terminar', 'Wait for the current run to finish')}"` : ''}>${L('Executar', 'Run')}</button></div>`).join('')
             + `</div>`
           : `<div class="muted small" style="padding:4px 0">${L('Nenhuma ação pendente neste filtro.', 'No pending actions in this filter.')}</div>`)
-        + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Aprovar e Executar', 'Approve & Run')}</button>`
-        + `<button class="b sm" data-act="apv-sel"${assistOn ? ` disabled title="${L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute')}"` : ''}>${L('Executar só o selecionado', 'Run selected only')}</button>`
-        + `<button class="b sm" data-act="apv-cancel">${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>`;
+        + `<div class="acts" style="margin-top:8px"><button class="b pri sm" data-act="apv-all"${(assistOn || APPROVAL_RUNNING || BUSY) ? ` disabled title="${assistOn ? L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute') : L('Aguarde a execução atual terminar', 'Wait for the current run to finish')}"` : ''}>${APPROVAL_RUNNING ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : L('Aprovar e Executar', 'Approve & Run')}</button>`
+        + `<button class="b sm" data-act="apv-sel"${(assistOn || APPROVAL_RUNNING || BUSY) ? ` disabled title="${assistOn ? L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute') : L('Aguarde a execução atual terminar', 'Wait for the current run to finish')}"` : ''}>${L('Executar só o selecionado', 'Run selected only')}</button>`
+        + `<button class="b sm" data-act="apv-cancel"${APPROVAL_RUNNING ? ' disabled' : ''}>${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>`;
     });
 
     // ---- Home: 1 main CTA + status + presets + approval queue
@@ -5259,16 +5783,22 @@
       const offN = SET.filter((r) => !r[5] && !setOn(r[0])).length;
       const curPreset = lsGet(PRESET_KEY, ''), pObj = PRESETS[curPreset];
       const homeMode = getHomeImproveMode();
+      const rfPrio = getReforgePriority();
       const heroCtaCard = safeSection(L('Ação principal', 'Main action'), () => `<div class="card"><div class="ch"><b>${L('Ação principal', 'Main action')}</b><span>[${esc(LOCAL_PROFILE())}]</span></div>`
         + `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">`
         + `<span class="sfo-badge good">${L('Modo', 'Mode')}: ${esc(modeDisplayLabel(homeMode))}</span>`
+        + `<span class="sfo-badge good">${L('Reforja', 'Reforge')}: ${esc(reforgePriorityTag(rfPrio))}</span>`
         + `<span class="sfo-badge ${assistOn ? 'warn' : 'good'}">${L('Assistente', 'Assistant')}: ${assistOn ? 'ON' : 'OFF'}</span>`
         + `<span class="sfo-badge ${APPROVAL_QUEUE.length ? 'warn' : 'good'}">${L('Fila de Aprovação', 'Approval Queue')}: ${APPROVAL_QUEUE.length}</span>`
         + `<span class="sfo-badge ${legLockOn ? 'good' : 'bad'}">${L('Trava Lendário+', 'Legendary+ Guard')}: ${legLockOn ? 'ON' : 'OFF'}</span>`
         + `</div>`
-        + `<div class="seg" style="margin-bottom:6px">${[['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]].map(([id, lbl]) => `<button data-homem="${id}" class="${homeMode === id ? 'on' : ''}" aria-pressed="${homeMode === id}">${lbl}</button>`).join('')}</div>`
-        + `<div class="acts"><button class="b pri" data-act="improve-team"${IMPROVE_TEAM_BUSY ? ' disabled' : ''}>${ic('hammer')}${IMPROVE_TEAM_BUSY ? L('Planejando…', 'Planning…') : L('Melhorar o time', 'Improve Team')}</button>`
-        + `<button class="b sm" data-act="preview">${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}</button></div>`
+        + `<div class="seg" style="margin-bottom:5px">${[['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]].map(([id, lbl]) => `<button data-homem="${id}" class="${homeMode === id ? 'on' : ''}" aria-pressed="${homeMode === id}">${lbl}</button>`).join('')}</div>`
+        + `<div class="seg" style="margin-bottom:6px">`
+        + `<button type="button" data-rfprio="dps" class="${rfPrio === 'dps' ? 'on' : ''}" aria-pressed="${rfPrio === 'dps'}" title="${esc(reforgePriorityDesc('dps'))}">${L('Reforja: DPS Puro', 'Reforge: Pure DPS')}</button>`
+        + `<button type="button" data-rfprio="balanced" class="${rfPrio === 'balanced' ? 'on' : ''}" aria-pressed="${rfPrio === 'balanced'}" title="${esc(reforgePriorityDesc('balanced'))}">${L('Reforja: DPS + Sobrev.', 'Reforge: DPS + Surv.')}</button>`
+        + `</div>`
+        + `<div class="acts"><button class="b pri" data-act="improve-team"${(IMPROVE_TEAM_BUSY || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${IMPROVE_TEAM_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Otimizando…', 'Optimizing…')}` : `${ic('hammer')}${L('Melhorar o time', 'Improve Team')}`}</button>`
+        + `<button class="b sm" data-act="preview"${(PREVIEW_BUSY || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${PREVIEW_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Analisando…', 'Analyzing…')}` : `${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}`}</button></div>`
         + `<div class="muted small" style="margin-top:5px">${L(`Atua somente no trio ativo em ${modeDisplayLabel(homeMode)} (gear livre, skills e pontos livres) e envia automaticamente a fila detalhada do Ferreiro (Refino, ★, Transferir, Elevar e Reforja) para aprovação.`, `Applies to the active trio in ${modeDisplayLabel(homeMode)} (free gear, skills and free points) and automatically queues the detailed Blacksmith plan (Refine, ★, Transfer, Elevate and Reforge) for approval.`)}</div></div>`);
       const presetCard = safeSection(L('Presets de objetivo', 'Goal presets'), () => `<div class="card"><div class="ch"><b>${L('Presets de objetivo', 'Goal presets')}</b><span>${pObj ? esc(pObj.label) : L('Personalizado', 'Custom')}</span></div>`
         + `<div class="seg">${['rush', 'farm', 'boss'].map((id) => `<button data-preset="${id}" class="${curPreset === id ? 'on' : ''}" aria-pressed="${curPreset === id}">${esc(PRESETS[id].label)}</button>`).join('')}</div>`
@@ -5393,7 +5923,7 @@
       };
       const recCard = `<div class="card"><div class="ch"><b>${L('Times & Skills Recomendados', 'Recommended Teams & Skills')}</b><span>${TEAM_RECS ? ago(TEAM_RECS.at) : L('sob demanda', 'on demand')}</span></div>`
         + `<div class="seg" style="margin-bottom:6px">${recTabs.map(([id, lbl]) => `<button data-recm="${id}" class="${REC_MODE === id ? 'on' : ''}" aria-pressed="${REC_MODE === id}">${lbl}</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="recs"${REC_BUSY ? ' disabled' : ''}>${ic('sparkles')}${REC_BUSY ? L('Calculando…', 'Computing…') : L('Calcular Times & Skills', 'Compute Teams & Skills')}</button></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="recs"${(REC_BUSY || BUSY) ? ' disabled' : ''}>${REC_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Calculando…', 'Computing…')}` : `${ic('sparkles')}${L('Calcular Times & Skills', 'Compute Teams & Skills')}`}</button></div>`
         + cmpHtml
         + (recList.length
           ? recList.map((t, i) => `<div class="apv-item"><div class="m"><div><b>#${i + 1} ${esc((t.names || []).join(', '))}</b>${t.cur ? ` <span class="apv-tag">(${L('ATUAL', 'CURRENT')})</span>` : ''}${!t.cur && t.diffPct ? ` <span class="${t.diffVal >= 0 ? 'up' : 'down'}">${esc(t.diffPct)} ${L('DPS líq.', 'net DPS')}</span>` : ''}</div>`
@@ -5458,7 +5988,7 @@
         + `<label class="sw"><div><b>${L('Auto: Incursão (Raids)', 'Auto: Incursion (Raids)')}</b><span>${L('Prioridade #3 · farm contínuo na maior dificuldade disponível sem exigir ticket.', 'Priority #3 · continuous farm on the highest available difficulty without requiring tickets.')}</span></div><input type="checkbox" class="tg" data-dg-auto="autoIncursao"${dgCfg.autoIncursao ? ' checked' : ''}></label>`
         + `</div>`
         + `<div class="acts">`
-        + `<button class="b pri sm" data-act="dg-run-sel"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('play')}${DUNGEONS_STATE.busy ? L('Executando…', 'Running…') : (assistOn || dgApvOn ? L('Executar selecionados (fila)', 'Run selected (queue)') : L('Executar selecionados agora', 'Run selected now'))}</button>`
+        + `<button class="b pri sm" data-act="dg-run-sel"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('play')}${assistOn || dgApvOn ? L('Executar selecionados (fila)', 'Run selected (queue)') : L('Executar selecionados agora', 'Run selected now')}`}</button>`
         + `<button class="b sm" data-act="dg-sim-all"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('refresh')}${L('Atualizar simulações', 'Refresh simulations')}</button>`
         + `</div>`
         + (DUNGEONS_STATE.lastBlockReason ? `<div class="muted small" style="margin-top:5px">⚠ ${L('Último bloqueio/pausa:', 'Last block/pause:')} <b>${esc(DUNGEONS_STATE.lastBlockReason)}</b></div>` : '')
@@ -5473,7 +6003,7 @@
         + (dp ? `<div class="sfo-cmp" style="margin-bottom:6px"><div><span class="sfo-badge ${wipeCls}">${esc(dp.safe ? L('Liberado', 'Ready') : L('Bloqueado', 'Blocked'))}</span> <b>${esc(dp.label)}</b></div><div class="d">${esc(dp.summary)}</div>${dp.fallbackApplied && dp.fallbackNote ? `<div class="d" style="color:#ffd27d">↪ ${esc(dp.fallbackNote)}</div>` : ''}${dp.wipeWarning ? `<div class="d" style="color:#ff9b9b">⚠ ${esc(dp.wipeWarning)}</div>` : ''}</div>` : `<div class="muted small" style="margin-bottom:6px">${L('Escolha o objetivo e a dificuldade, depois clique em Simular para checar risco de wipe e entradas.', 'Pick goal and difficulty, then click Simulate to check wipe risk and entries.')}</div>`)
         + `<div class="acts">`
         + `<button class="b sm" data-act="dg-sim-masm"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('sparkles')}${L('Simular', 'Simulate')}</button>`
-        + `<button class="b pri sm" data-act="ops-dungeon"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('map')}${dgApvOn || assistOn ? L('Masmorra (fila)', 'Dungeon (queue)') : L('Executar Masmorra agora', 'Run Dungeon now')}</button>`
+        + `<button class="b pri sm" data-act="ops-dungeon"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('map')}${dgApvOn || assistOn ? L('Masmorra (fila)', 'Dungeon (queue)') : L('Executar Masmorra agora', 'Run Dungeon now')}`}</button>`
         + `</div></div>`);
 
       const expSlotsTotal = (() => { try { return (GAME && GAME.expSlots) ? GAME.expSlots(save) : 0; } catch (_) { return 0; } })();
@@ -5486,7 +6016,7 @@
         + `<div class="muted small" style="margin-bottom:6px">${L('Prioriza heróis livres do <b>Roster</b> para não desmontar o trio ativo da Party.', 'Prioritizes free <b>Roster</b> heroes so the active Party trio stays intact.')}</div>`
         + `<div class="seg" style="margin-bottom:5px">${fTabs.map(([id, lbl]) => `<button data-expf2="${id}" class="${EXP_SIM_FOCUS === id ? 'on' : ''}" aria-pressed="${EXP_SIM_FOCUS === id}">${lbl}</button>`).join('')}</div>`
         + `<div class="seg" style="margin-bottom:6px">${hTabs.map((h) => `<button data-exph2="${h}" class="${EXP_SIM_HOURS === h ? 'on' : ''}" aria-pressed="${EXP_SIM_HOURS === h}">${h}h</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="exp-sim"${EXP_BUSY ? ' disabled' : ''}>${ic('sparkles')}${EXP_BUSY ? L('Simulando…', 'Simulating…') : L('Simular Expedições', 'Simulate Expeditions')}</button></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="exp-sim"${EXP_BUSY ? ' disabled' : ''}>${EXP_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Expedições', 'Simulate Expeditions')}`}</button></div>`
         + (expRecs.length
           ? expRecs.map((rec, i) => {
             const sCls = rec.successChancePct >= 100 ? 'good' : (rec.successChancePct >= 75 ? 'warn' : 'bad');
@@ -5528,7 +6058,7 @@
         + `</div>`
         + `<div class="acts">`
         + `<button class="b sm" data-act="dg-sim-raid">${ic('refresh')}${L('Simular Incursão', 'Simulate Incursion')}</button>`
-        + `<button class="b pri sm" data-act="dg-queue-raid"${(DUNGEONS_STATE.busy || rSim.inIncDungeon) ? ' disabled' : ''}>${ic('play')}${dgApvOn || assistOn ? L('Incursão (fila)', 'Incursion (queue)') : L('Executar Incursão agora', 'Run Incursion now')}</button>`
+        + `<button class="b pri sm" data-act="dg-queue-raid"${(DUNGEONS_STATE.busy || rSim.inIncDungeon) ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('play')}${dgApvOn || assistOn ? L('Incursão (fila)', 'Incursion (queue)') : L('Executar Incursão agora', 'Run Incursion now')}`}</button>`
         + ((rSim.fallbackApplied || rSim.consecutiveLosses > 0) ? `<button class="b sm" data-act="dg-raid-reset">${ic('undo')}${L('Resetar fallback', 'Reset fallback')}</button>` : '')
         + `</div></div>`);
 
@@ -5536,10 +6066,21 @@
     }
     // ---- Forja (refino, ascensão ★, Nima & Ferrão — sem masmorras/expedições)
     if (tab === 'forge') {
+      const rfPrio = getReforgePriority();
+      const rfPrev = (SMITH_PLAN && SMITH_PLAN.rf) ? SMITH_PLAN.rf : null;
       const opsCard = `<div class="card"><div class="ch"><b>${L('Ferreiro, Nima & Ferrão', 'Blacksmith, Nima & Ferrao')}</b><span>${L('com aprovação', 'approval required')}</span></div>`
+        + `<div class="sfo-cmp" style="margin-bottom:6px">`
+        + `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px"><b>${L('Prioridade da Reforja', 'Reforge Priority')} <span class="sfo-badge good">${esc(reforgePriorityTag(rfPrio))}</span></b><span class="muted small">[${esc(LOCAL_PROFILE())}]</span></div>`
+        + `<div class="seg" style="margin-bottom:4px">`
+        + `<button type="button" data-rfprio="dps" class="${rfPrio === 'dps' ? 'on' : ''}" aria-pressed="${rfPrio === 'dps'}" title="${esc(reforgePriorityDesc('dps'))}">${L('DPS Puro', 'Pure DPS')}</button>`
+        + `<button type="button" data-rfprio="balanced" class="${rfPrio === 'balanced' ? 'on' : ''}" aria-pressed="${rfPrio === 'balanced'}" title="${esc(reforgePriorityDesc('balanced'))}">${L('DPS + Sobrevivência', 'DPS + Survivability')}</button>`
+        + `</div>`
+        + `<div class="muted" style="font-size:11px">${esc(reforgePriorityDesc(rfPrio))}</div>`
+        + (rfPrev ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid #ffffff12;font-size:11.5px"><b>${esc(rfPrev.priorityTag || reforgePriorityTag(rfPrev.priority))} ${esc(rfPrev.hero || '?')}:</b> ${esc(stripTags(rfPrev.name || ''))} · ${esc(rfPrev.beforeText || '')} → ${esc(rfPrev.afterText || '')} <span class="up">(~${esc(formatDpsDelta(rfPrev.expDpsPct || 0))})</span></div>` : '')
+        + `</div>`
         + `<div class="acts">`
-        + `<button class="b sm" data-act="ops-smith" title="${esc(L('Planeja refino, ★, elevação e reforja segura mantendo reserva de ouro e sets protegidos.', 'Plans safe refine, ★, elevation and reforge while keeping gold reserve and protected sets.'))}">${ic('hammer')}${L('Ferreiro (fila)', 'Blacksmith (queue)')}</button>`
-        + `<button class="b sm" data-act="ops-nima"${NIMA_BUSY ? ' disabled' : ''} title="${esc(L('Simula criação na Artesã Nima e Mestre Ferrão (Antes vs. Depois) usando o motor vivo de Farm/WB/Profundezas.', 'Simulates Artisan Nima and Master Ferrao crafting (Before vs. After) using the live Farm/WB/Depths engine.'))}">${ic('sparkles')}${NIMA_BUSY ? L('Simulando…', 'Simulating…') : L('Simular Nima & Ferrão', 'Simulate Nima & Ferrao')}</button>`
+        + `<button class="b sm" data-act="ops-smith"${(SMITH_BUSY || BUSY) ? ' disabled' : ''} title="${esc(L('Planeja refino, ★, elevação e reforja segura mantendo reserva de ouro e sets protegidos.', 'Plans safe refine, ★, elevation and reforge while keeping gold reserve and protected sets.'))}">${SMITH_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Planejando…', 'Planning…')}` : `${ic('hammer')}${L('Ferreiro (fila)', 'Blacksmith (queue)')}`}</button>`
+        + `<button class="b sm" data-act="ops-nima"${(NIMA_BUSY || BUSY) ? ' disabled' : ''} title="${esc(L('Simula criação na Artesã Nima e Mestre Ferrão (Antes vs. Depois) usando o motor vivo de Farm/WB/Profundezas.', 'Simulates Artisan Nima and Master Ferrao crafting (Before vs. After) using the live Farm/WB/Depths engine.'))}">${NIMA_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Nima & Ferrão', 'Simulate Nima & Ferrao')}`}</button>`
         + `<button class="b sm" data-goto="dungeons">${ic('map')}${L('Ir p/ Dungeons', 'Go to Dungeons')}</button>`
         + `</div>`
         + `<div class="sfo-guide">`
@@ -5577,7 +6118,7 @@
         : '';
       const ascCard = `<div class="card"><div class="ch"><b>★ ${L('Escolha de Ascensão (★ / Traços)', 'Ascension Choice (★ / Traits)')}</b><span>${ASC_SIM ? ago(ASC_SIM.at) : (ascOffersLive.length ? `${ascOffersLive.length} ${L('pendente(s)', 'pending')}` : L('nenhuma pendente', 'none pending'))}</span></div>`
         + `<div class="seg" style="margin-bottom:6px">${recTabs.map(([id, lbl]) => `<button data-recm="${id}" class="${REC_MODE === id ? 'on' : ''}" aria-pressed="${REC_MODE === id}">${lbl}</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="asc-sim"${ASC_BUSY ? ' disabled' : ''}>${ic('sparkles')}${ASC_BUSY ? L('Simulando…', 'Simulating…') : L('Simular escolhas ★', 'Simulate ★ choices')}</button><span class="hint">${L('Compara dano líquido, score, Δ, SP/recarga/conjunto e armaduras ★.', 'Compares net damage, score, Δ, SP/cooldown/set and ★ armor.')}</span></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="asc-sim"${(ASC_BUSY || BUSY) ? ' disabled' : ''}>${ASC_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular escolhas ★', 'Simulate ★ choices')}`}</button><span class="hint">${L('Compara dano líquido, score, Δ, SP/recarga/conjunto e armaduras ★.', 'Compares net damage, score, Δ, SP/cooldown/set and ★ armor.')}</span></div>`
         + (ascEntries.length
           ? ascEntries.map((entry, itemIdx) => `<div style="padding:5px 0;border-top:1px solid #ffffff12"><div style="margin-bottom:4px"><b>${esc(entry.itemName)} ★${entry.star}</b> <span class="muted">(${esc(entry.ownerName)} · ${esc(entry.slotLabel || L('Mochila', 'Bag'))})</span></div>`
             + entry.options.map((op) => `<div class="apv-item" style="padding:4px 0"><div class="m"><div><b>${esc(op.label)}</b> ${op.recommended ? `<span class="sfo-badge good">★ ${L('Recomendada', 'Recommended')}</span>` : ''}</div>`
@@ -5597,7 +6138,7 @@
         + `<div class="muted small" style="margin-bottom:6px">${L('Simula fusões elegíveis do seu estado vivo (exclui bloqueados/protegidos) comparando Antes vs. Depois no motor de Farm, World Boss e Profundezas.', 'Simulates eligible fusions from your live state (excludes locked/protected) comparing Before vs. After in the Farm, World Boss and Depths engine.')}</div>`
         + `<div class="sfo-opts" style="margin-bottom:6px"><label class="sw"><div><b>${L('Fusão Lendário+ só com Runa de Vínculo', 'Legendary+ fusion requires Bond Rune')}</b><span>${L(`Bloqueia fusões raridade 3+ sem runa_de_vinculo (${runes(save)} disp.).`, `Blocks rarity 3+ fusions without runa_de_vinculo (${runes(save)} avail.).`)}</span></div><input type="checkbox" class="tg" data-opt="fuseBond"${legLockOn ? ' checked' : ''}></label></div>`
         + `<div class="seg" style="margin-bottom:6px">${recTabs.map(([id, lbl]) => `<button data-recm="${id}" class="${REC_MODE === id ? 'on' : ''}" aria-pressed="${REC_MODE === id}">${lbl}</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="fusion-sim"${FUSION_BUSY ? ' disabled' : ''}>${ic('sparkles')}${FUSION_BUSY ? L('Simulando…', 'Simulating…') : L('Simular Fusões', 'Simulate Fusions')}</button><span class="hint">${L(`Runas disp.: ${runes(save)} · Ouro: ${fmtGold(save.gold || 0)}`, `Runes avail.: ${runes(save)} · Gold: ${fmtGold(save.gold || 0)}`)}</span></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="fusion-sim"${(FUSION_BUSY || BUSY) ? ' disabled' : ''}>${FUSION_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Fusões', 'Simulate Fusions')}`}</button><span class="hint">${L(`Runas disp.: ${runes(save)} · Ouro: ${fmtGold(save.gold || 0)}`, `Runes avail.: ${runes(save)} · Gold: ${fmtGold(save.gold || 0)}`)}</span></div>`
         + (fItems.length
           ? fItems.map((c, i) => {
             const vCls = c.blocked ? 'bad' : (c.verdictCode === 'worth' ? 'good' : 'warn');
@@ -5684,6 +6225,7 @@
     const prevSt = box.querySelector('.st');
     const keepStatus = (prevSt && (prevSt.dataset.full || prevSt.textContent)) || '';
     box.innerHTML = html;
+    bindUiFeedbackEvents(box);
     if (keepStatus) setStatus(keepStatus);
 
     const resetPlan = () => { PLAN = null; FORGE = null; LAST_SIG = ''; };
@@ -5782,6 +6324,13 @@
     box.querySelectorAll('[data-pflt]').forEach((b) => { b.onclick = () => { PREVIEW_FILTER = b.dataset.pflt; render(); }; });
     box.querySelectorAll('[data-preset]').forEach((b) => { b.onclick = () => applyPreset(b.dataset.preset, false); });
     box.querySelectorAll('[data-homem]').forEach((b) => { b.onclick = () => { setHomeImproveMode(b.dataset.homem); render(); }; });
+    box.querySelectorAll('[data-rfprio]').forEach((b) => {
+      b.onclick = () => {
+        const next = setReforgePriority(b.dataset.rfprio);
+        render();
+        setStatus(`${L('Prioridade da Reforja:', 'Reforge priority:')} ${reforgePriorityLabel(next)} ${reforgePriorityTag(next)} [${LOCAL_PROFILE()}]`);
+      };
+    });
     box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); render(); fitPanel(); }; });
     box.querySelectorAll('[data-rec-apply]').forEach((b) => { b.onclick = () => queueRecommendedTeam(REC_MODE, +b.dataset.recApply); });
     box.querySelectorAll('[data-dgoal]').forEach((b) => { b.onclick = () => { DUNGEON_GOAL = b.dataset.dgoal; saveDungeonsConfig({ goal: b.dataset.dgoal }); DUNGEONS_STATE.dungeonPlan = null; render(); }; });
@@ -5924,7 +6473,7 @@
         if (box && box.style.display !== 'none') render();
         return;
       }
-      setStatus(L('Gerando prévia da limpeza…', 'Building cleanup preview…'));
+      beginUiFeedback(L('Analisando mochila…', 'Analyzing bag…'), { step: L('Gerando prévia da limpeza…', 'Building cleanup preview…') });
       await sleep(20);
       const sv = liveSave();
       const p = planClean(sv, loadRoles(), pol);
@@ -5932,12 +6481,12 @@
       CLEAN_PREVIEW = { sig, at: Date.now(), plan: p };
       CLEAN_SCAN_CACHE = { sig: [pol.mode, pol.allowedRarities.join(','), pol.includeSets ? 1 : 0, pol.cleanUnusedOnly ? 1 : 0, (sv.bag || []).length, GAME && GAME.B ? 1 : 0].join('|'), at: Date.now(), plan: p };
       if (!p.junk.length) {
-        setStatus(L(`Nenhum item bateu com ${cleanModeLabel(p.effectiveMode)} + raridades selecionadas (${p.kept} mantido(s)).`, `No items matched ${cleanModeLabel(p.effectiveMode)} + selected rarities (${p.kept} kept).`));
+        finishUiFeedback('warn', L(`Nenhum item bateu com ${cleanModeLabel(p.effectiveMode)} + raridades selecionadas (${p.kept} mantido(s)).`, `No items matched ${cleanModeLabel(p.effectiveMode)} + selected rarities (${p.kept} kept).`));
       } else {
-        setStatus(L(`Prévia pronta: ${p.junk.length} item(ns) para ${cleanModeLabel(p.effectiveMode)}. Revise e envie para a fila.`, `Preview ready: ${p.junk.length} item(s) for ${cleanModeLabel(p.effectiveMode)}. Review and queue.`));
+        finishUiFeedback('success', L(`Prévia pronta: ${p.junk.length} item(ns) para ${cleanModeLabel(p.effectiveMode)}. Revise e envie para a fila.`, `Preview ready: ${p.junk.length} item(s) for ${cleanModeLabel(p.effectiveMode)}. Review and queue.`));
       }
       if (box && box.style.display !== 'none') render();
-    } catch (e) { console.error(e); setStatus('Cleanup preview stopped: ' + e.message); }
+    } catch (e) { console.error(e); finishUiFeedback('error', L('Erro na prévia de limpeza: ', 'Cleanup preview stopped: ') + (e && e.message ? e.message : String(e))); }
   }
   function enqueueCleanFromPreview() {
     const sv = liveSave(), pol = loadCleanPolicy();
@@ -5981,7 +6530,11 @@
     });
     lsSet('sfOtim.tab', 'home');
     render();
-    setStatus(L(`Limpeza enviada para a Fila de Aprovação (${p.junk.length} item(ns)).`, `Cleanup queued for approval (${p.junk.length} item(s)).`));
+    finishUiFeedback('success', L(`Limpeza enviada para a Fila de Aprovação (${p.junk.length} item(ns)).`, `Cleanup queued for approval (${p.junk.length} item(s)).`), {
+      title: L('Enviado para a fila', 'Queued for approval'),
+      detail: `${cleanModeLabel(p.effectiveMode)} · ${p.kept} ${L('mantido(s)', 'kept')}`,
+      queuedAdded: 1,
+    });
   }
   async function doClean() {
     await previewCleanBag();
@@ -6260,23 +6813,38 @@
     return added;
   }
   async function previewPendingActions() {
-    if (BUSY) return;
+    if (PREVIEW_BUSY || BUSY || APPROVAL_RUNNING) return;
+    PREVIEW_BUSY = true;
     BUSY = true;
     try {
-      await loadGame(setStatus);
       const mode = getHomeImproveMode();
-      setStatus(L(`Calculando pré-visualização (${modeDisplayLabel(mode)})…`, `Computing preview (${modeDisplayLabel(mode)})…`));
-      const added = await queueImprovePreview(setStatus, mode);
-      if (!added && LAST_PREVIEW_REPORT) {
-        const st = formatImproveTrioStatus(LAST_PREVIEW_REPORT, APPROVAL_QUEUE);
-        setStatus(st.summary);
-      } else if (!added) {
-        setStatus(L('Nenhuma ação pendente recomendada neste momento.', 'No pending actions recommended right now.'));
-      }
+      beginUiFeedback(L('Analisando ações…', 'Analyzing actions…'), {
+        step: L(`Calculando pré-visualização (${modeDisplayLabel(mode)})…`, `Computing preview (${modeDisplayLabel(mode)})…`),
+        current: 1, total: 2,
+      });
       if (box && box.style.display !== 'none') render();
+      await loadGame(setStatus);
+      updateUiFeedback(L(`Avaliando gear livre, skills e forja (${modeDisplayLabel(mode)})…`, `Evaluating free gear, skills and forge (${modeDisplayLabel(mode)})…`), { current: 2, total: 2 });
+      const added = await queueImprovePreview(setStatus, mode);
+      if (added > 0) {
+        finishUiFeedback('success', L(`${added} categoria(s) adicionada(s) à Fila de Aprovação (${modeDisplayLabel(mode)}).`, `${added} category(ies) added to the Approval Queue (${modeDisplayLabel(mode)}).`), {
+          title: L('Pré-visualização concluída', 'Preview complete'),
+          detail: L(`Total pendente na fila: ${APPROVAL_QUEUE.length}`, `Total pending in queue: ${APPROVAL_QUEUE.length}`),
+          queuedAdded: added,
+        });
+      } else if (LAST_PREVIEW_REPORT) {
+        const st = formatImproveTrioStatus(LAST_PREVIEW_REPORT, APPROVAL_QUEUE);
+        finishUiFeedback('warn', st.summary, { title: L('Nenhuma ação pendente', 'No pending actions') });
+      } else {
+        finishUiFeedback('warn', L('Nenhuma ação pendente recomendada neste momento.', 'No pending actions recommended right now.'), { title: L('Nenhuma ação pendente', 'No pending actions') });
+      }
     } catch (e) {
-      setStatus(L('Erro ao pré-visualizar: ', 'Preview failed: ') + (e && e.message ? e.message : String(e)));
-    } finally { BUSY = false; }
+      finishUiFeedback('error', L('Erro ao pré-visualizar: ', 'Preview failed: ') + (e && e.message ? e.message : String(e)));
+    } finally {
+      PREVIEW_BUSY = false;
+      BUSY = false;
+      if (box && box.style.display !== 'none') render();
+    }
   }
   async function doAll() { if (!BUSY) await improveAll({ manual: true }); }
   (async () => {
@@ -6663,7 +7231,7 @@
       if (!isParty.has(h.uid) && h.baseLevel < level - CFG.levelGap) { c.baseLevel = level; c.baseXp = 0; c.skillPts = {}; c.__sim = true; }
       return c;
     };
-    let cands = [...party, ...(save.roster || [])].filter((h) => GAME.F[h.classId]).map(sim);
+    let cands = [...party, ...(save.roster || [])].filter((h) => isParty.has(h.uid) || GAME.F[h.classId]).map(sim);
     // a stored hero below the party's rarity is skipped when a hero of the same class (same kit, same element) at the
     // party's rarity or higher exists: it can't beat that twin, so its lineups only cost time. A low-rarity hero with
     // no such twin (the only tank, the only healer, the only one of an element) is always simulated.
@@ -6691,9 +7259,9 @@
     const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {}, sr = size >= 2 ? survivorRole(save, roles) : null;
     const pick = (start, acc) => {
       if (acc.length === size) {
-        if (new Set(acc.map((h) => h.subclassId)).size !== size) return; // game rule: one hero per subclass
         // the current party is always scored (everything is compared with it), whatever the rules below say
         if (!acc.every((h) => isParty.has(h.uid))) {
+          if (new Set(acc.map((h) => h.subclassId)).size !== size) return; // game rule: one hero per subclass
           // your party roles (Party tab) come first: only lineups with every role you asked for
           if (tpl && !fitsTemplate(acc, roles, tpl)) return;
           // your rule: the party always carries its survivor (a healer, or a tank when you own no healer)
@@ -6858,7 +7426,8 @@
     // only the lineups that still exist stay cached (heroes fused away or sold drop out)
     const seen = new Set([...lineups, ...screenLus].map((l) => l.map(hsig).join('|'))); // screening swaps too: the next plan reuses them
     for (const k of [...LC.m.keys()]) if (!seen.has(k)) LC.m.delete(k);
-    const cur = res.find((r) => !r.inc.length);
+    let cur = res.find((r) => r && Array.isArray(r.inc) && !r.inc.length);
+    if (!cur) { cur = await fastScore(party); if (cur) res.push(cur); }
     if (!cur) throw new Error("couldn't score the current party");
     res.sort((a, b) => b.t - a.t);
     const mixOf = (r) => (r.lineup || r.vs.heroes).map((h) => roleOf(h, roles)) // reused records carry the lineup, not a save copy
@@ -6896,17 +7465,19 @@
       const BOSS = Array.from({ length: CFG.simRuns }, (_, i) => 1000 + i * 7919);
       for (let k = 0; k < finals.length; k++) {
         const f = finals[k];
-        const pts = Object.fromEntries(f.vs.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
-        await sim.setSave(f.vs);
-        const cf = (x) => CFG.progScoreShare + (1 - CFG.progScoreShare) * (k + x) / finals.length;
-        status(`Real check ${k + 1}/${finals.length}: hunting ${GAME.MAPS[map].name || map} stage ${stage}…`, cf(0));
-        f.hunt = (await sim.farmMany([{ map, stage, pts, tacs: null }], HUNT, CFG.farmSeconds))[0];
-        status(`Real check ${k + 1}/${finals.length}: stage 5 boss…`, cf(CFG.progHuntShare));
-        f.boss = await sim.run(map, pts, BOSS);
+        try {
+          const pts = Object.fromEntries(f.vs.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
+          await sim.setSave(f.vs);
+          const cf = (x) => CFG.progScoreShare + (1 - CFG.progScoreShare) * (k + x) / finals.length;
+          status(`Real check ${k + 1}/${finals.length}: hunting ${GAME.MAPS[map].name || map} stage ${stage}…`, cf(0));
+          f.hunt = (await sim.farmMany([{ map, stage, pts, tacs: null }], HUNT, CFG.farmSeconds))[0];
+          status(`Real check ${k + 1}/${finals.length}: stage 5 boss…`, cf(CFG.progHuntShare));
+          f.boss = await sim.run(map, pts, BOSS);
+        } catch (e) { log('party planner: real check', e); }
       }
-      await sim.setSave(liveSave());
+      try { const ls = liveSave(); if (ls) await sim.setSave(ls); } catch (e) { log('party planner: restore save', e); }
       // the real hunt is the ground truth: show the finalists in that order (current party first)
-      finals.splice(1, finals.length - 1, ...finals.slice(1).sort((a, b) => b.hunt.xph - a.hunt.xph));
+      finals.splice(1, finals.length - 1, ...finals.slice(1).sort((a, b) => ((b.hunt && b.hunt.xph) || 0) - ((a.hunt && a.hunt.xph) || 0)));
     }
     // with what a swap needs (who goes in and out, pets): the party roles and the tank/healer catch-up pick from these
     const ranked = res.map((r) => ({ names: r.names, sims: r.sims, t: r.t, dps: r.dps, ehp: r.ehp, cur: r === cur,
@@ -13165,13 +13736,20 @@
       let P = PARTY;
       if (!P || !P.finals || !P.finals.length) {
         say('Avaliando melhores times para Farm…');
-        P = await planParty(clone(sv), rl, 'caca', { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet('sfOtim.partyEqualWeapon', false) }, say);
+        const pOpts = { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet('sfOtim.partyEqualWeapon', false) };
+        try {
+          P = await planParty(clone(sv), rl, 'caca', pOpts, say);
+        } catch (e) {
+          log('team rec farm', e);
+          P = await planParty(clone(sv), rl, 'caca', { ...pOpts, fastOnly: true }, say);
+        }
         PARTY = P;
       }
       for (const f of (P.finals || [])) {
         if (!f || !f.vs || !Array.isArray(f.vs.heroes)) continue;
         const xph = f.hunt && f.hunt.xph ? f.hunt.xph : 0;
-        const ch = f.hunt && Number.isFinite(f.hunt.chests) ? ` · ${f.hunt.chests.toFixed(1)} baús/h` : '';
+        const chVal = f.hunt && Number.isFinite(f.hunt.chestH) ? f.hunt.chestH : (f.hunt && Number.isFinite(f.hunt.chests) ? f.hunt.chests : null);
+        const ch = chVal != null ? ` · ${chVal.toFixed(1)} baús/h` : '';
         const gd = f.hunt && f.hunt.goldH ? ` · ${fmtK(f.hunt.goldH)} ouro/h` : '';
         const wp = f.hunt ? ` · ${f.hunt.wipes || 0} wipe(s)` : '';
         const an = analyzeTeamLive(f.vs.heroes, 'farm', targets.farm, sv);
@@ -13241,11 +13819,12 @@
     if (REC_BUSY || BUSY) return;
     REC_BUSY = true;
     try {
+      beginUiFeedback(L('Calculando recomendações…', 'Computing recommendations…'), { step: L('Avaliando times, skills e melhorias…', 'Evaluating teams, skills and improvements…') });
       if (box && box.style.display !== 'none') render();
       await buildTeamRecommendations(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'), setStatus);
-      setStatus('Recomendações de times, skills e melhorias atualizadas.');
+      finishUiFeedback('success', L('Recomendações de times, skills e melhorias atualizadas.', 'Team, skill and upgrade recommendations updated.'));
     } catch (e) {
-      setStatus('Erro ao calcular recomendações: ' + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao calcular recomendações: ', 'Error computing recommendations: ') + (e && e.message ? e.message : String(e)));
     } finally {
       REC_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -13873,16 +14452,24 @@
     } catch (e) { log('preview forge', e); }
 
     try {
-      const rf = reforgeNext(sv, focus);
+      const rfPrio = getReforgePriority();
+      const rf = reforgeNext(sv, focus, rfPrio);
       if (rf) {
-        const cost = `${fmtGold(rf.cost.gold)} ouro · ${rf.cost.dust} Dust`;
-        const gainTxt = `~${formatDpsDelta((Math.exp(rf.exp) - 1) * 100)}`;
+        const cost = `${fmtGold(rf.cost.gold)} ${L('ouro', 'gold')} · ${rf.cost.dust} Dust`;
+        const gainTxt = `${rf.priorityTag} ~${formatDpsDelta(rf.expDpsPct)}`;
         extraCandidates.push({
-          group: 'forge_fusion', category: 'reforge', categoryLabel: 'Reforge',
-          title: `Reforge em ${rf.hero}: ${rf.name}`,
-          details: [`Intervalo de roll: ${rf.range[0]}–${rf.range[1]}`],
+          group: 'forge_fusion', category: 'reforge', categoryLabel: `${L('Reforja', 'Reforge')} ${rf.priorityTag}`,
+          title: `${L('Reforja', 'Reforge')} ${rf.priorityTag} ${L('em', 'on')} ${rf.hero}: ${rf.name}`,
+          details: [
+            `${L('Prioridade', 'Priority')}: ${reforgePriorityLabel(rf.priority)} ${rf.priorityTag}`,
+            `${L('Atributos', 'Affixes')} (${rf.isPending ? L('antes → pendente', 'before → pending') : L('antes → alvo est.', 'before → est. target')}): ${rf.beforeText} → ${rf.afterText}`,
+            `${L('Ganho líq. est.', 'Est. net gain')}: ~${formatDpsDelta(rf.expDpsPct)} · ${L('Intervalo de roll', 'Roll range')}: ${rf.range[0]}–${rf.range[1]}`,
+            ...(rf.capInfo && rf.capInfo.saturatedStats && rf.capInfo.saturatedStats.length
+              ? [`${L('Caps saturados', 'Saturated caps')}: ${rf.capInfo.saturatedStats.join(', ')}${rf.capInfo.beforeWastedPct > 0 ? ` · ${L('Desperdício', 'Overcap')}: ${rf.capInfo.beforeWastedPct}% → ${rf.capInfo.afterWastedPct}%` : ''}`]
+              : []),
+          ],
           cost, gainTxt,
-          execute: async () => reforgeMsg(await runReforge(setStatus, focus)),
+          execute: async () => reforgeMsg(await runReforge(setStatus, focus, rf.priority)),
         });
       } else {
         const dust = (sv && sv.materials && sv.materials.po_de_forja) || 0;
@@ -14053,30 +14640,42 @@
     };
   }
   async function queueImproveTeam(mode = getHomeImproveMode()) {
-    if (IMPROVE_TEAM_BUSY || BUSY) return;
+    if (IMPROVE_TEAM_BUSY || BUSY || APPROVAL_RUNNING) return;
     mode = VALID_REC_MODES.includes(mode) ? mode : getHomeImproveMode();
     IMPROVE_TEAM_BUSY = true;
     try {
+      beginUiFeedback(L('Otimizando…', 'Optimizing…'), {
+        step: L(`Avaliando melhorias do trio ativo (${modeDisplayLabel(mode)})…`, `Evaluating active trio improvements (${modeDisplayLabel(mode)})…`),
+        current: 1, total: 2,
+      });
       if (box && box.style.display !== 'none') render();
-      setStatus(L(`Avaliando melhorias do trio ativo (${modeDisplayLabel(mode)}) e plano do Ferreiro…`, `Evaluating active trio improvements (${modeDisplayLabel(mode)}) and Blacksmith plan…`));
       const p = await planImproveTeam(mode);
+      updateUiFeedback(L('Planejando melhorias do Ferreiro (Refino, ★, Transferir, Elevar, Reforja)…', 'Planning Blacksmith upgrades (Refine, ★, Transfer, Elevate, Reforge)…'), { current: 2, total: 2 });
       let sp = null;
       try {
         sp = await buildBlacksmithPlanFull(liveSave(), loadRoles(), p.focus, mode);
       } catch (_) { sp = null; }
       const smithQueued = !!(sp && sp.hasActions);
+      let queuedAdded = 0;
       if (smithQueued) {
-        queueApprovalItem(buildBlacksmithQueueEntry(sp, p.focus));
+        if (queueApprovalItem(buildBlacksmithQueueEntry(sp, p.focus))) queuedAdded++;
       }
       if (!p.hasActions) {
         const st = formatImproveTrioStatus(p.unified, APPROVAL_QUEUE);
         if (smithQueued) {
-          setStatus(L(
-            `Gear livre/skills: OK · Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) enviado para a Fila de Aprovação.`,
-            `Free gear/skills: OK · Blacksmith (${sp.totalActions} action(s) · ${sp.costText}) queued for approval.`
-          ));
+          finishUiFeedback('success', L(
+            `Gear livre/skills: já otimizado · Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) enviado para a fila.`,
+            `Free gear/skills: already optimal · Blacksmith (${sp.totalActions} action(s) · ${sp.costText}) queued for approval.`
+          ), {
+            title: L('Otimização concluída', 'Optimization complete'),
+            detail: L(`Fila de Aprovação: ${APPROVAL_QUEUE.length} pendente(s)`, `Approval Queue: ${APPROVAL_QUEUE.length} pending`),
+            queuedAdded: Math.max(1, queuedAdded),
+          });
         } else {
-          setStatus(st.summary);
+          finishUiFeedback('warn', st.summary, {
+            title: L('Nenhuma melhoria disponível', 'No upgrades available'),
+            detail: L('Gear livre, skills e Ferreiro sem ganhos seguros no momento.', 'Free gear, skills and Blacksmith have no safe upgrades right now.'),
+          });
         }
         return;
       }
@@ -14121,7 +14720,7 @@
         return hist.line;
       };
       if (isApprovalRequired() || isAssistantMode()) {
-        queueApprovalItem({
+        if (queueApprovalItem({
           category: 'improve_team',
           categoryLabel: `${L('Melhorar o Time', 'Improve Team')} (${modeDisplayLabel(mode)})`,
           title: `${L('Trio ativo', 'Active trio')}: ${p.activeNames.join(', ')}`,
@@ -14129,17 +14728,28 @@
           cost: p.costText,
           gainTxt: p.gainTxt,
           execute,
+        })) queuedAdded++;
+        finishUiFeedback('success', smithQueued
+          ? L(`Plano do trio ativo (${p.gainTxt}) + Ferreiro (${sp.totalActions} ação/ões) enviados para a fila.`, `Active trio plan (${p.gainTxt}) + Blacksmith (${sp.totalActions} action(s)) queued.`)
+          : L(`Plano do trio ativo (${modeDisplayLabel(mode)} · ${p.gainTxt}) enviado para a Fila de Aprovação.`, `Active trio plan (${modeDisplayLabel(mode)} · ${p.gainTxt}) queued for approval.`), {
+          title: L('Otimização concluída', 'Optimization complete'),
+          detail: L(`${queuedAdded} item(ns) adicionado(s) · Fila total: ${APPROVAL_QUEUE.length}`, `${queuedAdded} item(s) added · Total queue: ${APPROVAL_QUEUE.length}`),
+          queuedAdded: Math.max(1, queuedAdded),
         });
-        setStatus(smithQueued
-          ? L(`Plano do trio ativo + Ferreiro (${sp.totalActions} ação/ões) enviados para a Fila de Aprovação.`, `Active trio plan + Blacksmith (${sp.totalActions} action(s)) queued for approval.`)
-          : L(`Plano do trio ativo (${modeDisplayLabel(mode)}) enviado para a Fila de Aprovação.`, `Active trio plan (${modeDisplayLabel(mode)}) queued for approval.`));
       } else {
+        updateUiFeedback(L('Aplicando melhorias no trio ativo…', 'Applying upgrades to active trio…'), { current: 2, total: 2 });
         const msg = await execute();
         forgeLogAdd(msg); notify(msg);
-        setStatus(smithQueued ? `${msg} · ${L(`Ferreiro (${sp.totalActions} ação/ões) na Fila de Aprovação.`, `Blacksmith (${sp.totalActions} action(s)) queued for approval.`)}` : msg);
+        finishUiFeedback('success', smithQueued
+          ? `${msg} · ${L(`Ferreiro (${sp.totalActions} ação/ões) na fila.`, `Blacksmith (${sp.totalActions} action(s)) queued.`)}`
+          : msg, {
+          title: L('Time otimizado', 'Team optimized'),
+          detail: smithQueued ? L(`Custo Ferreiro: ${sp.costText}`, `Blacksmith cost: ${sp.costText}`) : '',
+          queuedAdded: smithQueued ? Math.max(1, queuedAdded) : 0,
+        });
       }
     } catch (e) {
-      setStatus(L('Erro ao planejar trio ativo: ', 'Failed to plan active trio: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao planejar trio ativo: ', 'Failed to plan active trio: ') + (e && e.message ? e.message : String(e)));
     } finally {
       IMPROVE_TEAM_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -14877,6 +15487,11 @@
     const assistOn = isAssistantMode();
     const dgApvOn = !!cfg.requireApproval;
     const sv = liveSave();
+    const showDgFb = !o.fromAutoTick;
+    if (showDgFb) {
+      beginUiFeedback(L('Executando Dungeons…', 'Running Dungeons…'), { step: L('Avaliando modos selecionados…', 'Evaluating selected modes…') });
+      if (box && box.style.display !== 'none') render();
+    }
     try {
       // Priority #1: Expedições (uses free Roster heroes without dismantling active Party)
       if (doExp && modeReady('expedicoes')) {
@@ -15030,7 +15645,8 @@
         DUNGEONS_STATE.lastBlockReason = reason;
         const msg = `${L('Dungeons (Assistente: ON)', 'Dungeons (Assistant: ON)')}: ${actions.length} ${L('sugestão(ões) registrada(s), 0 comando(s) enviado(s)', 'suggestion(s) logged, 0 command(s) sent')}${blocked.length ? ` · ${L('bloqueios', 'blocked')}: ${blocked.join('; ')}` : ''}`;
         forgeLogAdd(msg);
-        try { setStatus(msg); } catch (_) { /* ignore */ }
+        if (showDgFb) finishUiFeedback(actions.length ? 'success' : 'warn', msg, { title: L('Assistente (somente leitura)', 'Assistant (read-only)') });
+        else try { setStatus(msg); } catch (_) { /* ignore */ }
         return { ran: false, assistantOnly: true, suggestions: actions.length, blocked };
       }
 
@@ -15047,15 +15663,18 @@
         DUNGEONS_STATE.lastBlockReason = blocked.join(' · ');
         const msg = `${L('Dungeons (fila)', 'Dungeons (queue)')}: ${queued} ${L('ação(ões) enfileirada(s)', 'action(s) queued')}${blocked.length ? ` · ${L('bloqueios', 'blocked')}: ${blocked.join('; ')}` : ''}`;
         forgeLogAdd(msg);
-        try { setStatus(msg); } catch (_) { /* ignore */ }
+        if (showDgFb) finishUiFeedback(queued ? 'success' : 'warn', msg, { title: queued ? L('Enviado para a fila', 'Queued for approval') : L('Nenhuma ação liberada', 'No action ready'), queuedAdded: queued });
+        else try { setStatus(msg); } catch (_) { /* ignore */ }
         return { ran: false, queued, blocked };
       }
 
       // Direct execution (Assistant OFF + Dungeons Approval OFF)
       const done = [];
-      for (const a of actions) {
+      for (let ai = 0; ai < actions.length; ai++) {
+        const a = actions[ai];
         DUNGEONS_STATE.lastModeAt[a.mode] = Date.now();
         try {
+          if (showDgFb) updateUiFeedback(L(`Executando: ${a.categoryLabel} — ${a.title}…`, `Running: ${a.categoryLabel} — ${a.title}…`), { current: ai + 1, total: actions.length });
           const line = await a.execute();
           done.push(line);
           forgeLogAdd(line);
@@ -15068,7 +15687,8 @@
       DUNGEONS_STATE.lastAutoAt = Date.now();
       DUNGEONS_STATE.lastBlockReason = blocked.join(' · ');
       const msg = `${L('Dungeons executadas', 'Dungeons executed')}: ${done.length} OK${blocked.length ? ` · ${L('pausadas/bloqueadas', 'paused/blocked')}: ${blocked.join('; ')}` : ''}`;
-      try { setStatus(msg); } catch (_) { /* ignore */ }
+      if (showDgFb) finishUiFeedback(done.length ? 'success' : 'warn', msg, { title: done.length ? L('Dungeons concluídas', 'Dungeons finished') : L('Nenhuma run executada', 'No run executed') });
+      else try { setStatus(msg); } catch (_) { /* ignore */ }
       return { ran: done.length > 0, done, blocked };
     } finally {
       DUNGEONS_STATE.busy = false;
@@ -15350,15 +15970,17 @@
     if (EXP_BUSY) return;
     EXP_BUSY = true;
     try {
+      beginUiFeedback(L('Simulando expedições…', 'Simulating expeditions…'), { step: L('Analisando Roster livre e mapas elegíveis…', 'Analyzing free Roster and eligible maps…') });
       if (box && box.style.display !== 'none') render();
-      setStatus(L('Simulando expedições com o Roster livre…', 'Simulating expeditions with free Roster…'));
       await loadGame(setStatus);
       const res = buildExpeditionSimulation(liveSave(), { focus: EXP_SIM_FOCUS, hours: EXP_SIM_HOURS });
-      setStatus(res.recommendations.length
-        ? L(`Expedições simuladas: ${res.recommendations.length} formação(ões) elegível(is) pronta(s).`, `Expeditions simulated: ${res.recommendations.length} eligible lineup(s) ready.`)
-        : (res.blockedReason || L('Nenhum herói livre no Roster para simular expedições.', 'No free Roster heroes available to simulate expeditions.')));
+      if (res.recommendations.length) {
+        finishUiFeedback('success', L(`Expedições simuladas: ${res.recommendations.length} formação(ões) elegível(is) pronta(s).`, `Expeditions simulated: ${res.recommendations.length} eligible lineup(s) ready.`));
+      } else {
+        finishUiFeedback('warn', res.blockedReason || L('Nenhum herói livre no Roster para simular expedições.', 'No free Roster heroes available to simulate expeditions.'));
+      }
     } catch (e) {
-      setStatus(L('Erro ao simular expedições: ', 'Error simulating expeditions: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao simular expedições: ', 'Error simulating expeditions: ') + (e && e.message ? e.message : String(e)));
     } finally {
       EXP_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -15817,7 +16439,9 @@
     const tr = o.tr || null;
     const pol = loadCleanPolicy();
     const fp = planForge(sv, rl, fc);
-    const rf = reforgeNext(sv, fc);
+    const rfPrio = o.reforgePriority || getReforgePriority();
+    const rfTag = reforgePriorityTag(rfPrio);
+    const rf = reforgeNext(sv, fc, rfPrio);
     const cleanProtected = [];
     for (const h of (sv.heroes || [])) {
       for (const it of Object.values(h.equipment || {})) {
@@ -15850,6 +16474,7 @@
     let netDeltaPct = 0;
     let scoreGainPct = (fp && Number.isFinite(fp.gain)) ? (Math.exp(fp.gain) - 1) * 100 : 0;
     if (tr && Number.isFinite(tr.gain) && tr.gain > 0) scoreGainPct += (Math.exp(tr.gain) - 1) * 100;
+    if (rf && Number.isFinite(rf.exp) && rf.exp > 0 && scoreGainPct <= 0) scoreGainPct += (Math.exp(rf.exp) - 1) * 100;
     try {
       if (fp && fp.cands && fp.cands[0] && fp.cands[0].eqFinal && typeof analyzeTeamLive === 'function') {
         const target = liveTargetForMode(sv, mode, null);
@@ -15880,12 +16505,15 @@
       const rfCost = [];
       if (rf.cost && rf.cost.gold) rfCost.push(`${fmtGold(rf.cost.gold)} ${L('ouro', 'gold')}`);
       if (rf.cost && rf.cost.dust) rfCost.push(`${Math.round(rf.cost.dust)} Dust`);
-      details.push(`${L('Reforjar', 'Reforge')}: ${rf.hero || '?'}${rfSlot} ${stripTags(rf.name || '')} (${rf.range[0]}–${rf.range[1]})${rfCost.length ? ' — ' + rfCost.join(' · ') : ''}`);
+      details.push(`${L('Reforjar', 'Reforge')} ${rf.priorityTag || rfTag}: ${rf.hero || '?'}${rfSlot} ${stripTags(rf.name || '')} · ${rf.beforeText} → ${rf.afterText} (~${formatDpsDelta(rf.expDpsPct)} · ${rf.range[0]}–${rf.range[1]})${rfCost.length ? ' — ' + rfCost.join(' · ') : ''}`);
+      if (rf.capInfo && rf.capInfo.saturatedStats && rf.capInfo.saturatedStats.length) {
+        details.push(`  ↳ ${L('Caps saturados', 'Saturated caps')}: ${rf.capInfo.saturatedStats.join(', ')}${rf.capInfo.beforeWastedPct > 0 ? ` · ${L('Desperdício', 'Overcap')}: ${rf.capInfo.beforeWastedPct}% → ${rf.capInfo.afterWastedPct}%` : ''}`);
+      }
     }
     details.push(`${L('Protegido (sfo.cleanPolicy)', 'Protected (sfo.cleanPolicy)')}: sets=${pol.preserveSets ? L('sim', 'yes') : L('seletivo', 'selective')} · ${L('únicas preservadas', 'uniques preserved')}=${cleanProtected.length}`);
 
     const out = {
-      at: Date.now(), mode, fp, tr, rf, pol, counts, totalActions,
+      at: Date.now(), mode, fp, tr, rf, reforgePriority: rfPrio, reforgePriorityTag: rfTag, pol, counts, totalActions,
       spend: { gold, dust, ore, gems, mats }, costText, netDeltaPct, scoreGainPct, gainTxt,
       details, hasActions: totalActions > 0,
     };
@@ -15912,15 +16540,18 @@
     if (c.ascend) labelParts.push(`★×${c.ascend}`);
     if (c.elevate) labelParts.push(`${L('Elevar', 'Elevate')}×${c.elevate}`);
     if (c.swap) labelParts.push(`${L('Troca', 'Swap')}×${c.swap}`);
-    if (c.reforge) labelParts.push(`${L('Reforja', 'Reforge')}×${c.reforge}`);
+    if (c.reforge) labelParts.push(`${L('Reforja', 'Reforge')} ${sp.reforgePriorityTag || reforgePriorityTag(sp.reforgePriority)}×${c.reforge}`);
     const title = `${sp.totalActions} ${L('ação(ões)', 'action(s)')}${labelParts.length ? ` (${labelParts.join(' · ')})` : ''}`;
+    const qGainTxt = c.reforge && sp.reforgePriorityTag && !String(sp.gainTxt || '').includes('[DPS')
+      ? `${sp.reforgePriorityTag} ${sp.gainTxt}`
+      : sp.gainTxt;
     return {
       category: 'blacksmith',
       categoryLabel: L('Ferreiro (Trio Ativo)', 'Blacksmith (Active Trio)'),
       title,
       details: sp.details,
       cost: sp.costText,
-      gainTxt: sp.gainTxt,
+      gainTxt: qGainTxt,
       execute: async () => {
         const out = [];
         if (sp.tr && typeof runTransfer === 'function') {
@@ -15932,24 +16563,36 @@
           out.push(`${L('Forja', 'Forge')}: ${forgeDone(r.done)}`);
         }
         if (sp.rf) {
-          out.push(reforgeMsg(await runReforge(setStatus, fc)));
+          out.push(reforgeMsg(await runReforge(setStatus, fc, sp.reforgePriority)));
         }
         return out.join(' · ') || L('Ferreiro concluído.', 'Blacksmith finished.');
       },
     };
   }
   async function queueBlacksmithPlan() {
+    if (SMITH_BUSY || BUSY) return;
+    SMITH_BUSY = true;
     try {
+      beginUiFeedback(L('Planejando Ferreiro…', 'Planning Blacksmith…'), { step: L('Avaliando refino, ★, transferência, elevação e reforja…', 'Evaluating refine, ★, transfer, elevation and reforge…') });
+      if (box && box.style.display !== 'none') render();
       await loadGame(setStatus);
       const fc = lsGet(LS.focus, 'caca');
       const sp = await buildBlacksmithPlanFull(liveSave(), loadRoles(), fc, getHomeImproveMode());
-      if (!sp.hasActions) { setStatus(L('Ferreiro: nenhuma melhoria segura disponível agora.', 'Blacksmith: no safe upgrade available right now.')); return; }
+      if (!sp.hasActions) {
+        finishUiFeedback('warn', L('Ferreiro: nenhuma melhoria segura disponível agora.', 'Blacksmith: no safe upgrade available right now.'));
+        return;
+      }
       queueApprovalItem(buildBlacksmithQueueEntry(sp, fc));
-      setStatus(L(`Plano do Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) enviado para a Fila de Aprovação.`, `Blacksmith plan (${sp.totalActions} action(s) · ${sp.costText}) queued for approval.`));
+      finishUiFeedback('success', L(`Plano do Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) enviado para a Fila de Aprovação.`, `Blacksmith plan (${sp.totalActions} action(s) · ${sp.costText}) queued for approval.`), {
+        title: L('Enviado para a fila', 'Queued for approval'),
+        queuedAdded: 1,
+      });
     } catch (e) {
-      setStatus(L('Erro ao planejar Ferreiro: ', 'Error planning Blacksmith: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao planejar Ferreiro: ', 'Error planning Blacksmith: ') + (e && e.message ? e.message : String(e)));
+    } finally {
+      SMITH_BUSY = false;
+      if (box && box.style.display !== 'none') render();
     }
-    if (box && box.style.display !== 'none') render();
   }
   async function buildNimaFerraoPlan(save, roles, focus, mode = REC_MODE) {
     await loadGame(setStatus);
@@ -16010,14 +16653,16 @@
     if (NIMA_BUSY || BUSY) return;
     NIMA_BUSY = true;
     try {
+      beginUiFeedback(L('Simulando Nima & Ferrão…', 'Simulating Nima & Ferrao…'), { step: L('Comparando receitas possíveis (Antes vs. Depois)…', 'Comparing craftable recipes (Before vs. After)…') });
       if (box && box.style.display !== 'none') render();
-      setStatus(L('Simulando Artesã Nima & Mestre Ferrão (Antes vs. Depois)…', 'Simulating Artisan Nima & Master Ferrao (Before vs. After)…'));
       const np = await buildNimaFerraoPlan(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'), mode);
-      setStatus(np.completeItems.length
-        ? L(`Simulação concluída: ${np.completeItems.length} receita(s) confirmada(s). Revise e clique em Enviar p/ Fila.`, `Simulation complete: ${np.completeItems.length} confirmed recipe(s). Review and click Queue.`)
-        : L('Simulação concluída: nenhuma receita confirmada com destino válido no estado vivo.', 'Simulation complete: no confirmed recipe with a valid target in live state.'));
+      if (np.completeItems.length) {
+        finishUiFeedback('success', L(`Simulação concluída: ${np.completeItems.length} receita(s) confirmada(s). Revise e clique em Enviar p/ Fila.`, `Simulation complete: ${np.completeItems.length} confirmed recipe(s). Review and click Queue.`));
+      } else {
+        finishUiFeedback('warn', L('Simulação concluída: nenhuma receita confirmada com destino válido no estado vivo.', 'Simulation complete: no confirmed recipe with a valid target in live state.'));
+      }
     } catch (e) {
-      setStatus(L('Erro ao simular Nima & Ferrão: ', 'Error simulating Nima & Ferrao: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao simular Nima & Ferrão: ', 'Error simulating Nima & Ferrao: ') + (e && e.message ? e.message : String(e)));
     } finally {
       NIMA_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -16210,14 +16855,14 @@
     if (FUSION_BUSY || BUSY) return;
     FUSION_BUSY = true;
     try {
+      beginUiFeedback(L('Simulando fusões…', 'Simulating fusions…'), { step: L('Comparando fusões elegíveis (Antes vs. Depois)…', 'Comparing eligible fusions (Before vs. After)…') });
       if (box && box.style.display !== 'none') render();
-      setStatus(L('Simulando fusões elegíveis (Antes vs. Depois)…', 'Simulating eligible fusions (Before vs. After)…'));
       await loadGame(setStatus);
       const wbInfo = mode === 'wb' ? await wbBossInfo() : null;
       const res = buildFusionSimulations(liveSave(), mode, wbInfo);
-      setStatus(L(`Simulação de fusão concluída: ${res.items.length} candidato(s).`, `Fusion simulation complete: ${res.items.length} candidate(s).`));
+      finishUiFeedback(res.items.length ? 'success' : 'warn', L(`Simulação de fusão concluída: ${res.items.length} candidato(s).`, `Fusion simulation complete: ${res.items.length} candidate(s).`));
     } catch (e) {
-      setStatus(L('Erro ao simular fusões: ', 'Error simulating fusions: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao simular fusões: ', 'Error simulating fusions: ') + (e && e.message ? e.message : String(e)));
     } finally {
       FUSION_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -16422,16 +17067,18 @@
     if (ASC_BUSY || BUSY) return;
     ASC_BUSY = true;
     try {
+      beginUiFeedback(L('Simulando ascensão (★)…', 'Simulating ascension (★)…'), { step: L('Comparando opções de ascensão e traços…', 'Comparing ascension and trait options…') });
       if (box && box.style.display !== 'none') render();
-      setStatus(L('Simulando opções de ascensão (★ / traços)…', 'Simulating ascension choices (★ / traits)…'));
       await loadGame(setStatus);
       const wbInfo = mode === 'wb' ? await wbBossInfo() : null;
       const res = evaluateAscensionChoices(liveSave(), mode, wbInfo);
-      setStatus(res.items.length
-        ? L(`Ascensão analisada: ${res.items.length} item(ns) com opções comparadas.`, `Ascension analyzed: ${res.items.length} item(s) with compared options.`)
-        : L('Nenhum item pendente de escolha de ascensão (★).', 'No items pending an ascension (★) choice.'));
+      if (res.items.length) {
+        finishUiFeedback('success', L(`Ascensão analisada: ${res.items.length} item(ns) com opções comparadas.`, `Ascension analyzed: ${res.items.length} item(s) with compared options.`));
+      } else {
+        finishUiFeedback('warn', L('Nenhum item pendente de escolha de ascensão (★).', 'No items pending an ascension (★) choice.'));
+      }
     } catch (e) {
-      setStatus(L('Erro ao simular ascensão: ', 'Error simulating ascension: ') + (e && e.message ? e.message : String(e)));
+      finishUiFeedback('error', L('Erro ao simular ascensão: ', 'Error simulating ascension: ') + (e && e.message ? e.message : String(e)));
     } finally {
       ASC_BUSY = false;
       if (box && box.style.display !== 'none') render();
@@ -16477,7 +17124,7 @@
     return true;
   }
 
-  window.__sfoDebug = { VERSION, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
