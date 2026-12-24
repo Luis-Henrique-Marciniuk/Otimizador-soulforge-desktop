@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.1
+// @version      1.5.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.1'; // app/optimizer release version
+  const VERSION = '1.5.2'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -91,12 +91,12 @@
     profile: 'dps_first',
     baseCaps: {
       crit: 0.75,
-      critDmg: 3.0,
+      critDmg: null,
       aspd: 3.0,
       cdr: 0.50,
-      evade: 0.75,
+      evade: 0.50,
       dmgRed: 0.75,
-      lifesteal: 0.40,
+      lifesteal: 0.30,
       extraHit: 0.60,
       elemRes: 0.75,
       guard: 0.60,
@@ -2669,8 +2669,8 @@
       if (!c || lv <= 0 || c.kind === 'passive') continue;
       const pow = (c.power ? c.power[0] + c.power[1] * (lv - 1) : 0) * (c.exclusive ? 1 + (st.exclusivePct || 0) : 1);
       const cost = Math.max(0, Math.round(c.sp * (1 + (tr.spCost || 0))));
-      const rawCdr = Math.max(0, 1 - (1 - (fx.cdr || 0)) * (1 - (st.cdr || 0)));
-      const cdrEff = effectiveStatCap('cdr', hero, rawCdr, fx.passiveCdrOverflow || 0);
+      const fxCdrEff = effectiveStatCap('cdr', hero, fx.cdr || 0, fx.passiveCdrOverflow || 0);
+      const cdrEff = Math.max(0, Math.min(0.80, 1 - (1 - fxCdrEff) * (1 - (st.cdr || 0))));
       const cd = Math.max(0.1, c.cooldown * (1 - cdrEff));
       const sk = { id, name: c.name, cost, cd, dmg: 0, heal: 0, selfHeal: 0, summon: SUM[id] || null, hits: c.hits || 1 };
       if (c.kind === 'damage' || c.kind === 'multi' || c.kind === 'aoe') {
@@ -2727,7 +2727,7 @@
     dps += thorns;
     if (thorns) parts.push({ name: 'Thorns', dps: thorns });
     const lsCap = getClassCap('lifesteal', hero);
-    const sustain = st.maxHp * (st.hpRegen || 0) + Math.min(Number.isFinite(lsCap) ? lsCap : 0.4, fx.lifesteal || 0) * dps + selfHeal;
+    const sustain = st.maxHp * (st.hpRegen || 0) + Math.min(Number.isFinite(lsCap) ? lsCap : 0.3, fx.lifesteal || 0) * dps + selfHeal;
     const net = Math.max(ctx.refInc * 0.05, ctx.refInc - sustain * mit);
     const surv = ehp / net;
 
@@ -4297,14 +4297,17 @@
   }
   function getBagOccupancy(save) {
     const sv = save || liveSave();
-    const used = (sv && Array.isArray(sv.bag)) ? sv.bag.length : 0;
-    let cap = 250;
+    const bagCount = (sv && Array.isArray(sv.bag)) ? sv.bag.length : 0;
+    const matCount = (sv && sv.materials && typeof sv.materials === 'object')
+      ? Object.values(sv.materials).filter((n) => Number(n) > 0).length
+      : 0;
+    const used = bagCount + matCount;
+    let cap = (sv && sv.vip) ? 750 : 250;
     try {
-      if (sv && typeof bagCap === 'function') cap = Math.max(1, Number(bagCap(sv)) || 250);
-      else if (sv && sv.vip) cap = 750;
+      if (sv && typeof bagCap === 'function') cap = Math.max(1, Number(bagCap(sv)) + matCount);
     } catch (_) { cap = (sv && sv.vip) ? 750 : 250; }
     const occPct = +((used / Math.max(1, cap)) * 100).toFixed(1);
-    return { used, cap, occPct };
+    return { used, bagCount, matCount, cap, occPct };
   }
   function buildAutoSellBagFullPlan(save, roles, policyOverride) {
     const sv = save || liveSave();
@@ -4530,8 +4533,9 @@
   }
   /** Town NPC windows: walk up to the NPC, then talk (the same two steps the game does on a click). */
   const TOWN_NPC = { mercado_negro: [33.5, 16.5], quadro: [26.5, 29.5], ferreiro: [19.5, 37.5] };
+  const GUILD_CAMP_NPC = { mercado_negro: [30.5, 29.5], quadro: [19.5, 33.5], ferreiro: [14.5, 23.5] };
   async function talkTo(id) {
-    const S = store(), p = TOWN_NPC[id];
+    const S = store(), st = S.getState(), npcs = (st && st.mapId === 'acampamento_guilda') ? GUILD_CAMP_NPC : TOWN_NPC, p = npcs[id];
     if (p) { try { await gameSend({ type: 'townWalk', x: p[0], y: p[1] }); } catch (_) { /* carry on */ } await sleep(1500); }
     if (S.getState().setTownNpc) S.getState().setTownNpc(id);
     await sleep(300);
@@ -7049,15 +7053,15 @@
     let SAVE_H = '', SAVE_KILLS = {}, KILL_KEYS = {}; let SAVE_X = {}; const MEMO = new Map(); // MEMO: this save's hunts already run (the same save, options and seed give the same result: checked Dec 22) // check mode: a fingerprint of each field the key leaves out, so a mismatch names the field that differed
     const CACHE = new Map(), CACHE_MAX = 8000, CACHE_PROVE = 400;
     const CST = lsGet('sfo.simCache', { mode: 'check', since: Date.now(), cmp: 0, match: 0, bad: 0, served: 0, savedMs: 0, jobs: 0, ms: 0 });
-    // key v3 (3.103.41: timed bonuses and the account level; 3.103.42: level progress): the proof starts over, also where it had failed
-    if ((CST.keyV || 1) < 3) { Object.assign(CST, { mode: 'check', since: Date.now(), cmp: 0, match: 0, bad: 0, keyV: 3 }); delete CST.badAt; lsSet('sfo.simCache', CST); }
+    // key v4 (1.5.2: normalize Incursion Rift Mark and Guild level/donations)
+    if ((CST.keyV || 1) < 4) { Object.assign(CST, { mode: 'check', since: Date.now(), cmp: 0, match: 0, bad: 0, keyV: 4 }); delete CST.badAt; lsSet('sfo.simCache', CST); }
     if (CST.mode === 'off' && !CST.trace) { CST.prevBad = CST.badAt; Object.assign(CST, { mode: 'check', since: Date.now(), cmp: 0, match: 0, bad: 0, trace: 1 }); delete CST.badAt; lsSet('sfo.simCache', CST); } // 3.103.59: once more, recording
     const SKIP_TOP = new Set(['createdAt', 'lastSeen', 'rngState', 'nextUid', 'chests', 'starterChests', 'chestsFound', 'fusionsDone', 'eggs', 'eggsHatched', 'depthsFloor',
       'fieldBossKills', 'gold', 'potions', 'manaPotions', 'cash', 'objectiveIndex', 'totalKills', 'stageKills', 'townVisits', 'refinesDone', 'equipsDone', 'playSeconds',
       'stageStuckHours', 'accountKillXp', 'stageFails', 'stageWipes', 'vipUntil', 'ascendsDone', 'chestsPlus', 'depthsBest', 'depthsSeason', 'petFusionsDone', 'dailiesWon',
       'eggsPlus', 'roster', 'bag', 'unlocks', 'seenCards', 'bossSwaps', 'dropLog', 'fusionFails', 'materials', 'mail', 'bossKills', 'votes', 'pass', 'trophyMiss',
       'blackMarket', 'killsByElement', 'killsByMap', 'worldBoss', 'boundMaterials', 'salvageCredit', 'salvageCarry', 'altar', 'mailbox', 'shop', 'wheel', 'offlineProof',
-      'wbClawCut', 'expeditions', 'kills']);
+      'wbClawCut', 'expeditions', 'kills', 'guildaDon']);
     // the game's account XP table (worker: e<=1?0:e<=10?round(P*(e-1)/9^a):e<=50?round(P*(e/10)^b):F+(e-50)*k)
     const accLevel = (() => {
       const m = src.match(/function [\w$]+\(e\)\{return e<=1\?0:e<=10\?Math\.round\(([\w$]+)\*[\w$]+\(\(e-1\)\/9,([\d.]+)\)\):e<=50\?Math\.round\(\1\*[\w$]+\(e\/10,([\d.]+)\)\):([\w$]+)\+\(e-50\)\*(\d+)\}/);
@@ -7092,6 +7096,16 @@
       if (save.board) { o.board = { ...save.board }; delete o.board.claimed; }
       if (save.daily) { o.daily = { ...save.daily }; delete o.daily.cleared; delete o.daily.won; }
       if (save.abyss) { o.abyss = { ...save.abyss }; delete o.abyss.shards; }
+      if (save.incursion) {
+        o.incursion = {
+          mark: (save.incursion.mark && save.incursion.mark.element)
+            ? { element: save.incursion.mark.element, until: tb(save.incursion.mark.until) }
+            : null,
+        };
+      }
+      if (save.guilda) {
+        o.guilda = { level: Math.max(1, Math.floor(Number(save.guilda.level) || 1)) };
+      }
       // kill pages: crossing a kill milestone (mobs 1k/20k/100k, Alphas 10/250/2500, bosses 5/50/500) changes stats everywhere
       const T = { mob: [1e3, 2e4, 1e5], alfa: [10, 250, 2500], boss: [5, 50, 500] }, M = (GAME && GAME.MON) || {};
       o.killTier = Object.keys(save.kills || {}).sort().map((k) => { const t = M[k] || {}, th = T[t.fieldBoss ? 'boss' : (t.alphaOf || t.boss) ? 'alfa' : 'mob']; return th.filter((x) => save.kills[k] >= x).length; }).join('');
