@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.2
+// @version      1.5.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.2'; // app/optimizer release version
+  const VERSION = '1.5.3'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4183,7 +4183,7 @@
     }
     if (!plan.junk.length) return res;
     const mode = plan.effectiveMode;
-    if (isAssistantMode() || !APPROVAL_RUNNING) {
+    if (isAssistantMode() || (!APPROVAL_RUNNING && !(cleanOpts && cleanOpts.directAuto))) {
       const execOpts = {
         mode,
         allowedRarities: pol.allowedRarities.slice(),
@@ -4314,11 +4314,26 @@
     const pol = Object.assign({}, loadCleanPolicy(), policyOverride || {});
     const occ = getBagOccupancy(sv);
     const thresholdPct = Number.isFinite(Number(pol.bagFullThresholdPct)) ? Math.max(50, Math.min(99, Math.round(Number(pol.bagFullThresholdPct)))) : 90;
-    const effectiveRarities = (Array.isArray(pol.allowedRarities) && pol.allowedRarities.length) ? pol.allowedRarities.slice() : [0, 1];
+    const effectiveRarities = Array.isArray(pol.allowedRarities) ? pol.allowedRarities.slice() : [];
+    if (!effectiveRarities.length) {
+      return {
+        triggered: false,
+        occ,
+        thresholdPct,
+        effectiveRarities: [],
+        rarTxt: '',
+        plan: { junk: [], kept: 0, policy: pol },
+        count: 0,
+        estGold: 0,
+        freedPct: 0,
+        historyLine: '',
+        reason: 'no_rarities',
+      };
+    }
     const plan = planClean(sv, roles || (typeof loadRoles === 'function' ? loadRoles() : {}), {
       mode: 'gold',
       allowedRarities: effectiveRarities,
-      cleanUnusedOnly: true,
+      cleanUnusedOnly: !!pol.cleanUnusedOnly,
       includeSets: !!pol.includeSets,
       preserveSets: !pol.includeSets,
     });
@@ -4341,16 +4356,27 @@
   }
   async function checkAutoSellBagFull(save, opts) {
     const o = opts || {};
+    if (BUSY || APPROVAL_RUNNING) return { ran: false, reason: 'busy' };
     const now = Date.now();
     if (!o.force && (now - LAST_AUTO_SELL_AT) < AUTO_SELL_COOLDOWN_MS) {
       return { ran: false, reason: 'cooldown' };
     }
     const sv = save || liveSave();
     if (!sv || !GAME || !GAME.B) return { ran: false, reason: 'not_ready' };
-    const res = buildAutoSellBagFullPlan(sv, o.roles, o.policyOverride);
-    if (!res.triggered || !res.count) {
-      return Object.assign({ ran: false, reason: res.triggered ? 'no_items' : 'below_threshold' }, res);
+    const pol = Object.assign({}, loadCleanPolicy(), o.policyOverride || {});
+    if (!pol.autoSellOnBagFull) {
+      return { ran: false, reason: 'disabled' };
     }
+    const res = buildAutoSellBagFullPlan(sv, o.roles, o.policyOverride);
+    if (!res.effectiveRarities.length) {
+      return Object.assign({ ran: false, reason: 'no_rarities' }, res);
+    }
+    const shouldRun = o.force ? (res.count > 0) : (res.triggered && res.count > 0);
+    if (!shouldRun) {
+      return Object.assign({ ran: false, reason: (!o.force && !res.triggered) ? 'below_threshold' : 'no_items' }, res);
+    }
+    const staleIdx = APPROVAL_QUEUE.findIndex((q) => q.category === 'auto_sell_bag_full');
+    if (staleIdx >= 0) APPROVAL_QUEUE.splice(staleIdx, 1);
     LAST_AUTO_SELL_AT = now;
     const details = [
       L(`Ocupação da bolsa: ${res.occ.used}/${res.occ.cap} (${res.occ.occPct}%) · gatilho: ${res.thresholdPct}%`, `Bag occupancy: ${res.occ.used}/${res.occ.cap} (${res.occ.occPct}%) · trigger: ${res.thresholdPct}%`),
@@ -4361,7 +4387,11 @@
     if (isAssistantMode()) {
       recordAssistantSuggestion(L('Venda Auto (Bolsa)', 'Auto-Sell (Bag)'), `${res.count} item(ns) · -${res.freedPct}%`, details, `${res.plan.kept} ${L('mantido(s)', 'kept')}`, `+~${fmtGold(res.estGold)} ${L('ouro', 'gold')}`);
       forgeLogAdd(`${L('Assistente', 'Assistant')} · ${res.historyLine}`);
-      try { setStatus(res.historyLine); } catch (_) { /* ignore */ }
+      if (o.force) {
+        finishUiFeedback('warn', L('Modo Assistente está ativo (somente leitura): venda automática bloqueada.', 'Assistant Mode is active (read-only): auto-sell blocked.'));
+      } else {
+        try { setStatus(res.historyLine); } catch (_) { /* ignore */ }
+      }
       return Object.assign({ ran: false, assistantOnly: true }, res);
     }
     const execSell = async () => {
@@ -4369,45 +4399,54 @@
       const runRes = await runClean(setStatus, Infinity, false, {
         mode: 'gold',
         allowedRarities: res.effectiveRarities,
-        cleanUnusedOnly: true,
+        cleanUnusedOnly: !!res.plan.policy.cleanUnusedOnly,
         includeSets: !!res.plan.policy.includeSets,
         targetUids: res.plan.junk.map((j) => j.uid),
+        directAuto: true,
       });
       const g1 = (liveSave() && liveSave().gold) || g0;
       const realGold = Math.max(0, g1 - g0);
-      const soldCnt = runRes.done || res.count;
+      const soldCnt = runRes.done || 0;
       const realFreedPct = +((soldCnt / Math.max(1, res.occ.cap)) * 100).toFixed(1);
+      const triggerTxt = o.force
+        ? L(`bolsa ${res.occ.occPct}% · manual`, `bag ${res.occ.occPct}% · manual`)
+        : L(`bolsa ${res.occ.occPct}% ≥ ${res.thresholdPct}%`, `bag ${res.occ.occPct}% ≥ ${res.thresholdPct}%`);
+      const errSuffix = (runRes.errs && runRes.errs.length) ? ` · ${runRes.errs.join(' · ')}` : '';
       const line = L(
-        `Venda auto (bolsa ${res.occ.occPct}% ≥ ${res.thresholdPct}%): ${soldCnt} item(ns) · liberou ${realFreedPct}% da bolsa · +${fmtGold(realGold || res.estGold)} ouro${realGold > 0 ? '' : ' (est.)'}`,
-        `Auto-sell (bag ${res.occ.occPct}% ≥ ${res.thresholdPct}%): ${soldCnt} item(s) · freed ${realFreedPct}% bag space · +${fmtGold(realGold || res.estGold)} gold${realGold > 0 ? '' : ' (est.)'}`
+        `Venda auto (${triggerTxt}): ${soldCnt} item(ns) · liberou ${realFreedPct}% da bolsa · +${fmtGold(realGold)} ouro${errSuffix}`,
+        `Auto-sell (${triggerTxt}): ${soldCnt} item(s) · freed ${realFreedPct}% bag space · +${fmtGold(realGold)} gold${errSuffix}`
       );
       forgeLogAdd(line);
       return line;
     };
-    if (isApprovalRequired() && !o.bypassApproval) {
-      const existing = APPROVAL_QUEUE.findIndex((q) => q.category === 'auto_sell_bag_full');
-      if (existing >= 0) APPROVAL_QUEUE.splice(existing, 1);
-      queueApprovalItem({
-        category: 'auto_sell_bag_full',
-        categoryLabel: L('Venda Auto (Bolsa)', 'Auto-Sell (Bag)'),
-        title: `${res.count} item(ns) · bolsa ${res.occ.occPct}% (−${res.freedPct}%)`,
-        details,
-        cost: `${res.plan.kept} ${L('mantido(s)', 'kept')}`,
-        gainTxt: `+~${fmtGold(res.estGold)} ${L('ouro', 'gold')} (−${res.freedPct}%)`,
-        execute: execSell,
-      });
-      try { setStatus(L(`Bolsa em ${res.occ.occPct}%: lote auto de ${res.count} item(ns) pronto na Fila de Aprovação.`, `Bag at ${res.occ.occPct}%: auto batch of ${res.count} item(s) queued for approval.`)); } catch (_) { /* ignore */ }
-      return Object.assign({ ran: false, queued: true }, res);
-    }
     const prevRun = APPROVAL_RUNNING;
+    BUSY = true;
     APPROVAL_RUNNING = true;
+    if (o.force) {
+      beginUiFeedback(L('Vendendo automaticamente…', 'Auto-selling…'), {
+        step: L(`Vendendo ${res.count} item(ns) selecionado(s) sem aprovação…`, `Selling ${res.count} selected item(s) without approval…`),
+      });
+      if (box && box.style.display !== 'none') render();
+    }
     try {
       const line = await execSell();
       notify(line);
-      try { setStatus(line); } catch (_) { /* ignore */ }
+      if (o.force) {
+        finishUiFeedback('success', line, { title: L('Venda automática concluída', 'Auto-sell complete') });
+      } else {
+        try { setStatus(line); } catch (_) { /* ignore */ }
+      }
       return Object.assign({ ran: true, line }, res);
+    } catch (e) {
+      const errMsg = L('Erro na venda automática: ', 'Auto-sell error: ') + (e && e.message ? e.message : String(e));
+      forgeLogAdd(errMsg);
+      if (o.force) finishUiFeedback('error', errMsg);
+      else try { setStatus(errMsg); } catch (_) { /* ignore */ }
+      return Object.assign({ ran: false, error: errMsg }, res);
     } finally {
+      BUSY = false;
       APPROVAL_RUNNING = prevRun;
+      if (o.force && box && box.style.display !== 'none') render();
     }
   }
   const cleanMsg = (r) => {
@@ -5877,8 +5916,9 @@
         const occCls = bagOcc.occPct >= cPol.bagFullThresholdPct ? 'bad' : (bagOcc.occPct >= Math.max(50, cPol.bagFullThresholdPct - 10) ? 'warn' : 'good');
         return `<div class="card"><div class="ch"><b>${L('Vender / Limpar Mochila', 'Sell / Clean Bag')}</b><span class="sfo-badge ${occCls}">${L('Bolsa', 'Bag')}: ${bagOcc.used}/${bagOcc.cap} (${bagOcc.occPct}%)</span></div>`
           + `<div class="sfo-opts" style="margin-bottom:6px">`
-          + `<label class="sw"><div><b>${L('Venda automática perto de bolsa cheia', 'Auto-sell near full bag')}</b><span>${L(`Monta lote elegível (ouro) automaticamente ao atingir ${cPol.bagFullThresholdPct}%, sem marcar itens manualmente.`, `Auto-builds an eligible sell batch at ${cPol.bagFullThresholdPct}% with no manual selection.`)}</span></div><input type="checkbox" class="tg" data-cpol="autoSellFull"${cPol.autoSellOnBagFull ? ' checked' : ''}></label>`
-          + `<div class="acts" style="margin-top:4px"><span class="muted small">${L('Gatilho (%):', 'Trigger (%):')}</span><input type="number" min="50" max="99" step="1" data-cpol="bagFullPct" value="${cPol.bagFullThresholdPct}" style="width:58px;height:24px;padding:0 5px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px"><button class="b sm" data-act="cl-autosell">${ic('trash')}${L('Verificar lote auto agora', 'Check auto batch now')}</button></div>`
+          + `<label class="sw"><div><b>${L('Venda automática perto de bolsa cheia', 'Auto-sell near full bag')}</b><span>${L(`Vende automaticamente os itens elegíveis (conforme raridades, conjuntos e filtros selecionados abaixo) ao atingir ${cPol.bagFullThresholdPct}%, sem pedir aprovação.`, `Automatically sells eligible items (matching your selected rarities, sets and filters below) at ${cPol.bagFullThresholdPct}%, without asking for approval.`)}</span></div><input type="checkbox" class="tg" data-cpol="autoSellFull"${cPol.autoSellOnBagFull ? ' checked' : ''}></label>`
+          + `<div class="sfo-badge ${cPol.autoSellOnBagFull ? 'warn' : ''}" style="display:block;margin-top:4px;padding:5px 7px;line-height:1.35">⚠ ${L('Aviso: ao selecionar a venda automática, os itens elegíveis conforme os filtros selecionados abaixo serão vendidos automaticamente sem pedir aprovação.', 'Notice: when automatic selling is enabled, eligible items matching your selected filters below will be sold automatically without asking for approval.')}</div>`
+          + `<div class="acts" style="margin-top:4px"><span class="muted small">${L('Gatilho (%):', 'Trigger (%):')}</span><input type="number" min="50" max="99" step="1" data-cpol="bagFullPct" value="${cPol.bagFullThresholdPct}" style="width:58px;height:24px;padding:0 5px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px"><button class="b sm" data-act="cl-autosell"${(!cPol.autoSellOnBagFull || !cPol.allowedRarities.length || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${ic('trash')}${L('Vender selecionados agora (sem aprovação)', 'Auto-sell selected now (no approval)')}</button></div>`
           + `</div>`
           + `<div class="sfo-cmp" style="margin-bottom:6px"><div><b>${L('Recomendado:', 'Recommended:')}</b> <span class="sfo-badge good">★ ${esc(cleanModeLabel(recMode.mode))}</span>${isOverridden ? ` <span class="sfo-badge warn">${L('Sobrescrito', 'Overridden')}</span> <button class="b sm" data-cmode="auto" style="padding:2px 6px;font-size:10.5px">${L('Usar recomendado', 'Use recommended')}</button>` : ''}</div><div class="muted" style="margin-top:2px">${esc(recMode.reason)}</div></div>`
           + `<div class="muted small" style="margin-bottom:3px">${L('Destino da limpeza:', 'Cleanup target:')}</div>`
@@ -6245,7 +6285,21 @@
     act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
     if (tab === 'users' && USERS_PG) USERS_PG.bind(box);
     act('users', () => { USERS = null; render(); cloudUsers().then((u) => { USERS = u; USERS_ERR = ''; }, (e) => { USERS_ERR = e.message; }).then(() => render()); });
-    act('all', doAll); act('cl', doClean); act('cl-preview', previewCleanBag); act('cl-queue', enqueueCleanFromPreview); act('cl-autosell', () => { checkAutoSellBagFull(liveSave(), { force: true }).then(() => { if (box && box.style.display !== 'none') render(); }); }); act('adv', () => advisorCycle(true)); act('undo', doUndo);
+    act('all', doAll); act('cl', doClean); act('cl-preview', previewCleanBag); act('cl-queue', enqueueCleanFromPreview); act('cl-autosell', () => {
+      checkAutoSellBagFull(liveSave(), { force: true }).then((r) => {
+        if (r && !r.ran && !r.assistantOnly && !r.error) {
+          const msg = r.reason === 'disabled'
+            ? L('Ative a venda automática primeiro.', 'Enable automatic selling first.')
+            : r.reason === 'no_rarities'
+              ? L('Selecione ao menos 1 raridade para vender automaticamente.', 'Select at least 1 rarity to auto-sell.')
+              : r.reason === 'busy'
+                ? L('Aguarde a tarefa atual terminar.', 'Wait for the current task to finish.')
+                : L('Nenhum item elegível para venda com os filtros atuais.', 'No eligible items to sell with the current filters.');
+          finishUiFeedback('warn', msg);
+        }
+        if (box && box.style.display !== 'none') render();
+      });
+    }); act('adv', () => advisorCycle(true)); act('undo', doUndo);
     act('pt', doPartyPlan); act('sl', doSellPlan);
     act('preview', () => previewPendingActions());
     act('improve-team', () => queueImproveTeam(getHomeImproveMode()));
@@ -6402,7 +6456,16 @@
       else if (k === 'includeSets') saveCleanPolicy({ includeSets: el.checked });
       else if (k === 'sets') saveCleanPolicy({ includeSets: !el.checked });
       else if (k === 'keepSets') saveCleanPolicy({ keepSetIds: el.value });
-      else if (k === 'autoSellFull') saveCleanPolicy({ autoSellOnBagFull: el.checked });
+      else if (k === 'autoSellFull') {
+        saveCleanPolicy({ autoSellOnBagFull: el.checked });
+        if (el.checked) {
+          const staleIdx = APPROVAL_QUEUE.findIndex((q) => q.category === 'auto_sell_bag_full');
+          if (staleIdx >= 0) APPROVAL_QUEUE.splice(staleIdx, 1);
+          render();
+          setStatus(L('Venda automática ATIVADA: itens elegíveis pelos filtros selecionados serão vendidos sem pedir aprovação.', 'Auto-sell ENABLED: eligible items matching selected filters will be sold without asking for approval.'));
+          return;
+        }
+      }
       else if (k === 'bagFullPct') saveCleanPolicy({ bagFullThresholdPct: +el.value });
       render();
       setStatus(L('Política de limpeza atualizada. Gere uma nova prévia.', 'Cleanup policy updated. Generate a new preview.'));
@@ -14550,7 +14613,7 @@
         const pol = loadCleanPolicy();
         if (pol.allowedRarities.length) {
           const cp = planClean(sv, rl, pol);
-          if (cp && cp.junk && cp.junk.length) {
+          if (cp && cp.junk && cp.junk.length && !(pol.autoSellOnBagFull && cp.effectiveMode === 'gold')) {
             const cMode = cp.effectiveMode;
             const execOpts = {
               mode: cMode, allowedRarities: pol.allowedRarities.slice(),
