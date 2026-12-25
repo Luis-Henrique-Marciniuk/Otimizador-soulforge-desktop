@@ -109,11 +109,11 @@ namespace SoulForgeDesktop
                 _padX = padX;
                 _minW = minWidth;
                 Cursor = Cursors.Hand;
-                BackColor = Color.FromArgb(20, 16, 32);
-                _fill = Color.FromArgb(38, 31, 58);
-                _hoverFill = Color.FromArgb(54, 44, 80);
-                _border = Color.FromArgb(72, 58, 102);
-                _textColor = Color.FromArgb(242, 236, 228);
+                BackColor = Color.FromArgb(20, 18, 28);
+                _fill = Color.FromArgb(29, 26, 40);
+                _hoverFill = Color.FromArgb(46, 42, 64);
+                _border = Color.FromArgb(46, 42, 64);
+                _textColor = Color.FromArgb(242, 240, 247);
                 Margin = new Padding(0, 6, 6, 6);
                 Text = text;
                 FitWidth();
@@ -188,9 +188,9 @@ namespace SoulForgeDesktop
                 e.Graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
 
                 Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-                Color bg = !Enabled ? Color.FromArgb(30, 26, 40) : (_pressed ? ControlPaint.Dark(_hoverFill, 0.08f) : (_hovered ? _hoverFill : _fill));
-                Color fg = !Enabled ? Color.FromArgb(124, 118, 138) : _textColor;
-                Color bd = !Enabled ? Color.FromArgb(52, 44, 68) : (_hovered ? ControlPaint.Light(_border, 0.18f) : _border);
+                Color bg = !Enabled ? Color.FromArgb(29, 26, 40) : (_pressed ? ControlPaint.Dark(_hoverFill, 0.08f) : (_hovered ? _hoverFill : _fill));
+                Color fg = !Enabled ? Color.FromArgb(165, 160, 184) : _textColor;
+                Color bd = !Enabled ? Color.FromArgb(46, 42, 64) : (_hovered ? ControlPaint.Light(_border, 0.18f) : _border);
 
                 using (GraphicsPath path = CreateRoundedPath(rect, 7))
                 {
@@ -236,7 +236,7 @@ namespace SoulForgeDesktop
                 Height = 32;
                 Margin = new Padding(0, 6, 5, 6);
                 Cursor = Cursors.Hand;
-                BackColor = Color.FromArgb(20, 16, 32);
+                BackColor = Color.FromArgb(20, 18, 28);
                 RecalcWidth();
             }
 
@@ -325,9 +325,9 @@ namespace SoulForgeDesktop
 
                 Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
                 Color bg = _active
-                    ? Color.FromArgb(46, 36, 70)
-                    : (_hovered ? Color.FromArgb(35, 28, 54) : Color.FromArgb(26, 21, 40));
-                Color border = _active ? Color.FromArgb(148, 118, 62) : (_hovered ? Color.FromArgb(78, 64, 110) : Color.FromArgb(48, 39, 68));
+                    ? Color.FromArgb(46, 42, 64)
+                    : (_hovered ? Color.FromArgb(37, 33, 52) : Color.FromArgb(29, 26, 40));
+                Color border = _active ? Color.FromArgb(245, 183, 59) : (_hovered ? Color.FromArgb(78, 72, 104) : Color.FromArgb(46, 42, 64));
 
                 using (GraphicsPath path = CreateRoundedPath(rect, 7))
                 {
@@ -343,17 +343,17 @@ namespace SoulForgeDesktop
 
                 if (_active)
                 {
-                    using (SolidBrush accent = new SolidBrush(Color.FromArgb(243, 181, 74)))
+                    using (SolidBrush accent = new SolidBrush(Color.FromArgb(245, 183, 59)))
                     {
                         e.Graphics.FillRectangle(accent, 10, Height - 3, Width - 20, 2);
                     }
                 }
 
-                Color dotColor = Color.FromArgb(79, 214, 122);
-                if (_tab.BaseTrayState == TrayState.SafetyStop) dotColor = Color.FromArgb(224, 82, 79);
-                else if (_tab.PendingCount > 0) dotColor = Color.FromArgb(245, 185, 66);
-                else if (_tab.AssistantModeOn) dotColor = Color.FromArgb(79, 195, 247);
-                else if (!_tab.IsInitialized) dotColor = Color.FromArgb(146, 140, 162);
+                Color dotColor = Color.FromArgb(52, 199, 123);
+                if (_tab.BaseTrayState == TrayState.SafetyStop) dotColor = Color.FromArgb(224, 82, 96);
+                else if (_tab.PendingCount > 0) dotColor = Color.FromArgb(229, 164, 59);
+                else if (_tab.AssistantModeOn) dotColor = Color.FromArgb(255, 208, 102);
+                else if (!_tab.IsInitialized) dotColor = Color.FromArgb(165, 160, 184);
 
                 using (SolidBrush dot = new SolidBrush(dotColor))
                 {
@@ -362,7 +362,7 @@ namespace SoulForgeDesktop
 
                 int textRightPad = _showClose ? 24 : 10;
                 Rectangle textRect = new Rectangle(23, 0, Math.Max(20, Width - 23 - textRightPad), Height - (_active ? 2 : 0));
-                Color fg = _active ? Color.FromArgb(252, 248, 242) : (_hovered ? Color.FromArgb(225, 218, 238) : Color.FromArgb(174, 166, 192));
+                Color fg = _active ? Color.FromArgb(242, 240, 247) : (_hovered ? Color.FromArgb(225, 222, 236) : Color.FromArgb(165, 160, 184));
                 TextRenderer.DrawText(
                     e.Graphics,
                     GetDisplayText(),
@@ -445,15 +445,15 @@ namespace SoulForgeDesktop
             _controlsFlow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             _controlsFlow.WrapContents = false;
             _controlsFlow.FlowDirection = FlowDirection.LeftToRight;
-            _controlsFlow.BackColor = Color.FromArgb(20, 16, 32);
+            _controlsFlow.BackColor = Color.FromArgb(20, 18, 28);
             _controlsFlow.Padding = new Padding(6, 0, 0, 0);
 
             _reloadBtn = new HubPillButton("Recarregar", _uiFont, 32, 11, 86);
             _reloadBtn.SetPalette(
-                Color.FromArgb(38, 31, 58),
-                Color.FromArgb(56, 46, 84),
-                Color.FromArgb(72, 58, 104),
-                Color.FromArgb(242, 236, 228));
+                Color.FromArgb(29, 26, 40),
+                Color.FromArgb(46, 42, 64),
+                Color.FromArgb(46, 42, 64),
+                Color.FromArgb(242, 240, 247));
             _reloadBtn.Click += OnReloadClick;
 
             _autoUpdateBtn = new HubPillButton("", _uiBoldFont, 32, 11, 134);
@@ -489,16 +489,16 @@ namespace SoulForgeDesktop
             _tabsFlow.Dock = DockStyle.Fill;
             _tabsFlow.WrapContents = false;
             _tabsFlow.FlowDirection = FlowDirection.LeftToRight;
-            _tabsFlow.BackColor = Color.FromArgb(20, 16, 32);
+            _tabsFlow.BackColor = Color.FromArgb(20, 18, 28);
             _tabsFlow.Padding = Padding.Empty;
             _tabsFlow.AutoScroll = false;
 
             _addTabBtn = new HubPillButton("+", _uiBoldFont, 32, 8, 32);
             _addTabBtn.SetPalette(
-                Color.FromArgb(34, 27, 50),
-                Color.FromArgb(58, 44, 72),
-                Color.FromArgb(148, 118, 62),
-                Color.FromArgb(243, 181, 74));
+                Color.FromArgb(29, 26, 40),
+                Color.FromArgb(46, 42, 64),
+                Color.FromArgb(245, 183, 59),
+                Color.FromArgb(255, 208, 102));
             _addTabBtn.Click += delegate { PromptOpenNewAccountTab(); };
             _addTabBtn.MouseUp += delegate(object sender, MouseEventArgs e)
             {
@@ -516,12 +516,12 @@ namespace SoulForgeDesktop
             _updateBanner = new Panel();
             _updateBanner.Dock = DockStyle.Top;
             _updateBanner.Height = 38;
-            _updateBanner.BackColor = Color.FromArgb(46, 36, 18);
+            _updateBanner.BackColor = Color.FromArgb(40, 32, 18);
             _updateBanner.Padding = new Padding(12, 0, 8, 0);
             _updateBanner.Visible = false;
             _updateBanner.Paint += delegate(object s, PaintEventArgs pe)
             {
-                using (Pen pen = new Pen(Color.FromArgb(204, 152, 52), 1f))
+                using (Pen pen = new Pen(Color.FromArgb(245, 183, 59), 1f))
                 {
                     pe.Graphics.DrawLine(pen, 0, _updateBanner.Height - 1, _updateBanner.Width, _updateBanner.Height - 1);
                 }
@@ -537,12 +537,12 @@ namespace SoulForgeDesktop
 
             _updateReloadNowBtn = new HubPillButton(I18n.T(_lang, "upd.btn.reloadNow"), _uiBoldFont, 26, 10, 96);
             _updateReloadNowBtn.Margin = new Padding(0, 5, 6, 5);
-            _updateReloadNowBtn.SetPalette(Color.FromArgb(233, 150, 47), Color.FromArgb(245, 172, 68), Color.FromArgb(255, 198, 94), Color.FromArgb(30, 18, 6));
+            _updateReloadNowBtn.SetPalette(Color.FromArgb(245, 183, 59), Color.FromArgb(255, 208, 102), Color.FromArgb(255, 208, 102), Color.FromArgb(20, 18, 28));
             _updateReloadNowBtn.Click += async delegate { await ExecutePendingScriptReloadAsync(); };
 
             _updateDeferBtn = new HubPillButton(I18n.T(_lang, "upd.btn.defer"), _uiFont, 26, 10, 88);
             _updateDeferBtn.Margin = new Padding(0, 5, 6, 5);
-            _updateDeferBtn.SetPalette(Color.FromArgb(54, 44, 72), Color.FromArgb(72, 58, 94), Color.FromArgb(108, 92, 134), Color.FromArgb(242, 236, 228));
+            _updateDeferBtn.SetPalette(Color.FromArgb(29, 26, 40), Color.FromArgb(46, 42, 64), Color.FromArgb(46, 42, 64), Color.FromArgb(242, 240, 247));
             _updateDeferBtn.Click += delegate { DeferPendingScriptReload(); };
 
             _updateExeBtn = new HubPillButton(I18n.T(_lang, "upd.btn.updateExe"), _uiBoldFont, 26, 10, 96);
@@ -791,10 +791,10 @@ namespace SoulForgeDesktop
             {
                 _queueBtn.Text = I18n.T(_lang, "badge.pending.zero");
                 _queueBtn.SetPalette(
-                    Color.FromArgb(34, 28, 48),
-                    Color.FromArgb(48, 39, 68),
-                    Color.FromArgb(66, 54, 92),
-                    Color.FromArgb(174, 166, 194));
+                    Color.FromArgb(29, 26, 40),
+                    Color.FromArgb(46, 42, 64),
+                    Color.FromArgb(46, 42, 64),
+                    Color.FromArgb(165, 160, 184));
                 _toolTip.SetToolTip(_queueBtn, I18n.T(_lang, "tip.queue.empty"));
             }
 
@@ -885,8 +885,8 @@ namespace SoulForgeDesktop
                 dlg.Text = I18n.T(_lang, "acct.quickTitle");
                 dlg.Width = 370;
                 dlg.Height = 170;
-                dlg.BackColor = Color.FromArgb(24, 19, 36);
-                dlg.ForeColor = Color.FromArgb(243, 238, 230);
+                dlg.BackColor = Color.FromArgb(29, 26, 40);
+                dlg.ForeColor = Color.FromArgb(242, 240, 247);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
@@ -903,8 +903,8 @@ namespace SoulForgeDesktop
                 cb.Top = 42;
                 cb.Width = 325;
                 cb.DropDownStyle = ComboBoxStyle.DropDown;
-                cb.BackColor = Color.FromArgb(16, 13, 26);
-                cb.ForeColor = Color.FromArgb(243, 238, 230);
+                cb.BackColor = Color.FromArgb(20, 18, 28);
+                cb.ForeColor = Color.FromArgb(242, 240, 247);
 
                 List<string> saved = ProfileManager.LoadProfiles();
                 for (int i = 0; i < saved.Count; i++)
@@ -920,8 +920,8 @@ namespace SoulForgeDesktop
                 ok.Width = 85;
                 ok.Height = 28;
                 ok.FlatStyle = FlatStyle.Flat;
-                ok.BackColor = Color.FromArgb(233, 150, 47);
-                ok.ForeColor = Color.FromArgb(30, 18, 6);
+                ok.BackColor = Color.FromArgb(245, 183, 59);
+                ok.ForeColor = Color.FromArgb(20, 18, 28);
                 ok.DialogResult = DialogResult.OK;
 
                 Button cancel = new Button();
@@ -931,8 +931,8 @@ namespace SoulForgeDesktop
                 cancel.Width = 73;
                 cancel.Height = 28;
                 cancel.FlatStyle = FlatStyle.Flat;
-                cancel.BackColor = Color.FromArgb(44, 36, 66);
-                cancel.ForeColor = Color.FromArgb(243, 238, 230);
+                cancel.BackColor = Color.FromArgb(46, 42, 64);
+                cancel.ForeColor = Color.FromArgb(242, 240, 247);
                 cancel.DialogResult = DialogResult.Cancel;
 
                 dlg.Controls.Add(lbl);
@@ -1834,8 +1834,8 @@ namespace SoulForgeDesktop
                 dlg.Text = I18n.T(_lang, "acct.title");
                 dlg.Width = 470;
                 dlg.Height = 365;
-                dlg.BackColor = Color.FromArgb(24, 19, 36);
-                dlg.ForeColor = Color.FromArgb(243, 238, 230);
+                dlg.BackColor = Color.FromArgb(29, 26, 40);
+                dlg.ForeColor = Color.FromArgb(242, 240, 247);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
@@ -1847,7 +1847,7 @@ namespace SoulForgeDesktop
                 info.Top = 12;
                 info.Width = 430;
                 info.Height = 30;
-                info.ForeColor = Color.FromArgb(204, 194, 224);
+                info.ForeColor = Color.FromArgb(165, 160, 184);
 
                 CheckedListBox list = new CheckedListBox();
                 list.Left = 14;
@@ -1855,8 +1855,8 @@ namespace SoulForgeDesktop
                 list.Width = 430;
                 list.Height = 160;
                 list.CheckOnClick = true;
-                list.BackColor = Color.FromArgb(16, 13, 26);
-                list.ForeColor = Color.FromArgb(243, 238, 230);
+                list.BackColor = Color.FromArgb(20, 18, 28);
+                list.ForeColor = Color.FromArgb(242, 240, 247);
 
                 List<string> profileNames = new List<string>();
                 Action refreshList = delegate
@@ -1905,8 +1905,8 @@ namespace SoulForgeDesktop
                 btnOpenWin.Width = 140;
                 btnOpenWin.Height = 28;
                 btnOpenWin.FlatStyle = FlatStyle.Flat;
-                btnOpenWin.BackColor = Color.FromArgb(44, 36, 66);
-                btnOpenWin.ForeColor = Color.FromArgb(243, 238, 230);
+                btnOpenWin.BackColor = Color.FromArgb(46, 42, 64);
+                btnOpenWin.ForeColor = Color.FromArgb(242, 240, 247);
                 btnOpenWin.Click += delegate
                 {
                     List<string> targets = GetCheckedOrSelected(list, profileNames);
@@ -1953,14 +1953,14 @@ namespace SoulForgeDesktop
                 lblNew.Left = 14;
                 lblNew.Top = 254;
                 lblNew.Width = 280;
-                lblNew.ForeColor = Color.FromArgb(204, 194, 224);
+                lblNew.ForeColor = Color.FromArgb(165, 160, 184);
 
                 TextBox tbNew = new TextBox();
                 tbNew.Left = 14;
                 tbNew.Top = 276;
                 tbNew.Width = 285;
-                tbNew.BackColor = Color.FromArgb(16, 13, 26);
-                tbNew.ForeColor = Color.FromArgb(243, 238, 230);
+                tbNew.BackColor = Color.FromArgb(20, 18, 28);
+                tbNew.ForeColor = Color.FromArgb(242, 240, 247);
 
                 Button btnAdd = new Button();
                 btnAdd.Text = I18n.T(_lang, "acct.addOpen");
@@ -1969,8 +1969,8 @@ namespace SoulForgeDesktop
                 btnAdd.Width = 138;
                 btnAdd.Height = 26;
                 btnAdd.FlatStyle = FlatStyle.Flat;
-                btnAdd.BackColor = Color.FromArgb(233, 150, 47);
-                btnAdd.ForeColor = Color.FromArgb(30, 18, 6);
+                btnAdd.BackColor = Color.FromArgb(245, 183, 59);
+                btnAdd.ForeColor = Color.FromArgb(20, 18, 28);
                 btnAdd.Click += delegate
                 {
                     if (string.IsNullOrEmpty(tbNew.Text.Trim()))

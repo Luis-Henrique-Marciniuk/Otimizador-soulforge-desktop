@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.3
+// @version      1.5.4
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.3'; // app/optimizer release version
+  const VERSION = '1.5.4'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -177,6 +177,18 @@
         heroDpsBonus: 0.45,
         roleSurvScale: { dps: 0.75, tank: 1.45, heal: 1.15 },
       },
+    },
+    farmBonusCaps: {
+      dropBonus: 1.00, // real game hard cap: Math.min(1, dropBonus) in worker.js
+      goldBonus: 2.00, // diminishing-returns soft cap
+      xpBonus: 2.00,   // diminishing-returns soft cap
+      excessDropWeight: 0.0, // zero weight past 100% drop cap -> redirect to DPS/clear
+      softExcessDecay: 0.15,
+    },
+    modeSimWeights: {
+      farm:   { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06 },
+      wb:     { dps: 1.00, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.08 },
+      depths: { dps: 0.78, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.34 },
     },
   };
   function getClassCap(stat, heroOrClassId) {
@@ -4212,7 +4224,10 @@
     if (bagLow()) max = Infinity;
     { const sh = swapHold(); if (sh.size) plan.junk = plan.junk.filter((j) => !sh.has(j.uid) || (bagLow() && !SWAP_WANTED.has(j.uid))); }
     if (!plan.junk.length) return res;
-    const there = () => !!S.getState().atCamp || inTown();
+    const there = () => {
+      const st = S.getState() || {};
+      return !!st.atCamp || inTown() || st.mapId === 'acampamento_guilda' || !!(st.dungeon && st.dungeon.kind === 'dummy');
+    };
     const hasCopy = (uid) => { const s = liveSave(), it = s.bag.find((x) => x.uid === uid); if (!it) return false;
       return [...s.bag, ...[...s.heroes, ...(s.roster || [])].flatMap((h) => Object.values(h.equipment || {}).filter(Boolean))].some((x) => x.uid !== uid && x.defId === it.defId); };
     const pause = () => sleep(CFG.cleanPauseMs[0] + Math.random() * (CFG.cleanPauseMs[1] - CFG.cleanPauseMs[0]));
@@ -4280,8 +4295,9 @@
     return res;
   }
   // --------------------------------------------------- automatic sell near full bag (no manual item selection)
-  const AUTO_SELL_COOLDOWN_MS = 120000;
+  const AUTO_SELL_COOLDOWN_MS = 20000;
   let LAST_AUTO_SELL_AT = 0;
+  const AUTO_SELL_STATE = { running: false, step: '', lastAt: 0, lastMsg: '', lastReason: '', lastError: '' };
   function estimateItemSellGold(it, def) {
     if (!it || typeof it !== 'object') return 0;
     try {
@@ -4356,28 +4372,81 @@
   }
   async function checkAutoSellBagFull(save, opts) {
     const o = opts || {};
-    if (BUSY || APPROVAL_RUNNING) return { ran: false, reason: 'busy' };
+    if (BUSY || APPROVAL_RUNNING || AUTO_SELL_STATE.running) return { ran: false, reason: 'busy' };
     const now = Date.now();
-    if (!o.force && (now - LAST_AUTO_SELL_AT) < AUTO_SELL_COOLDOWN_MS) {
+    if (!o.force && !o.bypassCooldown && (now - LAST_AUTO_SELL_AT) < AUTO_SELL_COOLDOWN_MS) {
       return { ran: false, reason: 'cooldown' };
     }
-    const sv = save || liveSave();
-    if (!sv || !GAME || !GAME.B) return { ran: false, reason: 'not_ready' };
+    let sv = save || liveSave();
+    if (!sv) return { ran: false, reason: 'not_ready' };
     const pol = Object.assign({}, loadCleanPolicy(), o.policyOverride || {});
     if (!pol.autoSellOnBagFull) {
+      AUTO_SELL_STATE.lastReason = 'disabled';
       return { ran: false, reason: 'disabled' };
+    }
+    if (!Array.isArray(pol.allowedRarities) || !pol.allowedRarities.length) {
+      AUTO_SELL_STATE.lastReason = 'no_rarities';
+      if (o.force || o.fromToggle) {
+        const msg = L('Selecione ao menos 1 raridade para vender automaticamente.', 'Select at least 1 rarity to auto-sell.');
+        try { setStatus(msg); } catch (_) { /* ignore */ }
+        if (o.force) finishUiFeedback('warn', msg);
+      }
+      return { ran: false, reason: 'no_rarities' };
+    }
+    const preOcc = getBagOccupancy(sv);
+    const preThreshold = Number.isFinite(Number(pol.bagFullThresholdPct)) ? Math.max(50, Math.min(99, Math.round(Number(pol.bagFullThresholdPct)))) : 90;
+    if (!o.force && preOcc.occPct < preThreshold) {
+      AUTO_SELL_STATE.lastReason = 'below_threshold';
+      if (o.fromToggle) {
+        try { setStatus(L(`Venda automática ativa: aguardando bolsa atingir ${preThreshold}% (atual: ${preOcc.occPct}%).`, `Auto-sell active: waiting for bag to reach ${preThreshold}% (now: ${preOcc.occPct}%).`)); } catch (_) { /* ignore */ }
+      }
+      return { ran: false, reason: 'below_threshold', occ: preOcc, thresholdPct: preThreshold };
+    }
+    if (!GAME || !GAME.B) {
+      AUTO_SELL_STATE.step = L('Carregando definições do jogo…', 'Loading game definitions…');
+      AUTO_SELL_STATE.lastReason = 'loading_game';
+      if (box && box.style.display !== 'none') render();
+      try {
+        await loadGame(() => {});
+        CLEAN_SCAN_CACHE = null;
+      } catch (e) {
+        const loadErr = (e && e.message) ? e.message : String(e);
+        AUTO_SELL_STATE.lastError = loadErr;
+        AUTO_SELL_STATE.lastReason = 'load_error';
+        AUTO_SELL_STATE.step = '';
+        if (box && box.style.display !== 'none') render();
+        return { ran: false, reason: 'load_error', error: loadErr };
+      }
+      AUTO_SELL_STATE.step = '';
+      sv = liveSave() || sv;
+      if (BUSY || APPROVAL_RUNNING || AUTO_SELL_STATE.running) return { ran: false, reason: 'busy' };
+      const polAfter = Object.assign({}, loadCleanPolicy(), o.policyOverride || {});
+      if (!polAfter.autoSellOnBagFull) {
+        AUTO_SELL_STATE.lastReason = 'disabled';
+        return { ran: false, reason: 'disabled' };
+      }
     }
     const res = buildAutoSellBagFullPlan(sv, o.roles, o.policyOverride);
     if (!res.effectiveRarities.length) {
+      AUTO_SELL_STATE.lastReason = 'no_rarities';
       return Object.assign({ ran: false, reason: 'no_rarities' }, res);
     }
     const shouldRun = o.force ? (res.count > 0) : (res.triggered && res.count > 0);
     if (!shouldRun) {
-      return Object.assign({ ran: false, reason: (!o.force && !res.triggered) ? 'below_threshold' : 'no_items' }, res);
+      AUTO_SELL_STATE.lastReason = (!o.force && !res.triggered) ? 'below_threshold' : 'no_items';
+      if ((o.fromToggle || o.force) && (res.triggered || o.force) && res.count === 0) {
+        const msg = L(
+          `Bolsa em ${res.occ.occPct}% (≥ ${res.thresholdPct}%), mas 0 item(ns) elegível(is) nos filtros atuais. Verifique raridades, conjuntos ou "Apenas não usados".`,
+          `Bag at ${res.occ.occPct}% (≥ ${res.thresholdPct}%), but 0 eligible item(s) under current filters. Check rarities, sets, or "Unused items only".`
+        );
+        try { setStatus(msg); } catch (_) { /* ignore */ }
+        if (o.force) finishUiFeedback('warn', msg);
+      }
+      if (box && box.style.display !== 'none') render();
+      return Object.assign({ ran: false, reason: AUTO_SELL_STATE.lastReason }, res);
     }
     const staleIdx = APPROVAL_QUEUE.findIndex((q) => q.category === 'auto_sell_bag_full');
     if (staleIdx >= 0) APPROVAL_QUEUE.splice(staleIdx, 1);
-    LAST_AUTO_SELL_AT = now;
     const details = [
       L(`Ocupação da bolsa: ${res.occ.used}/${res.occ.cap} (${res.occ.occPct}%) · gatilho: ${res.thresholdPct}%`, `Bag occupancy: ${res.occ.used}/${res.occ.cap} (${res.occ.occPct}%) · trigger: ${res.thresholdPct}%`),
       L(`Espaço liberado: ${res.freedPct}% (${res.count} item(ns)) · Ouro est.: ~${fmtGold(res.estGold)}`, `Space freed: ${res.freedPct}% (${res.count} item(s)) · Est. gold: ~${fmtGold(res.estGold)}`),
@@ -4385,18 +4454,44 @@
       ...res.plan.junk.slice(0, 6).map((j) => `[${cleanRarName(j.r)}] ${stripTags(j.name)}${j.setId ? ' [set:' + j.setId + ']' : ''}`),
     ];
     if (isAssistantMode()) {
+      AUTO_SELL_STATE.lastReason = 'assistant';
       recordAssistantSuggestion(L('Venda Auto (Bolsa)', 'Auto-Sell (Bag)'), `${res.count} item(ns) · -${res.freedPct}%`, details, `${res.plan.kept} ${L('mantido(s)', 'kept')}`, `+~${fmtGold(res.estGold)} ${L('ouro', 'gold')}`);
       forgeLogAdd(`${L('Assistente', 'Assistant')} · ${res.historyLine}`);
-      if (o.force) {
-        finishUiFeedback('warn', L('Modo Assistente está ativo (somente leitura): venda automática bloqueada.', 'Assistant Mode is active (read-only): auto-sell blocked.'));
+      const warnMsg = L('Modo Assistente está ativo (somente leitura): venda automática bloqueada.', 'Assistant Mode is active (read-only): auto-sell blocked.');
+      if (o.force || o.fromToggle) {
+        finishUiFeedback('warn', warnMsg);
       } else {
         try { setStatus(res.historyLine); } catch (_) { /* ignore */ }
       }
+      if (box && box.style.display !== 'none') render();
       return Object.assign({ ran: false, assistantOnly: true }, res);
     }
+    const S = store();
+    const stNow = (S && S.getState && S.getState()) || {};
+    const alreadyThere = !!stNow.atCamp || inTown() || stNow.mapId === 'acampamento_guilda' || !!(stNow.dungeon && stNow.dungeon.kind === 'dummy');
+    if (!alreadyThere && ((sv && sv.dungeon) || cmdBlocked({ type: 'goGuild' }))) {
+      LAST_AUTO_SELL_AT = Date.now();
+      AUTO_SELL_STATE.lastReason = 'in_dungeon';
+      AUTO_SELL_STATE.lastAt = LAST_AUTO_SELL_AT;
+      AUTO_SELL_STATE.lastMsg = L(
+        `Aguardando sair da masmorra/luta para vender ${res.count} item(ns) automaticamente.`,
+        `Waiting to exit dungeon/fight to auto-sell ${res.count} item(s).`
+      );
+      try { setStatus(AUTO_SELL_STATE.lastMsg); } catch (_) { /* ignore */ }
+      if (box && box.style.display !== 'none') render();
+      return Object.assign({ ran: false, reason: 'in_dungeon' }, res);
+    }
+    const showUiFb = !!(o.force || o.fromToggle || (box && box.style.display !== 'none'));
     const execSell = async () => {
       const g0 = (liveSave() && liveSave().gold) || 0;
-      const runRes = await runClean(setStatus, Infinity, false, {
+      const sayStep = (msg) => {
+        const txt = String(msg || '');
+        if (!txt) return;
+        AUTO_SELL_STATE.step = txt;
+        if (showUiFb) updateUiFeedback(txt);
+        else try { setStatus(txt); } catch (_) { /* ignore */ }
+      };
+      const runRes = await runClean(sayStep, Infinity, false, {
         mode: 'gold',
         allowedRarities: res.effectiveRarities,
         cleanUnusedOnly: !!res.plan.policy.cleanUnusedOnly,
@@ -4417,37 +4512,59 @@
         `Auto-sell (${triggerTxt}): ${soldCnt} item(s) · freed ${realFreedPct}% bag space · +${fmtGold(realGold)} gold${errSuffix}`
       );
       forgeLogAdd(line);
-      return line;
+      return { line, soldCnt };
     };
     const prevRun = APPROVAL_RUNNING;
+    LAST_AUTO_SELL_AT = Date.now();
     BUSY = true;
     APPROVAL_RUNNING = true;
-    if (o.force) {
+    AUTO_SELL_STATE.running = true;
+    AUTO_SELL_STATE.lastError = '';
+    AUTO_SELL_STATE.step = L(`Vendendo ${res.count} item(ns) selecionado(s) sem aprovação…`, `Selling ${res.count} selected item(s) without approval…`);
+    if (showUiFb) {
       beginUiFeedback(L('Vendendo automaticamente…', 'Auto-selling…'), {
-        step: L(`Vendendo ${res.count} item(ns) selecionado(s) sem aprovação…`, `Selling ${res.count} selected item(s) without approval…`),
+        step: AUTO_SELL_STATE.step,
       });
-      if (box && box.style.display !== 'none') render();
     }
+    if (box && box.style.display !== 'none') render();
     try {
-      const line = await execSell();
+      const { line, soldCnt } = await execSell();
+      AUTO_SELL_STATE.lastAt = Date.now();
+      AUTO_SELL_STATE.lastMsg = line;
+      AUTO_SELL_STATE.lastReason = soldCnt > 0 ? 'sold' : 'no_sold';
       notify(line);
-      if (o.force) {
-        finishUiFeedback('success', line, { title: L('Venda automática concluída', 'Auto-sell complete') });
+      if (showUiFb) {
+        finishUiFeedback(soldCnt > 0 ? 'success' : 'warn', line, { title: L('Venda automática concluída', 'Auto-sell complete') });
       } else {
         try { setStatus(line); } catch (_) { /* ignore */ }
       }
       return Object.assign({ ran: true, line }, res);
     } catch (e) {
       const errMsg = L('Erro na venda automática: ', 'Auto-sell error: ') + (e && e.message ? e.message : String(e));
+      AUTO_SELL_STATE.lastAt = Date.now();
+      AUTO_SELL_STATE.lastError = errMsg;
+      AUTO_SELL_STATE.lastMsg = errMsg;
+      AUTO_SELL_STATE.lastReason = 'error';
       forgeLogAdd(errMsg);
-      if (o.force) finishUiFeedback('error', errMsg);
+      if (showUiFb) finishUiFeedback('error', errMsg);
       else try { setStatus(errMsg); } catch (_) { /* ignore */ }
       return Object.assign({ ran: false, error: errMsg }, res);
     } finally {
+      AUTO_SELL_STATE.running = false;
+      AUTO_SELL_STATE.step = '';
       BUSY = false;
       APPROVAL_RUNNING = prevRun;
-      if (o.force && box && box.style.display !== 'none') render();
+      CLEAN_SCAN_CACHE = null;
+      if (box && box.style.display !== 'none') render();
     }
+  }
+  function triggerAutoSellCheck(opts) {
+    const pol = loadCleanPolicy();
+    if (!pol.autoSellOnBagFull) return Promise.resolve({ ran: false, reason: 'disabled' });
+    return checkAutoSellBagFull(liveSave(), opts || {}).catch((e) => {
+      AUTO_SELL_STATE.lastError = (e && e.message) ? e.message : String(e);
+      return { ran: false, error: AUTO_SELL_STATE.lastError };
+    });
   }
   const cleanMsg = (r) => {
     const ch = ((liveSave() || {}).altar || {}).chests || 0;
@@ -5889,7 +6006,12 @@
       const cleanCard = safeSection(L('Vender / Limpar Mochila', 'Sell / Clean Bag'), () => {
         if ((!GAME || !GAME.B) && !CLEAN_GAME_LOADING) {
           CLEAN_GAME_LOADING = true;
-          loadGame(() => {}).then(() => { CLEAN_GAME_LOADING = false; CLEAN_SCAN_CACHE = null; if (box && box.style.display !== 'none' && lsGet('sfOtim.tab', 'home') === 'home') render(); }).catch(() => { CLEAN_GAME_LOADING = false; });
+          loadGame(() => {}).then(() => {
+            CLEAN_GAME_LOADING = false;
+            CLEAN_SCAN_CACHE = null;
+            if (loadCleanPolicy().autoSellOnBagFull) triggerAutoSellCheck({ bypassCooldown: true });
+            if (box && box.style.display !== 'none' && lsGet('sfOtim.tab', 'home') === 'home') render();
+          }).catch(() => { CLEAN_GAME_LOADING = false; });
         }
         const scanSig = [cPol.mode, cPol.allowedRarities.join(','), cPol.includeSets ? 1 : 0, cPol.cleanUnusedOnly ? 1 : 0, (save.bag || []).length, GAME && GAME.B ? 1 : 0].join('|');
         let cScan;
@@ -5914,11 +6036,59 @@
           : '';
         const bagOcc = getBagOccupancy(save);
         const occCls = bagOcc.occPct >= cPol.bagFullThresholdPct ? 'bad' : (bagOcc.occPct >= Math.max(50, cPol.bagFullThresholdPct - 10) ? 'warn' : 'good');
+        const eligibleAutoCnt = (!GAME || !GAME.B)
+          ? 0
+          : (effMode === 'gold'
+            ? (cScan.junk || []).length
+            : ((cPol.autoSellOnBagFull && bagOcc.occPct >= cPol.bagFullThresholdPct) ? buildAutoSellBagFullPlan(save, roles).count : 0));
+        let autoSellStatusHtml = '';
+        if (cPol.autoSellOnBagFull) {
+          let stBadge = 'good', stTxt = '';
+          if (AUTO_SELL_STATE.running) {
+            stBadge = 'warn';
+            stTxt = AUTO_SELL_STATE.step || L('Vendendo automaticamente…', 'Auto-selling…');
+          } else if (assistOn) {
+            stBadge = 'bad';
+            stTxt = L('Bloqueado: Modo Assistente (somente leitura) está ativo acima.', 'Blocked: Assistant Mode (read-only) is enabled above.');
+          } else if (!cPol.allowedRarities.length) {
+            stBadge = 'bad';
+            stTxt = L('Aguardando: selecione ao menos 1 raridade abaixo.', 'Waiting: select at least 1 rarity below.');
+          } else if (!GAME || !GAME.B) {
+            stBadge = 'warn';
+            stTxt = L('Carregando definições do jogo… venda iniciará automaticamente assim que carregar.', 'Loading game definitions… auto-sell will start automatically once loaded.');
+          } else if (AUTO_SELL_STATE.lastReason === 'in_dungeon' && bagOcc.occPct >= cPol.bagFullThresholdPct) {
+            stBadge = 'warn';
+            stTxt = AUTO_SELL_STATE.lastMsg || L('Aguardando sair da masmorra/luta para vender automaticamente.', 'Waiting to exit dungeon/fight to auto-sell.');
+          } else if (bagOcc.occPct >= cPol.bagFullThresholdPct && eligibleAutoCnt === 0) {
+            stBadge = 'warn';
+            stTxt = L(
+              `Bolsa ${bagOcc.occPct}% ≥ ${cPol.bagFullThresholdPct}%, mas 0 item(ns) elegível(is) nos filtros atuais. Ajuste raridades, conjuntos ou "Apenas não usados".`,
+              `Bag ${bagOcc.occPct}% ≥ ${cPol.bagFullThresholdPct}%, but 0 eligible item(s) under current filters. Adjust rarities, sets, or "Unused items only".`
+            );
+          } else if (bagOcc.occPct >= cPol.bagFullThresholdPct) {
+            stBadge = 'warn';
+            stTxt = L(
+              `${eligibleAutoCnt} item(ns) elegível(is) pronto(s) — vendendo automaticamente em segundo plano.`,
+              `${eligibleAutoCnt} eligible item(s) ready — auto-selling in the background.`
+            );
+          } else {
+            stBadge = 'good';
+            stTxt = L(
+              `Monitorando: bolsa em ${bagOcc.occPct}% (gatilho: ${cPol.bagFullThresholdPct}%).`,
+              `Monitoring: bag at ${bagOcc.occPct}% (trigger: ${cPol.bagFullThresholdPct}%).`
+            );
+          }
+          const lastRunLine = AUTO_SELL_STATE.lastMsg
+            ? `<div class="muted small" style="margin-top:3px" title="${esc(AUTO_SELL_STATE.lastMsg)}">${L('Última:', 'Last:')}${AUTO_SELL_STATE.lastAt ? ` (${ago(AUTO_SELL_STATE.lastAt)})` : ''} ${esc(AUTO_SELL_STATE.lastMsg)}</div>`
+            : '';
+          autoSellStatusHtml = `<div style="margin-top:4px"><span class="sfo-badge ${stBadge}" style="display:block;padding:4px 7px;line-height:1.35">${esc(stTxt)}</span>${lastRunLine}</div>`;
+        }
         return `<div class="card"><div class="ch"><b>${L('Vender / Limpar Mochila', 'Sell / Clean Bag')}</b><span class="sfo-badge ${occCls}">${L('Bolsa', 'Bag')}: ${bagOcc.used}/${bagOcc.cap} (${bagOcc.occPct}%)</span></div>`
           + `<div class="sfo-opts" style="margin-bottom:6px">`
           + `<label class="sw"><div><b>${L('Venda automática perto de bolsa cheia', 'Auto-sell near full bag')}</b><span>${L(`Vende automaticamente os itens elegíveis (conforme raridades, conjuntos e filtros selecionados abaixo) ao atingir ${cPol.bagFullThresholdPct}%, sem pedir aprovação.`, `Automatically sells eligible items (matching your selected rarities, sets and filters below) at ${cPol.bagFullThresholdPct}%, without asking for approval.`)}</span></div><input type="checkbox" class="tg" data-cpol="autoSellFull"${cPol.autoSellOnBagFull ? ' checked' : ''}></label>`
-          + `<div class="sfo-badge ${cPol.autoSellOnBagFull ? 'warn' : ''}" style="display:block;margin-top:4px;padding:5px 7px;line-height:1.35">⚠ ${L('Aviso: ao selecionar a venda automática, os itens elegíveis conforme os filtros selecionados abaixo serão vendidos automaticamente sem pedir aprovação.', 'Notice: when automatic selling is enabled, eligible items matching your selected filters below will be sold automatically without asking for approval.')}</div>`
-          + `<div class="acts" style="margin-top:4px"><span class="muted small">${L('Gatilho (%):', 'Trigger (%):')}</span><input type="number" min="50" max="99" step="1" data-cpol="bagFullPct" value="${cPol.bagFullThresholdPct}" style="width:58px;height:24px;padding:0 5px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px"><button class="b sm" data-act="cl-autosell"${(!cPol.autoSellOnBagFull || !cPol.allowedRarities.length || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${ic('trash')}${L('Vender selecionados agora (sem aprovação)', 'Auto-sell selected now (no approval)')}</button></div>`
+          + `<div class="sfo-badge ${cPol.autoSellOnBagFull ? 'warn' : ''}" style="display:block;margin-top:4px;padding:5px 7px;line-height:1.35">⚠ ${L('Aviso: ao selecionar a venda automática, os itens elegíveis conforme os filtros selecionados abaixo serão vendidos automaticamente sem pedir aprovação (não é necessário clicar em nenhum botão).', 'Notice: when automatic selling is enabled, eligible items matching your selected filters below will be sold automatically without asking for approval (no extra button click needed).')}</div>`
+          + `<div class="acts" style="margin-top:4px;align-items:center"><span class="muted small">${L('Gatilho (%):', 'Trigger (%):')}</span><input type="number" min="50" max="99" step="1" data-cpol="bagFullPct" value="${cPol.bagFullThresholdPct}" style="width:58px;height:24px;padding:0 5px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px"><span class="sfo-badge ${cPol.autoSellOnBagFull ? 'good' : ''}">${cPol.autoSellOnBagFull ? L('Automático · sem aprovação', 'Automatic · no approval') : L('Desativado', 'Disabled')}</span></div>`
+          + autoSellStatusHtml
           + `</div>`
           + `<div class="sfo-cmp" style="margin-bottom:6px"><div><b>${L('Recomendado:', 'Recommended:')}</b> <span class="sfo-badge good">★ ${esc(cleanModeLabel(recMode.mode))}</span>${isOverridden ? ` <span class="sfo-badge warn">${L('Sobrescrito', 'Overridden')}</span> <button class="b sm" data-cmode="auto" style="padding:2px 6px;font-size:10.5px">${L('Usar recomendado', 'Use recommended')}</button>` : ''}</div><div class="muted" style="margin-top:2px">${esc(recMode.reason)}</div></div>`
           + `<div class="muted small" style="margin-bottom:3px">${L('Destino da limpeza:', 'Cleanup target:')}</div>`
@@ -5982,7 +6152,48 @@
             + (ih.tips.length ? `<ul>${ih.tips.map((tp) => `<li>${esc(tp)}</li>`).join('')}</ul>` : `<div class="up">${L('Sem pendências urgentes.', 'No urgent issues.')}</div>`)
             + `</div>`).join('') + `</div>` : '')
         + `</div>`;
-      html += pane('teams', apvCard + recCard);
+      const livePetPlan = (GAME && GAME.B) ? evaluatePetLoadoutForMode(save, REC_MODE, save.heroes) : null;
+      const liveCaps = (livePetPlan && livePetPlan.currentCaps) || (LIVE_SIM_STATE && LIVE_SIM_STATE.caps) || null;
+      const liveModePetsCard = safeSection(L('Pets & Caps em Tempo Real', 'Live Pets & Caps'), () => {
+        if (!liveCaps && !livePetPlan) return '';
+        const dropPct = liveCaps ? Math.round(liveCaps.rawDrop * 100) : 0;
+        const dropEffPct = liveCaps ? Math.round(liveCaps.effectiveDrop * 100) : 0;
+        const dropCapPct = liveCaps ? Math.round(liveCaps.dropCap * 100) : 100;
+        const isFarm = REC_MODE === 'farm';
+        const capCls = !isFarm ? 'good' : (liveCaps && liveCaps.atDropCap ? 'warn' : 'good');
+        const petRows = (livePetPlan && Array.isArray(livePetPlan.assignments)) ? livePetPlan.assignments : [];
+        return `<div class="card"><div class="ch"><b>${ic('sparkles')} ${L('Pets & Caps em Tempo Real', 'Live Pets & Caps')} (${esc(modeDisplayLabel(REC_MODE))})</b><span>${LIVE_SIM_STATE.lastAt ? ago(LIVE_SIM_STATE.lastAt) : L('ao vivo', 'live')}</span></div>`
+          + `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">`
+          + `<span class="sfo-badge ${capCls}">${L('Drop', 'Drop')}: ${dropEffPct}%/${dropCapPct}%${dropPct > dropCapPct ? ` (${L('bruto', 'raw')} ${dropPct}% → CAP)` : ''}${!isFarm ? ` · ${L('peso 0% neste modo', '0% weight in mode')}` : ''}</span>`
+          + (liveCaps && isFarm ? `<span class="sfo-badge good">${L('Ouro', 'Gold')}: ${Math.round(liveCaps.effectiveGold * 100)}%/${Math.round(liveCaps.goldCap * 100)}%</span>` : '')
+          + (liveCaps && isFarm ? `<span class="sfo-badge good">${L('XP', 'XP')}: ${Math.round(liveCaps.effectiveXp * 100)}%/${Math.round(liveCaps.xpCap * 100)}%</span>` : '')
+          + `</div>`
+          + (livePetPlan ? `<div class="d" style="margin-bottom:5px">${esc(livePetPlan.summary)}</div>` : '')
+          + (petRows.length ? petRows.map((a) => `<div class="d" style="padding:2px 0"><b>${esc(a.heroName)}:</b> ${esc(a.fromPetName)} → <span class="${a.changed ? 'up' : ''}"><b>${esc(a.toPetName)}</b></span> <span class="muted">(${esc(a.reason)})</span></div>`).join('') : '')
+          + `<div class="acts" style="margin-top:6px"><button class="b pri sm" data-act="apply-mode-pets"${(!livePetPlan || !livePetPlan.changedCount) ? ' disabled' : ''}>${ic('sparkles')}${L('Aplicar pets recomendados (fila)', 'Apply recommended pets (queue)')}</button></div>`
+          + `</div>`;
+      });
+      const renderDepthsWallCard = () => {
+        const wb = (GAME && GAME.B) ? (DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(save, roles)) : null;
+        if (!wb) return '';
+        const dCls = wb.diagnosis === 'surv' ? 'warn' : 'bad';
+        const recRf = wb.recommendedReforge;
+        const recTag = reforgePriorityTag(wb.recommendedReforgeMode || 'dps');
+        return `<div class="card"><div class="ch"><b>${ic('hammer')} ${L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker')} (${L('Andar', 'Floor')} ${wb.floor})</b><span class="sfo-badge ${dCls}">${esc(wb.diagnosisLabel)}</span></div>`
+          + `<div class="d" style="margin-bottom:5px">${esc(wb.reason)}</div>`
+          + `<div class="sfo-cmp" style="margin-bottom:5px">`
+          + `<div><b>${L('Pets (Roster/estoque):', 'Pets (Roster/stock):')}</b> ${wb.petPlan ? esc(wb.petPlan.summary) : '—'}</div>`
+          + `<div><b>${L('Reforja [DPS]:', 'Reforge [DPS]:')}</b> ${wb.reforgeDps ? `${esc(stripTags(wb.reforgeDps.name || ''))} (+${Number(wb.reforgeDps.targetNetDpsPct || wb.reforgeDps.expDpsRawPct || 0).toFixed(1)}%)` : '—'}</div>`
+          + `<div><b>${L('Reforja [DPS+Sobrev.]:', 'Reforge [DPS+Surv.]:')}</b> ${wb.reforgeBalanced ? `${esc(stripTags(wb.reforgeBalanced.name || ''))} (+${Number(wb.reforgeBalanced.targetNetDpsPct || wb.reforgeBalanced.expDpsRawPct || 0).toFixed(1)}%)` : '—'}</div>`
+          + (recRf ? `<div class="up" style="margin-top:3px"><b>${L('Recomendado:', 'Recommended:')}</b> ${esc(recTag)} ${esc(recRf.hero || '')} — ${esc(stripTags(recRf.name || ''))} (${esc(recRf.beforeText || '—')} → ${esc(recRf.afterText || '—')})</div>` : '')
+          + `</div>`
+          + `<div class="acts">`
+          + `<button class="b sm" data-act="depths-apply-pets"${(!wb.petPlan || !wb.petPlan.changedCount) ? ' disabled' : ''}>${L('Aplicar pets (Profundezas)', 'Apply pets (Depths)')}</button>`
+          + `<button class="b pri sm" data-act="depths-apply-reforge"${!recRf ? ' disabled' : ''}>${L('Aplicar Reforja recomendada', 'Apply recommended Reforge')}</button>`
+          + `</div></div>`;
+      };
+      const depthsWallCard = REC_MODE === 'depths' ? safeSection(L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker'), renderDepthsWallCard) : '';
+      html += pane('teams', apvCard + liveModePetsCard + depthsWallCard + recCard);
     }
     // ---- Troca (Contas) (real tab, SOMENTE itens livres)
     if (tab === 'swap') {
@@ -6041,26 +6252,28 @@
 
       const dp = DUNGEONS_STATE.dungeonPlan;
       const wipeCls = !dp ? 'warn' : (dp.wipeRisk === 'high' ? 'bad' : (dp.wipeRisk === 'medium' ? 'warn' : 'good'));
-      const masmCard = safeSection(L('Masmorras', 'Dungeons'), () => `<div class="card"><div class="ch"><b>${ic('map')} ${L('Masmorras', 'Dungeons')}</b><span>${dp ? `${esc(dp.wipeRisk === 'high' ? L('Alto risco de wipe', 'High wipe risk') : dp.wipeRisk === 'medium' ? L('Fallback aplicado', 'Fallback applied') : L('Seguro', 'Safe'))} · ${DUNGEONS_STATE.runsDone.masmorras || 0} run(s)` : L('sob demanda', 'on demand')}</span></div>`
+      const masmCard = safeSection(L('Masmorras', 'Dungeons'), () => `<div class="card"><div class="ch"><b>${ic('map')} ${L('Masmorras', 'Dungeons')}</b><span>${dgCfg.runAllDungeonsAtOnce ? `<span class="sfo-badge good">${L('Todas em sequência', 'All sequentially')}</span> ` : ''}${dp ? `${esc(dp.wipeRisk === 'high' ? L('Alto risco de wipe', 'High wipe risk') : dp.wipeRisk === 'medium' ? L('Fallback aplicado', 'Fallback applied') : L('Seguro', 'Safe'))} · ${DUNGEONS_STATE.runsDone.masmorras || 0} run(s)` : L('sob demanda', 'on demand')}</span></div>`
+        + `<div class="sfo-opts" style="margin-bottom:6px"><label class="sw"><div><b>${L('Fazer todas de uma vez', 'Run all at once')}</b><span>${L('Encadeia sequencialmente todas as masmorras elegíveis na maior dificuldade segura (com lock anti-reentrância).', 'Chains all eligible dungeons sequentially at the highest safe difficulty (with anti-reentrancy lock).')}</span></div><input type="checkbox" class="tg" data-dg-auto="runAllDungeonsAtOnce"${dgCfg.runAllDungeonsAtOnce ? ' checked' : ''}></label></div>`
         + `<div class="seg" style="margin-bottom:5px">${dGoals.map(([id, lbl]) => `<button data-dgoal="${id}" class="${dgCfg.goal === id ? 'on' : ''}" aria-pressed="${dgCfg.goal === id}">${lbl}</button>`).join('')}</div>`
         + `<div class="seg" style="margin-bottom:6px">${dDiffs.map(([id, lbl]) => `<button data-dg-diff="${id}" class="${String(dgCfg.difficulty) === id ? 'on' : ''}" aria-pressed="${String(dgCfg.difficulty) === id}">${lbl}</button>`).join('')}</div>`
         + (dp ? `<div class="sfo-cmp" style="margin-bottom:6px"><div><span class="sfo-badge ${wipeCls}">${esc(dp.safe ? L('Liberado', 'Ready') : L('Bloqueado', 'Blocked'))}</span> <b>${esc(dp.label)}</b></div><div class="d">${esc(dp.summary)}</div>${dp.fallbackApplied && dp.fallbackNote ? `<div class="d" style="color:#ffd27d">↪ ${esc(dp.fallbackNote)}</div>` : ''}${dp.wipeWarning ? `<div class="d" style="color:#ff9b9b">⚠ ${esc(dp.wipeWarning)}</div>` : ''}</div>` : `<div class="muted small" style="margin-bottom:6px">${L('Escolha o objetivo e a dificuldade, depois clique em Simular para checar risco de wipe e entradas.', 'Pick goal and difficulty, then click Simulate to check wipe risk and entries.')}</div>`)
         + `<div class="acts">`
         + `<button class="b sm" data-act="dg-sim-masm"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('sparkles')}${L('Simular', 'Simulate')}</button>`
-        + `<button class="b pri sm" data-act="ops-dungeon"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('map')}${dgApvOn || assistOn ? L('Masmorra (fila)', 'Dungeon (queue)') : L('Executar Masmorra agora', 'Run Dungeon now')}`}</button>`
+        + `<button class="b pri sm" data-act="ops-dungeon"${(DUNGEONS_STATE.busy || DUNGEON_RUN_LOCK) ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('map')}${dgCfg.runAllDungeonsAtOnce ? (dgApvOn || assistOn ? L('Todas Masmorras (fila)', 'All Dungeons (queue)') : L('Fazer todas agora', 'Run all now')) : (dgApvOn || assistOn ? L('Masmorra (fila)', 'Dungeon (queue)') : L('Executar Masmorra agora', 'Run Dungeon now'))}`}</button>`
         + `</div></div>`);
 
       const expSlotsTotal = (() => { try { return (GAME && GAME.expSlots) ? GAME.expSlots(save) : 0; } catch (_) { return 0; } })();
       const expActiveRuns = (() => { try { return expRuns(save) || []; } catch (_) { return []; } })();
+      const expCollectable = getCollectableExpeditions(save);
       const expRecs = (EXP_SIM && Array.isArray(EXP_SIM.recommendations)) ? EXP_SIM.recommendations : [];
       const expAlerts = (EXP_SIM && Array.isArray(EXP_SIM.rosterAlerts)) ? EXP_SIM.rosterAlerts : [];
       const fTabs = [['xp', L('XP', 'XP')], ['gold', L('Ouro', 'Gold')], ['loot', 'Loot']];
       const hTabs = [4, 8, 12, 24];
-      const expCard = safeSection(L('Expedições', 'Expeditions'), () => `<div class="card"><div class="ch"><b>${ic('users')} ${L('Expedições (Roster livre)', 'Expeditions (Free Roster)')}</b><span>${EXP_SIM ? `${EXP_SIM.slotsUsed}/${EXP_SIM.slotsTotal} ${L('em uso', 'active')} · ${ago(EXP_SIM.at)}` : `${expActiveRuns.length}/${expSlotsTotal || '?'} ${L('slots', 'slots')}`}</span></div>`
-        + `<div class="muted small" style="margin-bottom:6px">${L('Prioriza heróis livres do <b>Roster</b> para não desmontar o trio ativo da Party.', 'Prioritizes free <b>Roster</b> heroes so the active Party trio stays intact.')}</div>`
+      const expCard = safeSection(L('Expedições', 'Expeditions'), () => `<div class="card"><div class="ch"><b>${ic('users')} ${L('Expedições (Roster livre)', 'Expeditions (Free Roster)')}</b><span>${expCollectable.length ? `<span class="sfo-badge good">✓ ${expCollectable.length} ${L('pronta(s)', 'ready')}</span> ` : ''}${EXP_SIM ? `${EXP_SIM.slotsUsed}/${EXP_SIM.slotsTotal} ${L('em uso', 'active')} · ${ago(EXP_SIM.at)}` : `${expActiveRuns.length}/${expSlotsTotal || '?'} ${L('slots', 'slots')}`}</span></div>`
+        + `<div class="muted small" style="margin-bottom:6px">${L('Prioriza heróis livres do <b>Roster</b> para não desmontar o trio ativo da Party. Coleta concluídas e reenvia slots vazios automaticamente.', 'Prioritizes free <b>Roster</b> heroes so the active Party trio stays intact. Auto-collects completed runs and refills empty slots.')}</div>`
         + `<div class="seg" style="margin-bottom:5px">${fTabs.map(([id, lbl]) => `<button data-expf2="${id}" class="${EXP_SIM_FOCUS === id ? 'on' : ''}" aria-pressed="${EXP_SIM_FOCUS === id}">${lbl}</button>`).join('')}</div>`
         + `<div class="seg" style="margin-bottom:6px">${hTabs.map((h) => `<button data-exph2="${h}" class="${EXP_SIM_HOURS === h ? 'on' : ''}" aria-pressed="${EXP_SIM_HOURS === h}">${h}h</button>`).join('')}</div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="exp-sim"${EXP_BUSY ? ' disabled' : ''}>${EXP_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Expedições', 'Simulate Expeditions')}`}</button></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b sm" data-act="exp-sim"${EXP_BUSY ? ' disabled' : ''}>${EXP_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Expedições', 'Simulate Expeditions')}`}</button><button class="b pri sm" data-act="exp-collect-resend"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('play')}${expCollectable.length ? L(`Coletar (${expCollectable.length}) & Reenviar`, `Collect (${expCollectable.length}) & Resend`) : L('Coletar & Reenviar', 'Collect & Resend')}</button></div>`
         + (expRecs.length
           ? expRecs.map((rec, i) => {
             const sCls = rec.successChancePct >= 100 ? 'good' : (rec.successChancePct >= 75 ? 'warn' : 'bad');
@@ -6106,7 +6319,21 @@
         + ((rSim.fallbackApplied || rSim.consecutiveLosses > 0) ? `<button class="b sm" data-act="dg-raid-reset">${ic('undo')}${L('Resetar fallback', 'Reset fallback')}</button>` : '')
         + `</div></div>`);
 
-      html += pane('dungeons', apvCard + controlCard + masmCard + expCard + raidCard);
+      const dgWallCard = (dgCfg.goal === 'profundezas' || (DEPTHS_WALL_STATE && DEPTHS_WALL_STATE.stuck))
+        ? safeSection(L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker'), () => {
+          const wb = (GAME && GAME.B) ? (DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(save, roles)) : null;
+          if (!wb) return '';
+          const dCls = wb.diagnosis === 'surv' ? 'warn' : 'bad';
+          const recRf = wb.recommendedReforge;
+          const recTag = reforgePriorityTag(wb.recommendedReforgeMode || 'dps');
+          return `<div class="card"><div class="ch"><b>${ic('hammer')} ${L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker')} (${L('Andar', 'Floor')} ${wb.floor})</b><span class="sfo-badge ${dCls}">${esc(wb.diagnosisLabel)}</span></div>`
+            + `<div class="d" style="margin-bottom:5px">${esc(wb.reason)}</div>`
+            + `<div class="sfo-cmp" style="margin-bottom:5px"><div><b>${L('Pets:', 'Pets:')}</b> ${wb.petPlan ? esc(wb.petPlan.summary) : '—'}</div>`
+            + (recRf ? `<div class="up"><b>${L('Reforja:', 'Reforge:')}</b> ${esc(recTag)} ${esc(recRf.hero || '')} — ${esc(stripTags(recRf.name || ''))} (${esc(recRf.beforeText || '—')} → ${esc(recRf.afterText || '—')})</div>` : '')
+            + `</div><div class="acts"><button class="b sm" data-act="depths-apply-pets"${(!wb.petPlan || !wb.petPlan.changedCount) ? ' disabled' : ''}>${L('Aplicar pets (Profundezas)', 'Apply pets (Depths)')}</button><button class="b pri sm" data-act="depths-apply-reforge"${!recRf ? ' disabled' : ''}>${L('Aplicar Reforja recomendada', 'Apply recommended Reforge')}</button></div></div>`;
+        })
+        : '';
+      html += pane('dungeons', apvCard + controlCard + masmCard + dgWallCard + expCard + raidCard);
     }
     // ---- Forja (refino, ascensão ★, Nima & Ferrão — sem masmorras/expedições)
     if (tab === 'forge') {
@@ -6285,21 +6512,7 @@
     act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
     if (tab === 'users' && USERS_PG) USERS_PG.bind(box);
     act('users', () => { USERS = null; render(); cloudUsers().then((u) => { USERS = u; USERS_ERR = ''; }, (e) => { USERS_ERR = e.message; }).then(() => render()); });
-    act('all', doAll); act('cl', doClean); act('cl-preview', previewCleanBag); act('cl-queue', enqueueCleanFromPreview); act('cl-autosell', () => {
-      checkAutoSellBagFull(liveSave(), { force: true }).then((r) => {
-        if (r && !r.ran && !r.assistantOnly && !r.error) {
-          const msg = r.reason === 'disabled'
-            ? L('Ative a venda automática primeiro.', 'Enable automatic selling first.')
-            : r.reason === 'no_rarities'
-              ? L('Selecione ao menos 1 raridade para vender automaticamente.', 'Select at least 1 rarity to auto-sell.')
-              : r.reason === 'busy'
-                ? L('Aguarde a tarefa atual terminar.', 'Wait for the current task to finish.')
-                : L('Nenhum item elegível para venda com os filtros atuais.', 'No eligible items to sell with the current filters.');
-          finishUiFeedback('warn', msg);
-        }
-        if (box && box.style.display !== 'none') render();
-      });
-    }); act('adv', () => advisorCycle(true)); act('undo', doUndo);
+    act('all', doAll); act('cl', doClean); act('cl-preview', previewCleanBag); act('cl-queue', enqueueCleanFromPreview); act('adv', () => advisorCycle(true)); act('undo', doUndo);
     act('pt', doPartyPlan); act('sl', doSellPlan);
     act('preview', () => previewPendingActions());
     act('improve-team', () => queueImproveTeam(getHomeImproveMode()));
@@ -6307,17 +6520,21 @@
     act('rec-skills', () => queueRecommendedSkills(REC_MODE));
     act('cross-sync', () => syncCrossAccountNow());
     act('shop-build', () => refreshMarketShoppingList(REC_MODE));
-    act('ops-dungeon', () => { const cfg = loadDungeonsConfig(); return runSelectedDungeonsCycle({ onlyMode: 'masmorras', goal: cfg.goal, difficulty: cfg.difficulty }); });
+    act('ops-dungeon', () => { const cfg = loadDungeonsConfig(); return runSelectedDungeonsCycle({ onlyMode: 'masmorras', goal: cfg.runAllDungeonsAtOnce ? 'all' : cfg.goal, difficulty: cfg.difficulty }); });
     act('ops-smith', () => queueBlacksmithPlan());
     act('ops-nima', () => runNimaFerraoSimulation(REC_MODE));
     act('fusion-sim', () => runFusionSimulation(REC_MODE));
     act('asc-sim', () => runAscensionSimulation(REC_MODE));
     act('exp-sim', () => runExpeditionSimulation());
+    act('exp-collect-resend', () => runSelectedDungeonsCycle({ onlyMode: 'expedicoes', force: true }));
+    act('apply-mode-pets', () => queueModePetSwaps(REC_MODE));
+    act('depths-apply-pets', () => { const wb = DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(liveSave(), loadRoles()); return queueModePetSwaps('depths', wb && wb.petPlan); });
+    act('depths-apply-reforge', () => queueDepthsWallReforge());
     act('dg-run-sel', () => runSelectedDungeonsCycle({ force: true }));
     act('dg-sim-masm', () => {
       const cfg = loadDungeonsConfig();
       DUNGEONS_STATE.busy = true; render();
-      buildDungeonPlanByGoal(liveSave(), cfg.goal, cfg.difficulty)
+      buildDungeonPlanByGoal(liveSave(), cfg.runAllDungeonsAtOnce ? 'all' : cfg.goal, cfg.difficulty)
         .then((dp) => { setStatus(dp.summary); })
         .catch((e) => setStatus(String(e && e.message || e)))
         .finally(() => { DUNGEONS_STATE.busy = false; if (box && box.style.display !== 'none') render(); });
@@ -6341,8 +6558,8 @@
       const cfg = loadDungeonsConfig();
       DUNGEONS_STATE.busy = true; render();
       Promise.all([
-        buildDungeonPlanByGoal(liveSave(), cfg.goal, cfg.difficulty).catch(() => null),
-        Promise.resolve().then(() => buildExpeditionSimulation(liveSave(), { focus: cfg.expFocus, hours: cfg.expHours })),
+        buildDungeonPlanByGoal(liveSave(), cfg.runAllDungeonsAtOnce ? 'all' : cfg.goal, cfg.difficulty).catch(() => null),
+        Promise.resolve().then(() => buildExpeditionSimulation(liveSave(), { focus: cfg.expFocus, hours: cfg.expHours, simulateAfterCollect: true })),
         Promise.resolve().then(() => buildIncursionSimulation(liveSave(), { raidMode: cfg.raidMode, raidDiff: cfg.raidDiff })),
       ]).then(() => { setStatus(L('Simulações de Dungeons atualizadas.', 'Dungeons simulations updated.')); })
         .finally(() => { DUNGEONS_STATE.busy = false; if (box && box.style.display !== 'none') render(); });
@@ -6350,6 +6567,7 @@
     box.querySelectorAll('input[data-dg-auto]').forEach((el) => el.addEventListener('change', () => {
       const k = el.dataset.dgAuto;
       saveDungeonsConfig({ [k]: el.checked });
+      if (k === 'runAllDungeonsAtOnce') DUNGEONS_STATE.dungeonPlan = null;
       render();
       setStatus(`${L('Automação atualizada:', 'Automation updated:')} ${k} = ${el.checked ? 'ON' : 'OFF'}`);
     }));
@@ -6389,7 +6607,7 @@
         setStatus(`${L('Prioridade da Reforja:', 'Reforge priority:')} ${reforgePriorityLabel(next)} ${reforgePriorityTag(next)} [${LOCAL_PROFILE()}]`);
       };
     });
-    box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); render(); fitPanel(); }; });
+    box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); scheduleLiveModeSimulation('mode_switch'); render(); fitPanel(); }; });
     box.querySelectorAll('[data-rec-apply]').forEach((b) => { b.onclick = () => queueRecommendedTeam(REC_MODE, +b.dataset.recApply); });
     box.querySelectorAll('[data-dgoal]').forEach((b) => { b.onclick = () => { DUNGEON_GOAL = b.dataset.dgoal; saveDungeonsConfig({ goal: b.dataset.dgoal }); DUNGEONS_STATE.dungeonPlan = null; render(); }; });
     box.querySelectorAll('[data-cross-send]').forEach((b) => { b.onclick = () => queueCrossAccountMail(+b.dataset.crossSend); });
@@ -6410,6 +6628,9 @@
         lsSet(ASSISTANT_KEY, el.checked);
         setBtn(); render();
         setStatus(el.checked ? 'Modo Assistente ativado (somente leitura): nenhum comando será enviado.' : 'Modo Assistente desativado.');
+        if (!el.checked && loadCleanPolicy().autoSellOnBagFull) {
+          triggerAutoSellCheck({ bypassCooldown: true, fromToggle: true });
+        }
       } else if (el.dataset.opt === 'approval') {
         lsSet(APPROVAL_KEY, el.checked);
         setBtn(); render();
@@ -6442,12 +6663,18 @@
       if (el.checked) cur.add(r); else cur.delete(r);
       saveCleanPolicy({ allowedRarities: [...cur] });
       render();
+      if (loadCleanPolicy().autoSellOnBagFull) {
+        triggerAutoSellCheck({ bypassCooldown: true, fromToggle: true });
+      }
     }));
     box.querySelectorAll('[data-cquick]').forEach((b) => { b.onclick = () => {
       const q = b.dataset.cquick;
       saveCleanPolicy({ allowedRarities: q === 'cr' ? [0, 1] : [] });
       render();
       setStatus(q === 'cr' ? L('Seleção rápida: Apenas Comum-Raro.', 'Quick pick: Common-Rare only.') : L('Seleção de raridades limpa.', 'Rarity selection cleared.'));
+      if (loadCleanPolicy().autoSellOnBagFull && q !== 'none') {
+        triggerAutoSellCheck({ bypassCooldown: true, fromToggle: true });
+      }
     }; });
     box.querySelectorAll('[data-cpol]').forEach((el) => el.addEventListener('change', () => {
       const k = el.dataset.cpol;
@@ -6462,12 +6689,17 @@
           const staleIdx = APPROVAL_QUEUE.findIndex((q) => q.category === 'auto_sell_bag_full');
           if (staleIdx >= 0) APPROVAL_QUEUE.splice(staleIdx, 1);
           render();
-          setStatus(L('Venda automática ATIVADA: itens elegíveis pelos filtros selecionados serão vendidos sem pedir aprovação.', 'Auto-sell ENABLED: eligible items matching selected filters will be sold without asking for approval.'));
+          setStatus(L('Venda automática ATIVADA: verificando bolsa para vender itens elegíveis sem pedir aprovação…', 'Auto-sell ENABLED: checking bag to sell eligible items without approval…'));
+          triggerAutoSellCheck({ bypassCooldown: true, fromToggle: true });
           return;
         }
       }
       else if (k === 'bagFullPct') saveCleanPolicy({ bagFullThresholdPct: +el.value });
       render();
+      if (loadCleanPolicy().autoSellOnBagFull && (k === 'bagFullPct' || k === 'includeSets' || k === 'unused' || k === 'sets' || k === 'keepSets')) {
+        triggerAutoSellCheck({ bypassCooldown: true, fromToggle: true });
+        return;
+      }
       setStatus(L('Política de limpeza atualizada. Gere uma nova prévia.', 'Cleanup policy updated. Generate a new preview.'));
     }));
     box.querySelectorAll('input[data-apv-chk]').forEach((el) => el.addEventListener('change', () => {
@@ -14250,13 +14482,14 @@
     });
   }
   setTimeout(() => { try { notifyDesktopApproval(); } catch (_) { /* idle */ } }, 4000);
+  setTimeout(() => { triggerAutoSellCheck({ fromTimer: true }); }, 5000);
+  sfoInterval(() => { triggerAutoSellCheck({ fromTimer: true }); }, 10000);
   sfoInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return;
     if (liveSave() && GAME) {
       publishRosterSnapshot();
       detectSchemaDrift(liveSave(), GAME);
       if (!BUSY && !APPROVAL_RUNNING) {
-        checkAutoSellBagFull(liveSave());
         if (anyDungeonAutoOn()) runSelectedDungeonsCycle({ fromAutoTick: true });
       }
     }
@@ -14732,14 +14965,24 @@
       try {
         sp = await buildBlacksmithPlanFull(liveSave(), loadRoles(), p.focus, mode);
       } catch (_) { sp = null; }
-      const smithQueued = !!(sp && sp.hasActions);
+      const smithHasActions = !!(sp && sp.hasActions);
+      let smithQueued = false;
       let queuedAdded = 0;
-      if (smithQueued) {
-        if (queueApprovalItem(buildBlacksmithQueueEntry(sp, p.focus))) queuedAdded++;
+      if (smithHasActions) {
+        if (queueApprovalItem(buildBlacksmithQueueEntry(sp, p.focus))) {
+          smithQueued = true;
+          queuedAdded++;
+        }
       }
+      const assistOnly = isAssistantMode();
       if (!p.hasActions) {
         const st = formatImproveTrioStatus(p.unified, APPROVAL_QUEUE);
-        if (smithQueued) {
+        if (smithHasActions && assistOnly) {
+          finishUiFeedback('warn', L(
+            `Modo Assistente ativo: Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) registrado como sugestão (0 enviado).`,
+            `Assistant Mode active: Blacksmith (${sp.totalActions} action(s) · ${sp.costText}) logged as suggestion (0 sent).`
+          ), { title: L('Assistente (somente leitura)', 'Assistant (read-only)') });
+        } else if (smithQueued) {
           finishUiFeedback('success', L(
             `Gear livre/skills: já otimizado · Ferreiro (${sp.totalActions} ação/ões · ${sp.costText}) enviado para a fila.`,
             `Free gear/skills: already optimal · Blacksmith (${sp.totalActions} action(s) · ${sp.costText}) queued for approval.`
@@ -15247,6 +15490,7 @@
   const DUNGEONS_CFG_DEFAULT = {
     goal: 'biblioteca',
     difficulty: 'auto',
+    runAllDungeonsAtOnce: false,
     autoMasmorras: false,
     autoExpedicoes: false,
     autoIncursao: false,
@@ -15259,6 +15503,7 @@
   const RAID_DIFF_NAMES_PT = ['Fácil', 'Médio', 'Difícil', 'Herói', 'Pesadelo'];
   const RAID_DIFF_NAMES_EN = ['Easy', 'Medium', 'Hard', 'Hero', 'Nightmare'];
   const DG_DIFF_NAMES = ['Normal', 'Difícil', 'Inferno'];
+  let DUNGEON_RUN_LOCK = false;
   const DUNGEONS_STATE = {
     busy: false,
     lastAutoAt: 0,
@@ -15285,6 +15530,7 @@
       return {
         goal,
         difficulty,
+        runAllDungeonsAtOnce: !!raw.runAllDungeonsAtOnce,
         autoMasmorras: !!raw.autoMasmorras,
         autoExpedicoes: !!raw.autoExpedicoes,
         autoIncursao: !!raw.autoIncursao,
@@ -15305,6 +15551,7 @@
     next.goal = ['biblioteca', 'forja', 'ninho', 'profundezas'].includes(next.goal) ? next.goal : 'biblioteca';
     const dStr = String(next.difficulty ?? 'auto');
     next.difficulty = ['auto', '0', '1', '2'].includes(dStr) ? dStr : 'auto';
+    next.runAllDungeonsAtOnce = !!next.runAllDungeonsAtOnce;
     next.expFocus = ['xp', 'gold', 'loot'].includes(next.expFocus) ? next.expFocus : 'xp';
     next.expHours = [4, 8, 12, 24].includes(Number(next.expHours)) ? Number(next.expHours) : 8;
     next.raidMode = next.raidMode === 'group' ? 'group' : 'solo';
@@ -15470,12 +15717,16 @@
     return sim;
   }
 
+  async function buildAllDungeonsPlan(save, difficulty = null) {
+    return buildDungeonPlanByGoal(save, 'all', difficulty);
+  }
   async function buildDungeonPlanByGoal(save, goal = DUNGEON_GOAL, difficulty = null) {
     if (typeof loadGame === 'function') await loadGame(setStatus);
     const sv = save || liveSave();
     if (!sv) throw new Error('Save não carregado.');
     const cfg = loadDungeonsConfig();
     const diffPref = difficulty != null ? String(difficulty) : cfg.difficulty;
+    const isAll = goal === 'all';
     if (goal === 'profundezas') {
       const D = await planDepths(setStatus);
       const safe = !!(D && D.pick);
@@ -15492,7 +15743,9 @@
     }
     const pd = await planDungeons(setStatus);
     const rx = goal === 'biblioteca' ? /bibliot|library|xp|livro/i : goal === 'forja' ? /forja|forge|p[óo]|min[ée]rio|gema/i : /ninho|nest|ovo|ouro|gold/i;
-    const rows = ((pd && pd.rows) || []).filter((r) => rx.test(`${r.id} ${r.name} ${r.blurb}`));
+    const rows = isAll
+      ? ((pd && pd.rows) || []).slice()
+      : ((pd && pd.rows) || []).filter((r) => rx.test(`${r.id} ${r.name} ${r.blurb}`));
     const safeIdxOf = (p) => (p == null ? -1 : (typeof p === 'object' ? Number(p.i) : Number(p)));
     const ready = [];
     const fallbackNotes = [];
@@ -15520,7 +15773,9 @@
     const fallbackApplied = fallbackNotes.length > 0;
     const fallbackNote = fallbackNotes.join(' · ');
     const entriesLeft = rows.reduce((a, r) => a + Number(r.entries || 0), 0);
-    const goalLbl = goal === 'biblioteca' ? L('Biblioteca (XP/livros)', 'Library (XP/books)') : goal === 'forja' ? L('Forja (pó/minério/gemas)', 'Forge (dust/ore/gems)') : L('Ninho (ovos/ouro)', 'Nest (eggs/gold)');
+    const goalLbl = isAll
+      ? L('Todas as Masmorras (sequencial)', 'All Dungeons (sequential)')
+      : goal === 'biblioteca' ? L('Biblioteca (XP/livros)', 'Library (XP/books)') : goal === 'forja' ? L('Forja (pó/minério/gemas)', 'Forge (dust/ore/gems)') : L('Ninho (ovos/ouro)', 'Nest (eggs/gold)');
     const safe = ready.length > 0;
     const wipeRisk = !safe && rows.some((r) => r.entries > 0) ? 'high' : (fallbackApplied ? 'medium' : 'low');
     const wipeWarning = !safe && rows.some((r) => r.entries > 0)
@@ -15530,7 +15785,7 @@
       ? ready.map((r) => `${r.name}: ${r.entries}× em ${diffName(r.pick)}`).join(' · ')
       : (wipeWarning || L(`Sem entradas disponíveis para ${goalLbl}.`, `No entries available for ${goalLbl}.`));
     const out = {
-      goal, difficulty: diffPref, label: goalLbl, rows: ready, allMatched: rows, safe,
+      goal, allAtOnce: isAll, difficulty: diffPref, label: goalLbl, rows: ready, allMatched: rows, safe,
       fallbackApplied, fallbackNote,
       wipeRisk, wipeWarning, entriesLeft,
       summary: fallbackApplied ? `${baseSummary} · fallback: ${fallbackNote}` : baseSummary,
@@ -15563,73 +15818,128 @@
     const blocked = [];
     const assistOn = isAssistantMode();
     const dgApvOn = !!cfg.requireApproval;
-    const sv = liveSave();
+    let sv = liveSave();
     const showDgFb = !o.fromAutoTick;
     if (showDgFb) {
       beginUiFeedback(L('Executando Dungeons…', 'Running Dungeons…'), { step: L('Avaliando modos selecionados…', 'Evaluating selected modes…') });
       if (box && box.style.display !== 'none') render();
     }
     try {
-      // Priority #1: Expedições (uses free Roster heroes without dismantling active Party)
+      if (sv && (!GAME || !GAME.B) && typeof loadGame === 'function') {
+        try { await loadGame(() => {}); sv = liveSave() || sv; } catch (_) { /* continue with fallback */ }
+      }
+      // Priority #1: Expedições (coleta concluídas + libera Roster + reenvia slots vazios sem desmontar a Party)
       if (doExp && modeReady('expedicoes')) {
         try {
-          const ex = buildExpeditionSimulation(sv, { focus: cfg.expFocus, hours: cfg.expHours });
-          const best = ex && Array.isArray(ex.recommendations) ? ex.recommendations[0] : null;
-          if (!best || ex.slotsFree <= 0) {
+          const readyToCollect = getCollectableExpeditions(sv);
+          const ex = buildExpeditionSimulation(sv, {
+            focus: cfg.expFocus,
+            hours: cfg.expHours,
+            simulateAfterCollect: readyToCollect.length > 0,
+          });
+          const recsToSend = (ex && Array.isArray(ex.recommendations)) ? ex.recommendations.slice(0, Math.max(0, ex.slotsFree || 0)) : [];
+          const hasCollect = readyToCollect.length > 0;
+          const hasSend = recsToSend.length > 0;
+          if (!hasCollect && !hasSend) {
             blocked.push(`Expedições: ${ex && ex.slotsFree <= 0 ? L('sem slots livres', 'no free slots') : ((ex && ex.blockedReason) || L('sem heróis livres no Roster', 'no free Roster heroes'))}`);
           } else {
-            const reqMin = Number(best.minLevel || 1);
-            const underLv = best.team.filter((h) => getHeroLevel(h) < reqMin);
-            if (underLv.length) {
-              blocked.push(`Expedições: ${L('bloqueado por nível mínimo', 'blocked by minimum level')} (${underLv.map((h) => `${h.name} Nv ${getHeroLevel(h)} < ${reqMin}`).join(', ')})`);
-            } else {
-              if (best.fallbackApplied && best.fallbackNote) {
-                forgeLogAdd(`Expedições (fallback): ${best.fallbackNote}`);
+            const titleBits = [];
+            if (hasCollect) titleBits.push(L(`Coletar ${readyToCollect.length}`, `Collect ${readyToCollect.length}`));
+            if (hasSend) titleBits.push(L(`Enviar ${recsToSend.length}`, `Send ${recsToSend.length}`));
+            const topRec = recsToSend[0] || null;
+            const details = [];
+            for (const run of readyToCollect) {
+              const rName = (() => { try { return mapName(run.mapId); } catch (_) { return run.mapId; } })();
+              details.push(`${L('Coletar concluída', 'Collect completed')}: ${rName}`);
+            }
+            for (const rec of recsToSend) {
+              details.push(`${L('Enviar (Roster)', 'Send (Roster)')}: ${rec.team.map((h) => `${h.name} (Lv ${h.level})`).join(', ')} → ${rec.mapName} (${rec.focusLabel} · ${rec.hours}h · ${L('req. Nv', 'req. Lv')} ${rec.minLevel || 1} · ${rec.successChancePct}%)`);
+              if (rec.fallbackApplied && rec.fallbackNote) {
+                details.push(`↪ ${rec.fallbackNote}`);
+                forgeLogAdd(`Expedições (fallback): ${rec.fallbackNote}`);
               }
-              const uids = best.team.map((h) => h.uid);
-              actions.push({
-                mode: 'expedicoes',
-                category: `exp_${best.mapId}_${uids.join('_')}`,
-                categoryLabel: L('Expedição', 'Expedition'),
-                title: `${best.mapName} (${best.focusLabel} · ${best.hours}h · ${L('req. Nv', 'req. Lv')} ${reqMin})`,
-                details: [
-                  `${L('Formação (Roster)', 'Lineup (Roster)')}: ${best.team.map((h) => `${h.name} (Lv ${h.level})`).join(', ')}`,
-                  `${L('Sucesso est.', 'Est. success')}: ${best.successChancePct}% · ${L('Recompensa', 'Reward')}: ${best.expectedReward}`,
-                  ...(best.fallbackApplied && best.fallbackNote ? [`↪ ${best.fallbackNote}`] : []),
-                  ...(best.alerts.length ? [`⚠ ${best.alerts.join(' · ')}`] : []),
-                ],
-                cost: best.ticket ? `ticket +${best.ticket.pct}%` : L('0 ouro (Roster)', '0 gold (Roster)'),
-                gainTxt: `${best.successChancePct}% · ${best.expectedReward}`,
-                effPct: best.successChancePct,
-                execute: async () => {
-                  const curSv = liveSave();
-                  if (curSv && Array.isArray(curSv.roster)) {
-                    const liveTeam = uids.map((u) => curSv.roster.find((h) => h && h.uid === u)).filter(Boolean);
-                    if (liveTeam.length !== uids.length || liveTeam.some((h) => getHeroLevel(h) < reqMin)) {
-                      throw new Error(L(`Expedição cancelada: herói abaixo do nível mínimo (${reqMin}) ou fora do Roster.`, `Expedition cancelled: hero below minimum level (${reqMin}) or not in Roster.`));
-                    }
+              if (rec.alerts && rec.alerts.length) details.push(`⚠ ${rec.alerts.join(' · ')}`);
+            }
+            actions.push({
+              mode: 'expedicoes',
+              category: 'exp_cycle',
+              categoryLabel: L('Expedições', 'Expeditions'),
+              title: `${titleBits.join(' + ')}${topRec ? ` · ${topRec.mapName}` : ''}`,
+              details,
+              cost: hasSend && recsToSend.some((r) => r.ticket) ? L('ticket opcional (Roster)', 'optional ticket (Roster)') : L('0 ouro (Roster)', '0 gold (Roster)'),
+              gainTxt: topRec ? `${topRec.successChancePct}% · ${topRec.expectedReward}` : L('recompensas + liberar Roster', 'rewards + free Roster'),
+              effPct: topRec ? topRec.successChancePct : 100,
+              execute: async () => {
+                const logBits = [];
+                let collectedCount = 0;
+                let stillWaiting = 0;
+                const colList = getCollectableExpeditions(liveSave());
+                for (const run of colList) {
+                  const rName = (() => { try { return mapName(run.mapId); } catch (_) { return run.mapId; } })();
+                  const cr = await sendCmd({ type: 'expCollect', id: run.id });
+                  if (cr && cr.error) {
+                    logBits.push(`${L('Coleta falhou', 'Collect failed')} (${rName}): ${gameMsg(cr.error)}`);
+                    continue;
+                  }
+                  await waitUntil(() => !expRuns(liveSave()).some((x) => x.id === run.id && x.result), 3);
+                  if (expRuns(liveSave()).some((x) => x.id === run.id)) {
+                    stillWaiting++;
+                    logBits.push(`${rName}: ${L('restante aguarda espaço na bolsa', 'rest waiting for bag space')}`);
+                  } else {
+                    collectedCount++;
+                    DUNGEONS_STATE.runsDone.expedicoes++;
+                    logBits.push(`${L('Coletada', 'Collected')}: ${rName}`);
+                  }
+                }
+                let sentCount = 0;
+                let curSv = liveSave();
+                const exNow = buildExpeditionSimulation(curSv, { focus: cfg.expFocus, hours: cfg.expHours });
+                const maxSend = Math.max(0, exNow.slotsFree || 0);
+                for (const rec of (exNow.recommendations || []).slice(0, maxSend)) {
+                  curSv = liveSave() || curSv;
+                  const partySet = new Set((curSv.heroes || []).map((h) => h && h.uid).filter((u) => u != null));
+                  const reqMin = Math.max(1, Number(rec.minLevel || 1));
+                  const uids = rec.team.map((h) => h.uid);
+                  if (uids.some((u) => partySet.has(u))) {
+                    logBits.push(`${L('Ignorado (herói na Party ativa)', 'Skipped (hero in active Party)')}: ${rec.mapName}`);
+                    continue;
+                  }
+                  const liveTeam = Array.isArray(curSv.roster) ? uids.map((u) => curSv.roster.find((h) => h && h.uid === u)).filter(Boolean) : [];
+                  if (Array.isArray(curSv.roster) && (liveTeam.length !== uids.length || liveTeam.some((h) => getHeroLevel(h) < reqMin))) {
+                    logBits.push(`${L('Ignorado (nível mínimo / fora do Roster)', 'Skipped (min level / not in Roster)')}: ${rec.mapName} (Nv ${reqMin}+)`);
+                    continue;
                   }
                   if (GAME && typeof GAME.expPrev === 'function') {
-                    const pvCheck = GAME.expPrev(curSv || sv, { mapId: best.mapId, focus: best.focus, hours: best.hours, heroUids: uids });
-                    if (typeof pvCheck === 'string') throw new Error(pvCheck);
+                    const pvCheck = GAME.expPrev(curSv, { mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids });
+                    if (typeof pvCheck === 'string') {
+                      logBits.push(`${L('Bloqueado pelo jogo', 'Blocked by game')}: ${pvCheck}`);
+                      continue;
+                    }
                   }
-                  const r = await sendCmd({ type: 'expSend', mapId: best.mapId, focus: best.focus, hours: best.hours, heroUids: uids, ...(best.ticket ? { ticket: best.ticket.id } : {}) });
-                  if (r && r.error) throw new Error(gameMsg(r.error));
+                  const sr = await sendCmd({ type: 'expSend', mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids, ...(rec.ticket ? { ticket: rec.ticket.id } : {}) });
+                  if (sr && sr.error) {
+                    logBits.push(`${L('Envio falhou', 'Dispatch failed')} (${rec.mapName}): ${gameMsg(sr.error)}`);
+                    continue;
+                  }
+                  sentCount++;
                   DUNGEONS_STATE.runsDone.expedicoes++;
-                  return `${L('Expedição', 'Expedition')} (${best.successChancePct}% · runs: ${DUNGEONS_STATE.runsDone.expedicoes}): ${best.team.map((h) => h.name).join(', ')} → ${best.mapName}`;
-                },
-              });
-            }
+                  logBits.push(`${L('Enviada', 'Sent')}: ${rec.team.map((h) => h.name).join(', ')} → ${rec.mapName} (${rec.successChancePct}%)`);
+                }
+                EXP_SIM = null;
+                return `${L('Expedições', 'Expeditions')} (${collectedCount} ${L('coletada(s)', 'collected')}, ${sentCount} ${L('enviada(s)', 'sent')}${stillWaiting ? `, ${stillWaiting} ${L('pendente(s)', 'pending')}` : ''}): ${logBits.join(' · ') || 'OK'}`;
+              },
+            });
           }
         } catch (e) { blocked.push(`Expedições: ${e && e.message || e}`); }
       }
-      // Priority #2: Masmorras (highest safe difficulty, automatic wipe fallback)
+      // Priority #2: Masmorras (highest safe difficulty, automatic wipe fallback, optional "all at once" sequential + anti-reentrancy lock)
       if (doMasm && modeReady('masmorras')) {
-        if (sv && sv.dungeon) {
-          blocked.push(`Masmorras: ${L('run ativa em andamento', 'active run in progress')}`);
+        if (DUNGEON_RUN_LOCK || (sv && sv.dungeon) || fightOn()) {
+          blocked.push(`Masmorras: ${L('run ativa em andamento / lock anti-reentrância', 'active run in progress / anti-reentrancy lock')}`);
         } else {
           try {
-            const dp = await buildDungeonPlanByGoal(sv, o.goal || cfg.goal, o.difficulty != null ? o.difficulty : cfg.difficulty);
+            const targetGoal = o.goal || (cfg.runAllDungeonsAtOnce ? 'all' : cfg.goal);
+            const dp = await buildDungeonPlanByGoal(sv, targetGoal, o.difficulty != null ? o.difficulty : cfg.difficulty);
             if (dp.fallbackApplied && dp.fallbackNote) {
               forgeLogAdd(`Masmorras (fallback wipe): ${dp.fallbackNote}`);
             }
@@ -15639,26 +15949,34 @@
               actions.push({
                 mode: 'masmorras',
                 category: 'dungeon_' + dp.goal,
-                categoryLabel: L('Masmorra', 'Dungeon'),
+                categoryLabel: dp.allAtOnce ? L('Masmorras (Todas)', 'Dungeons (All)') : L('Masmorra', 'Dungeon'),
                 title: dp.label,
                 details: [
                   dp.summary,
                   ...(dp.fallbackApplied && dp.fallbackNote ? [`⚠ ${dp.fallbackNote}`] : []),
-                  L('Parada de segurança: risco de wipe / 2 derrotas seguidas.', 'Safety stop: wipe risk / 2 consecutive losses.'),
+                  L('Parada de segurança: risco de wipe / 2 derrotas seguidas. Lock anti-reentrância ativo.', 'Safety stop: wipe risk / 2 consecutive losses. Anti-reentrancy lock active.'),
                 ],
                 cost: L('entradas diárias', 'daily entries'),
-                gainTxt: dp.goal === 'biblioteca' ? 'XP / livros' : dp.goal === 'forja' ? 'pó / minério / gemas' : dp.goal === 'ninho' ? 'ovos / ouro' : 'andares Profundezas',
+                gainTxt: dp.allAtOnce ? L('todas elegíveis em sequência', 'all eligible sequentially') : (dp.goal === 'biblioteca' ? 'XP / livros' : dp.goal === 'forja' ? 'pó / minério / gemas' : dp.goal === 'ninho' ? 'ovos / ouro' : 'andares Profundezas'),
                 effPct: 100,
                 execute: async () => {
-                  if (dp.goal === 'profundezas') {
-                    const parts = [];
-                    await runDepths(dp.raw, parts, setStatus);
-                    DUNGEONS_STATE.runsDone.masmorras++;
-                    return `${L('Profundezas', 'Depths')} (runs: ${DUNGEONS_STATE.runsDone.masmorras}): ${parts.join(' · ') || 'OK'}`;
+                  if (DUNGEON_RUN_LOCK || (liveSave() && liveSave().dungeon) || fightOn()) {
+                    throw new Error(L('Outra masmorra já está em execução (lock anti-reentrância).', 'Another dungeon is already running (anti-reentrancy lock).'));
                   }
-                  const r = await runDungeons({ rows: dp.rows }, setStatus);
-                  DUNGEONS_STATE.runsDone.masmorras += (r && r.done && r.done.length) ? r.done.length : 1;
-                  return `${dp.label}${dp.fallbackApplied && dp.fallbackNote ? ` [${dp.fallbackNote}]` : ''} (runs: ${DUNGEONS_STATE.runsDone.masmorras}): ${(r.done && r.done.join(' · ')) || (r.errs && r.errs.join(' · ')) || 'OK'}`;
+                  DUNGEON_RUN_LOCK = true;
+                  try {
+                    if (dp.goal === 'profundezas') {
+                      const parts = [];
+                      await runDepths(dp.raw, parts, setStatus);
+                      DUNGEONS_STATE.runsDone.masmorras++;
+                      return `${L('Profundezas', 'Depths')} (runs: ${DUNGEONS_STATE.runsDone.masmorras}): ${parts.join(' · ') || 'OK'}`;
+                    }
+                    const r = await runDungeons({ rows: dp.rows }, setStatus);
+                    DUNGEONS_STATE.runsDone.masmorras += (r && r.done && r.done.length) ? r.done.length : 1;
+                    return `${dp.label}${dp.fallbackApplied && dp.fallbackNote ? ` [${dp.fallbackNote}]` : ''} (runs: ${DUNGEONS_STATE.runsDone.masmorras}): ${(r.done && r.done.join(' · ')) || (r.errs && r.errs.join(' · ')) || 'OK'}`;
+                  } finally {
+                    DUNGEON_RUN_LOCK = false;
+                  }
                 },
               });
             }
@@ -15825,25 +16143,48 @@
     } catch (_) { /* ignore */ }
     return 1;
   }
+  function getCollectableExpeditions(save) {
+    const sv = save || liveSave();
+    if (!sv) return [];
+    const now = Date.now();
+    return expRuns(sv).filter((r) => r && (!!r.result || (Number(r.endAt) > 0 && now >= Number(r.endAt))));
+  }
   function buildExpeditionSimulation(save, opts) {
     const sv = save || liveSave();
     const o = opts || {};
     const focus = ['xp', 'gold', 'loot'].includes(o.focus) ? o.focus : EXP_SIM_FOCUS;
     const hours = [4, 8, 12, 24].includes(Number(o.hours)) ? Number(o.hours) : EXP_SIM_HOURS;
-    if (!sv) return { at: Date.now(), focus, hours, slotsTotal: 0, slotsUsed: 0, slotsFree: 0, activeRuns: [], availableCount: 0, recommendations: [], rosterAlerts: [], blockedReason: '' };
+    if (!sv) return { at: Date.now(), focus, hours, slotsTotal: 0, slotsUsed: 0, slotsFree: 0, activeRuns: [], collectableRuns: [], collectableCount: 0, availableCount: 0, recommendations: [], rosterAlerts: [], blockedReason: '' };
 
     const partyUids = new Set((sv.heroes || []).map((h) => h && h.uid).filter((u) => u != null));
     const activeRuns = (() => { try { return expRuns(sv) || []; } catch (_) { return []; } })();
+    const collectableRuns = getCollectableExpeditions(sv);
+    const collectableIds = new Set(collectableRuns.map((r) => r.id));
+    const simCollect = !!o.simulateAfterCollect && collectableRuns.length > 0;
     const busyExpUids = new Set();
+    const returnedHeroes = [];
     for (const r of activeRuns) {
+      if (simCollect && collectableIds.has(r.id)) {
+        for (const h of ((r && r.heroes) || [])) {
+          if (h && !partyUids.has(h.uid)) returnedHeroes.push(h);
+        }
+        continue;
+      }
       for (const h of ((r && r.heroes) || [])) if (h && h.uid != null) busyExpUids.add(h.uid);
       for (const u of ((r && r.heroUids) || [])) busyExpUids.add(u);
     }
     const slotsTotal = (() => { try { return (GAME && GAME.expSlots) ? GAME.expSlots(sv) : 2; } catch (_) { return 2; } })();
-    const slotsFree = Math.max(0, slotsTotal - activeRuns.length);
+    const effectiveActive = simCollect ? Math.max(0, activeRuns.length - collectableRuns.length) : activeRuns.length;
+    const slotsFree = Math.max(0, slotsTotal - effectiveActive);
 
     // Strictly use Roster heroes NOT in active Party and NOT already dispatched
-    const availableRoster = (sv.roster || []).filter((h) => h && !partyUids.has(h.uid) && !busyExpUids.has(h.uid));
+    const seenRosterUids = new Set();
+    const availableRoster = [];
+    for (const h of [...(sv.roster || []), ...returnedHeroes]) {
+      if (!h || partyUids.has(h.uid) || busyExpUids.has(h.uid) || seenRosterUids.has(h.uid)) continue;
+      seenRosterUids.add(h.uid);
+      availableRoster.push(h);
+    }
     const readinessMap = new Map();
     const rosterAlerts = [];
     for (const h of availableRoster) {
@@ -16034,6 +16375,8 @@
       at: Date.now(), focus, hours,
       slotsTotal, slotsUsed: activeRuns.length, slotsFree,
       activeRuns: activeRuns.map((r) => ({ id: r.id, mapId: r.mapId, mapName: (() => { try { return mapName(r.mapId); } catch (_) { return r.mapId; } })(), done: !!r.result })),
+      collectableRuns: collectableRuns.map((r) => ({ id: r.id, mapId: r.mapId, mapName: (() => { try { return mapName(r.mapId); } catch (_) { return r.mapId; } })() })),
+      collectableCount: collectableRuns.length,
       availableCount: availableRoster.length,
       recommendations,
       rosterAlerts,
@@ -16141,13 +16484,21 @@
         cost: 'entradas diárias',
         gainTxt: goal === 'biblioteca' ? 'XP / livros' : goal === 'forja' ? 'pó / minério / gemas' : goal === 'ninho' ? 'ovos / ouro' : 'andares Profundezas',
         execute: async () => {
-          if (goal === 'profundezas') {
-            const parts = [];
-            await runDepths(dp.raw, parts, setStatus);
-            return parts.join(' · ') || 'Profundezas iniciada.';
+          if (DUNGEON_RUN_LOCK || (liveSave() && liveSave().dungeon) || fightOn()) {
+            throw new Error(L('Outra masmorra já está em execução (lock anti-reentrância).', 'Another dungeon is already running (anti-reentrancy lock).'));
           }
-          const r = await runDungeons({ rows: dp.rows }, setStatus);
-          return (r.done && r.done.join(' · ')) || (r.errs && r.errs.join(' · ')) || 'Masmorra finalizada.';
+          DUNGEON_RUN_LOCK = true;
+          try {
+            if (goal === 'profundezas') {
+              const parts = [];
+              await runDepths(dp.raw, parts, setStatus);
+              return parts.join(' · ') || 'Profundezas iniciada.';
+            }
+            const r = await runDungeons({ rows: dp.rows }, setStatus);
+            return (r.done && r.done.join(' · ')) || (r.errs && r.errs.join(' · ')) || 'Masmorra finalizada.';
+          } finally {
+            DUNGEON_RUN_LOCK = false;
+          }
         },
       });
       setStatus(`Plano de ${dp.label} enviado para a Fila de Aprovação.`);
@@ -17201,7 +17552,497 @@
     return true;
   }
 
-  window.__sfoDebug = { VERSION, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  // ============================================================== Real-time Mode Simulation, Drop Caps, Pets & Depths Wall-Breaker
+  const LIVE_SIM_STATE = {
+    lastSig: '',
+    lastAt: 0,
+    timer: null,
+    mode: 'farm',
+    caps: null,
+    petPlan: null,
+    teamLive: null,
+    depthsWall: null,
+  };
+  let DEPTHS_WALL_STATE = null;
+
+  function getPetStatsSafe(pet) {
+    const out = { dropPct: 0, goldPct: 0, xpPct: 0, atkPct: 0, critPct: 0, hpPct: 0, defPct: 0, elemPct: 0, element: '', name: (pet && (pet.name || pet.speciesId)) || 'Pet' };
+    if (!pet) return out;
+    const sp = (GAME && GAME.SPECIES && GAME.SPECIES[pet.speciesId]) || null;
+    if (sp && sp.name) out.name = sp.name;
+    if (sp && sp.element) out.element = normEl(sp.element);
+    let raw = null;
+    try {
+      if (GAME && typeof GAME.petStats === 'function') raw = GAME.petStats(pet.speciesId, pet.rarity || 0);
+    } catch (_) { raw = null; }
+    const mergeObj = (o, scale = 1) => {
+      if (!o || typeof o !== 'object') return;
+      if (Number.isFinite(Number(o.dropPct))) out.dropPct += Number(o.dropPct) * scale;
+      if (Number.isFinite(Number(o.drop))) out.dropPct += Number(o.drop) * scale;
+      if (Number.isFinite(Number(o.goldPct))) out.goldPct += Number(o.goldPct) * scale;
+      if (Number.isFinite(Number(o.gold))) out.goldPct += Number(o.gold) * scale;
+      if (Number.isFinite(Number(o.xpPct))) out.xpPct += Number(o.xpPct) * scale;
+      if (Number.isFinite(Number(o.xp))) out.xpPct += Number(o.xp) * scale;
+      if (Number.isFinite(Number(o.atkPct))) out.atkPct += Number(o.atkPct) * scale;
+      if (Number.isFinite(Number(o.matkPct))) out.atkPct += Number(o.matkPct) * scale;
+      if (Number.isFinite(Number(o.critPct))) out.critPct += Number(o.critPct) * scale;
+      if (Number.isFinite(Number(o.crit))) out.critPct += Number(o.crit) * scale;
+      if (Number.isFinite(Number(o.hpPct))) out.hpPct += Number(o.hpPct) * scale;
+      if (Number.isFinite(Number(o.defPct))) out.defPct += Number(o.defPct) * scale;
+      if (Number.isFinite(Number(o.elemPct))) out.elemPct += Number(o.elemPct) * scale;
+      if (Number.isFinite(Number(o.elemDmg))) out.elemPct += Number(o.elemDmg) * scale;
+      if (Number.isFinite(Number(o.dmgPct))) out.elemPct += Number(o.dmgPct) * scale;
+    };
+    if (raw && typeof raw === 'object') {
+      mergeObj(raw, 1);
+    } else if (sp) {
+      const rarScale = 1 + Math.max(0, Number(pet.rarity || 0)) * 0.25;
+      mergeObj(sp.util, rarScale);
+      if ((pet.rarity || 0) >= 3) mergeObj(sp.combat, rarScale);
+      if (sp.element && out.elemPct === 0) out.elemPct = 0.04 * rarScale;
+    }
+    return out;
+  }
+
+  function applyFarmBonusCap(raw, cap, excessWeight) {
+    const val = Math.max(0, Number(raw || 0));
+    const c = Math.max(0, Number(cap || 1));
+    const exW = Math.max(0, Number(excessWeight || 0));
+    const clamped = Math.min(c, val);
+    const overflow = Math.max(0, val - c);
+    return {
+      raw: val,
+      effective: clamped,
+      overflow,
+      atCap: val >= c - 1e-6,
+      weighted: clamped + overflow * exW,
+    };
+  }
+
+  function computePartyBonusCaps(save, heroesOverride, petOverrideMap) {
+    const sv = save || liveSave() || {};
+    const capsCfg = (BALANCE_CONFIG && BALANCE_CONFIG.farmBonusCaps) || { dropBonus: 1.0, goldBonus: 2.0, xpBonus: 2.0, excessDropWeight: 0.0, softExcessDecay: 0.15 };
+    const dropCap = Number.isFinite(Number(capsCfg.dropBonus)) ? Number(capsCfg.dropBonus) : 1.0;
+    const goldCap = Number.isFinite(Number(capsCfg.goldBonus)) ? Number(capsCfg.goldBonus) : 2.0;
+    const xpCap = Number.isFinite(Number(capsCfg.xpBonus)) ? Number(capsCfg.xpBonus) : 2.0;
+    const excessDropW = Number.isFinite(Number(capsCfg.excessDropWeight)) ? Number(capsCfg.excessDropWeight) : 0.0;
+    const softDecay = Number.isFinite(Number(capsCfg.softExcessDecay)) ? Number(capsCfg.softExcessDecay) : 0.15;
+
+    const hs = (Array.isArray(heroesOverride) && heroesOverride.length) ? heroesOverride : (sv.heroes || []);
+    const allPets = Array.isArray(sv.pets) ? sv.pets : [];
+    const petByUid = new Map(allPets.filter((p) => p && p.uid != null).map((p) => [p.uid, p]));
+
+    let rawDrop = 0, rawGold = 0, rawXp = 0;
+    let petDrop = 0, petGold = 0, petXp = 0;
+    let hasX5 = false;
+    const virtHeroes = hs.map((h) => {
+      if (!h) return h;
+      const pUid = (petOverrideMap && petOverrideMap.has(h.uid)) ? petOverrideMap.get(h.uid) : h.petUid;
+      return (pUid !== h.petUid) ? Object.assign({}, h, { petUid: pUid }) : h;
+    });
+    const vSave = petOverrideMap ? Object.assign({}, sv, { heroes: virtHeroes }) : sv;
+
+    for (const h of virtHeroes) {
+      if (!h) continue;
+      let st = null;
+      try { if (GAME && typeof GAME.X5 === 'function') st = GAME.X5(vSave, h); } catch (_) { st = null; }
+      if (st) {
+        hasX5 = true;
+        rawDrop = Math.max(rawDrop, Number(st.dropBonus || 0));
+        rawGold = Math.max(rawGold, Number(st.goldBonus || 0));
+        const fxXp = Number((st.fx && st.fx.xp) || 0);
+        rawXp = Math.max(rawXp, fxXp);
+      }
+      if (h.petUid != null) {
+        const pt = petByUid.get(h.petUid);
+        if (pt) {
+          const ps = getPetStatsSafe(pt);
+          petDrop += ps.dropPct;
+          petGold += ps.goldPct;
+          petXp += ps.xpPct;
+        }
+      }
+    }
+    if (!hasX5) {
+      rawDrop = petDrop;
+      rawGold = petGold;
+      rawXp = petXp;
+    } else {
+      // If GAME.X5 already includes equipped pet bonuses, only add delta when petOverrideMap was given without X5 reflecting petStats
+      rawDrop = Math.max(rawDrop, petDrop);
+      rawGold = Math.max(rawGold, petGold);
+      rawXp = Math.max(rawXp, petXp);
+    }
+
+    const drop = applyFarmBonusCap(rawDrop, dropCap, excessDropW);
+    const gold = applyFarmBonusCap(rawGold, goldCap, softDecay);
+    const xp = applyFarmBonusCap(rawXp, xpCap, softDecay);
+    return {
+      dropCap,
+      goldCap,
+      xpCap,
+      rawDrop: +drop.raw.toFixed(4),
+      effectiveDrop: +drop.effective.toFixed(4),
+      dropOverflow: +drop.overflow.toFixed(4),
+      atDropCap: drop.atCap,
+      dropWeighted: +drop.weighted.toFixed(4),
+      rawGold: +gold.raw.toFixed(4),
+      effectiveGold: +gold.effective.toFixed(4),
+      goldOverflow: +gold.overflow.toFixed(4),
+      atGoldCap: gold.atCap,
+      rawXp: +xp.raw.toFixed(4),
+      effectiveXp: +xp.effective.toFixed(4),
+      xpOverflow: +xp.overflow.toFixed(4),
+      atXpCap: xp.atCap,
+      petContribution: { dropPct: +petDrop.toFixed(4), goldPct: +petGold.toFixed(4), xpPct: +petXp.toFixed(4) },
+      marginalDropValue: (deltaDrop) => {
+        const before = applyFarmBonusCap(rawDrop, dropCap, excessDropW).weighted;
+        const after = applyFarmBonusCap(rawDrop + Math.max(0, Number(deltaDrop || 0)), dropCap, excessDropW).weighted;
+        return Math.max(0, after - before);
+      },
+    };
+  }
+
+  function evaluatePetLoadoutForMode(save, mode = 'farm', heroesOverride = null, opts = null) {
+    const sv = save || liveSave();
+    const o = opts || {};
+    const m = (mode === 'wb' || mode === 'depths') ? mode : 'farm';
+    const wCfg = (BALANCE_CONFIG && BALANCE_CONFIG.modeSimWeights && BALANCE_CONFIG.modeSimWeights[m])
+      || (m === 'wb' ? { dps: 1.0, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.08 } : m === 'depths' ? { dps: 0.78, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.34 } : { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06 });
+    const capsCfg = (BALANCE_CONFIG && BALANCE_CONFIG.farmBonusCaps) || { dropBonus: 1.0, goldBonus: 2.0, xpBonus: 2.0, excessDropWeight: 0.0, softExcessDecay: 0.15 };
+    if (!sv || !Array.isArray(sv.heroes) && !Array.isArray(heroesOverride)) {
+      return { at: Date.now(), mode: m, weights: wCfg, currentCaps: null, projectedCaps: null, assignments: [], changedCount: 0, estDpsDeltaPct: 0, summary: '' };
+    }
+    const hs = (Array.isArray(heroesOverride) && heroesOverride.length) ? heroesOverride : (sv.heroes || []);
+    const allPets = Array.isArray(sv.pets) ? sv.pets.filter((p) => p && p.uid != null) : [];
+    const expBusyPetUids = new Set();
+    try {
+      for (const r of expRuns(sv)) {
+        for (const p of ((r && r.pets) || [])) if (p && p.uid != null) expBusyPetUids.add(p.uid);
+        for (const u of ((r && r.petUids) || [])) expBusyPetUids.add(u);
+      }
+    } catch (_) { /* ignore */ }
+    const pool = allPets.filter((p) => !expBusyPetUids.has(p.uid));
+    const currentCaps = computePartyBonusCaps(sv, hs, null);
+    const petByUid = new Map(allPets.map((p) => [p.uid, p]));
+    const roles = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
+    const survBias = o.survBias ? Number(o.survBias) : 1.0;
+
+    // Non-pet baseline drop/gold/xp approximation for accurate cap clamping
+    const baseNonPetDrop = Math.max(0, currentCaps.rawDrop - currentCaps.petContribution.dropPct);
+    const baseNonPetGold = Math.max(0, currentCaps.rawGold - currentCaps.petContribution.goldPct);
+    const baseNonPetXp = Math.max(0, currentCaps.rawXp - currentCaps.petContribution.xpPct);
+
+    let runningDrop = baseNonPetDrop;
+    let runningGold = baseNonPetGold;
+    let runningXp = baseNonPetXp;
+
+    const scorePetForHero = (hero, pet) => {
+      const ps = getPetStatsSafe(pet);
+      const role = (typeof roleOf === 'function') ? roleOf(hero, roles) : 'dps';
+      let capProf = null;
+      try {
+        if (GAME && typeof GAME.X5 === 'function') {
+          const stH = GAME.X5(sv, hero);
+          if (stH) capProf = detectHeroReforgeCaps(hero, stH, role, m === 'depths' ? 'balanced' : 'dps');
+        }
+      } catch (_) { capProf = null; }
+      const critHeadroom = (capProf && capProf.headroom && Number.isFinite(capProf.headroom.crit)) ? Math.max(0, capProf.headroom.crit) : 1.0;
+      const effCrit = ps.critPct * (critHeadroom <= 0.005 ? 0.0 : Math.min(1, critHeadroom / Math.max(0.01, ps.critPct || 0.01)));
+      const elMatch = (ps.element && hero.element && normEl(ps.element) === normEl(hero.element)) ? 1.35 : 1.0;
+      const dpsVal = (ps.atkPct * 1.15 + effCrit * 1.10 + ps.elemPct * 1.25 * elMatch);
+      const survVal = (ps.hpPct * 0.9 + ps.defPct * 1.0) * (role === 'tank' ? 1.45 : role === 'heal' ? 1.15 : 0.85) * survBias;
+
+      // Marginal drop/gold/xp clamped strictly by BALANCE_CONFIG.farmBonusCaps!
+      const mDrop = wCfg.drop > 0
+        ? Math.max(0, applyFarmBonusCap(runningDrop + ps.dropPct, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted
+          - applyFarmBonusCap(runningDrop, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted)
+        : 0;
+      const mGold = wCfg.gold > 0
+        ? Math.max(0, applyFarmBonusCap(runningGold + ps.goldPct, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted
+          - applyFarmBonusCap(runningGold, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted)
+        : 0;
+      const mXp = wCfg.xp > 0
+        ? Math.max(0, applyFarmBonusCap(runningXp + ps.xpPct, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted
+          - applyFarmBonusCap(runningXp, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted)
+        : 0;
+
+      const total = dpsVal * wCfg.dps + survVal * wCfg.surv + mDrop * wCfg.drop + mGold * wCfg.gold + mXp * wCfg.xp;
+      return { total, dpsVal, survVal, mDrop, mGold, mXp, ps, critClamped: ps.critPct > 0 && effCrit < ps.critPct };
+    };
+
+    const usedPetUids = new Set();
+    const overrideMap = new Map();
+    const assignments = [];
+    let curTotalDps = 0, projTotalDps = 0;
+
+    for (const h of hs) {
+      if (!h) continue;
+      const curPet = h.petUid != null ? (petByUid.get(h.petUid) || null) : null;
+      if (curPet) curTotalDps += scorePetForHero(h, curPet).dpsVal;
+
+      let best = null;
+      for (const pet of pool) {
+        if (usedPetUids.has(pet.uid)) continue;
+        const sc = scorePetForHero(h, pet);
+        const tieBreak = (curPet && curPet.uid === pet.uid) ? 1e-6 : 0;
+        if (!best || (sc.total + tieBreak) > (best.score + best.tieBreak)) {
+          best = { pet, score: sc.total, tieBreak, sc };
+        }
+      }
+      if (best) {
+        usedPetUids.add(best.pet.uid);
+        overrideMap.set(h.uid, best.pet.uid);
+        runningDrop += best.sc.ps.dropPct;
+        runningGold += best.sc.ps.goldPct;
+        runningXp += best.sc.ps.xpPct;
+        projTotalDps += best.sc.dpsVal;
+        const changed = !curPet || curPet.uid !== best.pet.uid;
+        const reasons = [];
+        if (m === 'farm' && best.sc.mDrop > 0.001) reasons.push(`+${Math.round(best.sc.mDrop * 100)}% drop`);
+        else if (m === 'farm' && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001) reasons.push(L('drop no cap (→ DPS)', 'drop capped (→ DPS)'));
+        if (best.sc.dpsVal > 0.001) reasons.push(L('dano/sinergia', 'DPS/synergy'));
+        if (m === 'depths' && best.sc.survVal > 0.001) reasons.push(L('sobrevivência', 'survivability'));
+        if (best.sc.critClamped) reasons.push(L('crit no cap', 'crit capped'));
+        assignments.push({
+          heroUid: h.uid,
+          heroName: h.name,
+          fromPetUid: curPet ? curPet.uid : null,
+          fromPetName: curPet ? getPetStatsSafe(curPet).name : L('nenhum', 'none'),
+          toPetUid: best.pet.uid,
+          toPetName: best.sc.ps.name,
+          toPetRarity: best.pet.rarity || 0,
+          changed,
+          reason: reasons.join(' · ') || L('melhor disponível', 'best available'),
+          score: +best.score.toFixed(4),
+          critClamped: best.sc.critClamped,
+          dropClamped: m === 'farm' && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001,
+        });
+      }
+    }
+
+    const projectedCaps = computePartyBonusCaps(sv, hs, overrideMap);
+    const changedCount = assignments.filter((a) => a.changed).length;
+    const estDpsDeltaPct = +(((projTotalDps - curTotalDps) / Math.max(0.25, 1 + curTotalDps)) * 100).toFixed(1);
+    const modeLbl = modeDisplayLabel(m);
+    const summary = m === 'farm'
+      ? L(
+        `${modeLbl}: Drop ${Math.round(projectedCaps.rawDrop * 100)}% → ${Math.round(projectedCaps.effectiveDrop * 100)}%/${Math.round(projectedCaps.dropCap * 100)}%${projectedCaps.atDropCap ? ' [CAP → DPS]' : ''} · ${changedCount} troca(s) de pet`,
+        `${modeLbl}: Drop ${Math.round(projectedCaps.rawDrop * 100)}% → ${Math.round(projectedCaps.effectiveDrop * 100)}%/${Math.round(projectedCaps.dropCap * 100)}%${projectedCaps.atDropCap ? ' [CAPPED → DPS]' : ''} · ${changedCount} pet swap(s)`
+      )
+      : L(
+        `${modeLbl}: Drop peso 0% (foco DPS${m === 'depths' ? '/Sobrev.' : ''}) · ${changedCount} troca(s) de pet · ΔDPS est. ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`,
+        `${modeLbl}: Drop weight 0% (DPS${m === 'depths' ? '/Surv.' : ''} focus) · ${changedCount} pet swap(s) · est. ΔDPS ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`
+      );
+    return { at: Date.now(), mode: m, weights: wCfg, currentCaps, projectedCaps, assignments, changedCount, estDpsDeltaPct, summary };
+  }
+
+  function queueModePetSwaps(mode = REC_MODE, petPlanOverride = null) {
+    const sv = liveSave();
+    if (!sv) return false;
+    const plan = petPlanOverride || evaluatePetLoadoutForMode(sv, mode);
+    const changes = (plan.assignments || []).filter((a) => a.changed && a.toPetUid != null);
+    if (!changes.length) {
+      setStatus(L('Pets já estão otimizados para este modo.', 'Pets are already optimal for this mode.'));
+      return false;
+    }
+    const details = changes.map((a) => `${a.heroName}: ${a.fromPetName} → ${a.toPetName} (${a.reason})`);
+    const execute = async () => {
+      const done = [];
+      for (const a of changes) {
+        const r = await sendCmd({ type: 'equipPet', heroUid: a.heroUid, petUid: a.toPetUid });
+        if (r && r.error) throw new Error(gameMsg(r.error));
+        done.push(`${a.heroName} → ${a.toPetName}`);
+      }
+      scheduleLiveModeSimulation('pet_swap');
+      return `${L('Pets atualizados', 'Pets updated')} (${modeDisplayLabel(mode)}): ${done.join(' · ')}`;
+    };
+    if (isAssistantMode() || isApprovalRequired()) {
+      queueApprovalItem({
+        category: 'pets_' + mode,
+        categoryLabel: `${L('Pets', 'Pets')} (${modeDisplayLabel(mode)})`,
+        title: `${changes.length} ${L('troca(s) de pet', 'pet swap(s)')}`,
+        details: [plan.summary, ...details],
+        cost: '0 ouro',
+        gainTxt: mode === 'farm' ? L('drop até cap + DPS', 'drop to cap + DPS') : `ΔDPS ${plan.estDpsDeltaPct >= 0 ? '+' : ''}${plan.estDpsDeltaPct}%`,
+        execute,
+      });
+      setStatus(L('Troca de pets enviada para a Fila de Aprovação.', 'Pet swap queued for approval.'));
+      if (box && box.style.display !== 'none') render();
+      return true;
+    }
+    execute().then((msg) => { forgeLogAdd(msg); notify(msg); setStatus(msg); }).catch((e) => setStatus(String(e && e.message || e)));
+    return true;
+  }
+
+  function evaluateDepthsWallBreaker(save, roles = null) {
+    const sv = save || liveSave();
+    if (!sv) return null;
+    const rl = roles || (typeof loadRoles === 'function' ? loadRoles() : {});
+    const floor = Number(sv.depthsFloor || 0);
+    const poorRuns = Number(advCfg('depthsPoor', 0) || 0);
+    const depthsBlocked = !!(DEPTHS && (!DEPTHS.pick || (DEPTHS.cands && DEPTHS.cands[0] && DEPTHS.cands[0].median <= 0)));
+    const hs = (sv.heroes || []).filter(Boolean);
+
+    let avgSurvRatio = 1.0;
+    let avgDpsScore = 0;
+    let weakestHero = '';
+    let weakestRatio = Infinity;
+    try {
+      const target = liveTargetForMode(sv, 'depths', null);
+      const an = analyzeTeamLive(hs, 'depths', target, sv);
+      avgDpsScore = Number(an.net || 0);
+      if (GAME && typeof GAME.X5 === 'function') {
+        const floorThreat = Math.max(100, 180 * Math.pow(1.11, Math.min(120, floor + 1)));
+        let sumR = 0, cnt = 0;
+        for (const h of hs) {
+          const st = GAME.X5(sv, h);
+          if (!st) continue;
+          const ehp = Number(st.maxHp || 0) * (100 + Number(st.def || 0)) / 100 / Math.max(0.25, 1 - Math.min(0.75, Number(st.evade || 0)));
+          const r = ehp / floorThreat;
+          sumR += r; cnt++;
+          if (r < weakestRatio) { weakestRatio = r; weakestHero = h.name; }
+        }
+        if (cnt > 0) avgSurvRatio = sumR / cnt;
+      }
+    } catch (_) { /* fallback heuristics */ }
+
+    const survIssue = poorRuns >= 1 || avgSurvRatio < 2.2 || (DEPTHS && DEPTHS.cands && DEPTHS.cands[0] && DEPTHS.cands[0].median <= 0 && avgSurvRatio < 3.5);
+    const diagnosis = survIssue ? 'surv' : 'dps';
+    const diagnosisLabel = diagnosis === 'surv' ? L('Sobrevivência / wipe', 'Survivability / wipe') : L('Falta DPS', 'Low DPS');
+    const stuck = !!(depthsBlocked || poorRuns >= 1 || (floor > 0 && avgSurvRatio < 2.5));
+    const reason = diagnosis === 'surv'
+      ? L(`Margem defensiva baixa${weakestHero ? ` (${weakestHero})` : ''}${poorRuns > 0 ? ` · ${poorRuns} run(s) fraca(s)/wipe` : ''}. Priorize EHP/DEF e reforja balanceada.`, `Low defensive margin${weakestHero ? ` (${weakestHero})` : ''}${poorRuns > 0 ? ` · ${poorRuns} poor run(s)/wipe` : ''}. Prioritize EHP/DEF and balanced reforge.`)
+      : L(`Sobrevivência adequada no andar ${floor + 1}, gargalo é DPS líquido para avançar antes do tempo limite.`, `Survivability looks solid on floor ${floor + 1}, bottleneck is net DPS to clear the floor.`);
+
+    const petPlan = evaluatePetLoadoutForMode(sv, 'depths', hs, { survBias: diagnosis === 'surv' ? 1.85 : 0.75 });
+    let rfDpsTop = null, rfBalTop = null;
+    try {
+      if (GAME && GAME.B && typeof reforgeOptions === 'function') {
+        const dList = reforgeOptions(sv, rl, 'chefe', 'dps');
+        const bList = reforgeOptions(sv, rl, 'chefe', 'balanced');
+        rfDpsTop = Array.isArray(dList) && dList.length ? dList[0] : (dList && dList.best) || null;
+        rfBalTop = Array.isArray(bList) && bList.length ? bList[0] : (bList && bList.best) || null;
+      }
+    } catch (_) { /* ignore */ }
+
+    const recRfMode = diagnosis === 'surv' ? 'balanced' : 'dps';
+    const recRf = recRfMode === 'balanced' ? (rfBalTop || rfDpsTop) : (rfDpsTop || rfBalTop);
+    const hasActions = !!((petPlan && petPlan.changedCount > 0) || recRf);
+
+    const out = {
+      at: Date.now(),
+      floor: floor + 1,
+      stuck,
+      poorRuns,
+      avgSurvRatio: +avgSurvRatio.toFixed(2),
+      avgDpsScore: Math.round(avgDpsScore),
+      diagnosis,
+      diagnosisLabel,
+      reason,
+      petPlan,
+      reforgeDps: rfDpsTop,
+      reforgeBalanced: rfBalTop,
+      recommendedReforgeMode: recRfMode,
+      recommendedReforge: recRf,
+      hasActions,
+    };
+    DEPTHS_WALL_STATE = out;
+    return out;
+  }
+
+  function queueDepthsWallReforge() {
+    const wb = DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(liveSave(), loadRoles());
+    if (!wb || !wb.recommendedReforge) {
+      setStatus(L('Nenhuma reforja recomendada para Profundezas agora.', 'No recommended reforge for Depths right now.'));
+      return false;
+    }
+    const mode = wb.recommendedReforgeMode || 'dps';
+    const rf = wb.recommendedReforge;
+    const tag = reforgePriorityTag(mode);
+    const execute = async () => reforgeMsg(await runReforge(setStatus, 'chefe', mode));
+    const details = [
+      `${L('Diagnóstico', 'Diagnosis')}: ${wb.diagnosisLabel} (andar ${wb.floor})`,
+      `${tag} ${rf.hero || ''}: ${stripTags(rf.name || '')}`,
+      `${L('Atributos', 'Affixes')}: ${rf.beforeText || '—'} → ${rf.afterText || '—'}`,
+      wb.reason,
+    ];
+    if (isAssistantMode() || isApprovalRequired()) {
+      queueApprovalItem({
+        category: 'depths_wall_reforge',
+        categoryLabel: `${L('Profundezas Reforja', 'Depths Reforge')} ${tag}`,
+        title: `${tag} ${rf.hero || '?'}: ${stripTags(rf.name || '')}`,
+        details,
+        cost: rf.cost ? `${fmtGold(rf.cost.gold || 0)} ouro · ${rf.cost.dust || 0} pó` : L('custo de reforja', 'reforge cost'),
+        gainTxt: `${tag} +${Number(rf.targetNetDpsPct || rf.expDpsRawPct || 0).toFixed(1)}%`,
+        execute,
+      });
+      setStatus(L('Reforja de Profundezas enviada para a Fila de Aprovação.', 'Depths reforge queued for approval.'));
+      if (box && box.style.display !== 'none') render();
+      return true;
+    }
+    execute().then((msg) => { forgeLogAdd(msg); notify(msg); setStatus(msg); }).catch((e) => setStatus(String(e && e.message || e)));
+    return true;
+  }
+
+  function computeLoadoutSignature(save) {
+    const sv = save || liveSave();
+    if (!sv) return '';
+    const hSig = (sv.heroes || []).map((h) => {
+      if (!h) return '';
+      const eq = SLOTS.map((sl) => {
+        const it = h.equipment && h.equipment[sl];
+        return it ? `${it.uid}:${it.refine || 0}:${it.stars || 0}` : '-';
+      }).join(',');
+      return `${h.uid}:${h.baseLevel || 1}:${h.rarity || 0}:${h.petUid ?? '-'}:${eq}`;
+    }).join('|');
+    const pSig = (sv.pets || []).map((p) => p ? `${p.uid}:${p.rarity || 0}` : '').join(',');
+    return `${REC_MODE}|${sv.mapId || ''}|${sv.stage || 1}|${sv.depthsFloor || 0}|${hSig}|${pSig}`;
+  }
+
+  function runLiveModeSimulation(save = null, mode = REC_MODE) {
+    const sv = save || liveSave();
+    if (!sv || !GAME || !GAME.B) return null;
+    const m = (mode === 'wb' || mode === 'depths') ? mode : 'farm';
+    LIVE_SIM_STATE.mode = m;
+    LIVE_SIM_STATE.lastAt = Date.now();
+    LIVE_SIM_STATE.lastSig = computeLoadoutSignature(sv);
+    try { LIVE_SIM_STATE.caps = computePartyBonusCaps(sv, sv.heroes, null); } catch (_) { LIVE_SIM_STATE.caps = null; }
+    try { LIVE_SIM_STATE.petPlan = evaluatePetLoadoutForMode(sv, m, sv.heroes); } catch (_) { LIVE_SIM_STATE.petPlan = null; }
+    try { LIVE_SIM_STATE.teamLive = analyzeTeamLive(sv.heroes || [], m, liveTargetForMode(sv, m, null), sv); } catch (_) { LIVE_SIM_STATE.teamLive = null; }
+    try { LIVE_SIM_STATE.depthsWall = evaluateDepthsWallBreaker(sv, loadRoles()); } catch (_) { LIVE_SIM_STATE.depthsWall = null; }
+    if (box && box.style.display !== 'none') {
+      const curTab = lsGet('sfOtim.tab', 'home');
+      if (curTab === 'teams' || curTab === 'dungeons') {
+        try { render(); } catch (_) { /* ignore */ }
+      }
+    }
+    return LIVE_SIM_STATE;
+  }
+
+  function scheduleLiveModeSimulation(reason = 'change') {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (BUSY || APPROVAL_RUNNING) return;
+    if (LIVE_SIM_STATE.timer) clearTimeout(LIVE_SIM_STATE.timer);
+    LIVE_SIM_STATE.timer = setTimeout(() => {
+      LIVE_SIM_STATE.timer = null;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (BUSY || APPROVAL_RUNNING) return;
+      runLiveModeSimulation(liveSave(), REC_MODE);
+    }, 1200);
+  }
+  sfoInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (BUSY || APPROVAL_RUNNING) return;
+    const sv = liveSave();
+    if (!sv || !GAME || !GAME.B) return;
+    const sig = computeLoadoutSignature(sv);
+    if (sig && sig !== LIVE_SIM_STATE.lastSig) {
+      scheduleLiveModeSimulation('loadout_change');
+    }
+  }, 2500);
+
+  window.__sfoDebug = { VERSION, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
