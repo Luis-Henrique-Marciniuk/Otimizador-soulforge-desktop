@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.4
+// @version      1.5.5
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.4'; // app/optimizer release version
+  const VERSION = '1.5.5'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -190,7 +190,145 @@
       wb:     { dps: 1.00, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.08 },
       depths: { dps: 0.78, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.34 },
     },
+    refineProtection: {
+      defaultMinLevel: 10,
+      minLevelBound: 1,
+      maxLevelBound: 20,
+      defaultRequireProtection: true,
+    },
   };
+  let REFINE_PROT_BLOCKED_COUNT = 0;
+  const REFINE_PROT_LAST_BLOCKED = [];
+  const refineProtProfileKey = () => `sfo.refineProt.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
+  function clampRefineProtLevel(val) {
+    const cfg = (BALANCE_CONFIG && BALANCE_CONFIG.refineProtection) || {};
+    const lo = Number.isFinite(Number(cfg.minLevelBound)) ? Math.round(Number(cfg.minLevelBound)) : 1;
+    const hi = Number.isFinite(Number(cfg.maxLevelBound)) ? Math.round(Number(cfg.maxLevelBound)) : 20;
+    const def = Number.isFinite(Number(cfg.defaultMinLevel)) ? Math.round(Number(cfg.defaultMinLevel)) : 10;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return Math.max(lo, Math.min(hi, def));
+    return Math.max(lo, Math.min(hi, Math.round(n)));
+  }
+  function loadRefineProtectionConfig() {
+    const cfg = (BALANCE_CONFIG && BALANCE_CONFIG.refineProtection) || {};
+    const defReq = cfg.defaultRequireProtection == null ? true : !!cfg.defaultRequireProtection;
+    try {
+      const raw = lsGet(refineProtProfileKey(), null) || {};
+      return {
+        refineProtectionMinLevel: clampRefineProtLevel(raw.refineProtectionMinLevel),
+        refineRequireProtection: raw.refineRequireProtection == null ? defReq : !!raw.refineRequireProtection,
+      };
+    } catch (_) {
+      return {
+        refineProtectionMinLevel: clampRefineProtLevel(cfg.defaultMinLevel),
+        refineRequireProtection: defReq,
+      };
+    }
+  }
+  function saveRefineProtectionConfig(patch) {
+    const cur = loadRefineProtectionConfig();
+    const p = patch || {};
+    const next = {
+      refineProtectionMinLevel: p.refineProtectionMinLevel != null ? clampRefineProtLevel(p.refineProtectionMinLevel) : cur.refineProtectionMinLevel,
+      refineRequireProtection: p.refineRequireProtection != null ? !!p.refineRequireProtection : cur.refineRequireProtection,
+    };
+    try { lsSet(refineProtProfileKey(), next); } catch (_) { /* ignore */ }
+    if (typeof SMITH_PLAN !== 'undefined') SMITH_PLAN = null;
+    return next;
+  }
+  function recordRefineProtectionBlock(entry) {
+    REFINE_PROT_BLOCKED_COUNT++;
+    if (entry) {
+      REFINE_PROT_LAST_BLOCKED.unshift(Object.assign({ at: Date.now() }, entry));
+      if (REFINE_PROT_LAST_BLOCKED.length > 30) REFINE_PROT_LAST_BLOCKED.length = 30;
+    }
+    return REFINE_PROT_BLOCKED_COUNT;
+  }
+  function fmtRefineNum(n) {
+    const v = Math.max(0, Math.round(Number(n) || 0));
+    const loc = (typeof getLang === 'function' && getLang() === 'en') ? 'en-US' : 'pt-BR';
+    return v.toLocaleString(loc);
+  }
+  function evaluateRefineProtection(save, itemOrAct, cfgOverride) {
+    const sv = save || (typeof liveSave === 'function' ? liveSave() : null) || {};
+    const a = itemOrAct || {};
+    const cfg = cfgOverride || loadRefineProtectionConfig();
+    const minLevel = clampRefineProtLevel(cfg.refineProtectionMinLevel);
+    const requireProtection = cfg.refineRequireProtection == null ? true : !!cfg.refineRequireProtection;
+    const currentLevel = Number.isFinite(Number(a.from))
+      ? Math.max(0, Math.floor(Number(a.from)))
+      : (Number.isFinite(Number(a.refine)) ? Math.max(0, Math.floor(Number(a.refine))) : 0);
+    const targetLevel = Number.isFinite(Number(a.to))
+      ? Math.max(currentLevel, Math.floor(Number(a.to)))
+      : currentLevel + 1;
+    const needsProtection = requireProtection && (currentLevel >= minLevel || targetLevel >= minLevel);
+    const protectionActive = !(a.protect === false || a.protectionEnabled === false || a.protectionConfirmed === false || a.noProtectionApi === true);
+    const dustHave = Math.max(0, Number((sv.materials && sv.materials.po_de_forja) || 0));
+    const dustReserve = (typeof CFG !== 'undefined' && CFG && Number.isFinite(Number(CFG.forgeDustReserve))) ? Math.max(0, Number(CFG.forgeDustReserve)) : 0;
+    const dustUsable = Math.max(0, dustHave - dustReserve);
+    let dustCost = 0;
+    if (Number.isFinite(Number(a.dustNeed)) && Number(a.dustNeed) > 0) {
+      dustCost = Math.ceil(Number(a.dustNeed));
+    } else {
+      const defObj = (a.defId && typeof GAME !== 'undefined' && GAME && GAME.B && GAME.B[a.defId]) ? GAME.B : null;
+      if (defObj && typeof refDust === 'function') {
+        try {
+          dustCost = Math.ceil(Number(refDust({ defId: a.defId, refine: currentLevel, rarity: Number(a.rarity || 0) }, defObj)) || 0);
+        } catch (_) { dustCost = 0; }
+      }
+      if (dustCost <= 0 && Number.isFinite(Number(a.dust)) && Number(a.dust) > 0) {
+        dustCost = Math.ceil(Number(a.dust));
+      }
+      if (dustCost <= 0 && needsProtection) {
+        dustCost = Math.round(4 * Math.max(1, targetLevel) * Math.max(1, targetLevel));
+      }
+    }
+    const hasProtectionResource = needsProtection ? (dustUsable >= dustCost && dustCost > 0) : true;
+    let blocked = false;
+    let blockKind = '';
+    let reason = '';
+    if (needsProtection && !protectionActive) {
+      blocked = true;
+      blockKind = 'no_protection';
+      reason = L(
+        `Bloqueado: +${currentLevel} → +${targetLevel} exige proteção (limite >= +${minLevel})`,
+        `Blocked: +${currentLevel} → +${targetLevel} requires protection (limit >= +${minLevel})`
+      );
+    } else if (needsProtection && !hasProtectionResource) {
+      blocked = true;
+      blockKind = 'insufficient_dust';
+      reason = L(
+        `Falta Dust: ${fmtRefineNum(Math.floor(dustUsable))} / ${fmtRefineNum(dustCost)}`,
+        `Insufficient Dust: ${fmtRefineNum(Math.floor(dustUsable))} / ${fmtRefineNum(dustCost)}`
+      );
+    }
+    const protect = !!(needsProtection && protectionActive && hasProtectionResource);
+    const status = blocked ? 'blocked' : (protect ? 'protected' : 'unprotected');
+    const badge = blocked
+      ? (blockKind === 'insufficient_dust'
+        ? L('[Falta Dust]', '[Insufficient Dust]')
+        : L(`[Bloqueado >= +${minLevel}]`, `[Blocked >= +${minLevel}]`))
+      : (protect ? L('[Proteção: ON]', '[Protection: ON]') : L('[Sem proteção]', '[No protection]'));
+    return {
+      currentLevel,
+      targetLevel,
+      minLevel,
+      requireProtection,
+      needsProtection,
+      protectionActive,
+      blockKind,
+      dustHave,
+      dustReserve,
+      dustUsable,
+      dustCost,
+      hasProtectionResource,
+      protect,
+      blocked,
+      status,
+      badge,
+      reason,
+    };
+  }
   function getClassCap(stat, heroOrClassId) {
     const ov = BALANCE_CONFIG.classCapOverrides || {};
     if (heroOrClassId && typeof heroOrClassId === 'object') {
@@ -3325,6 +3463,12 @@
       let dust = dust0;
       const usedCopies = new Set();
       const acts = [];
+      const refProtCfg = (typeof loadRefineProtectionConfig === 'function')
+        ? loadRefineProtectionConfig()
+        : { refineProtectionMinLevel: 10, refineRequireProtection: true };
+      const minProtLv = refProtCfg.refineProtectionMinLevel;
+      const blockedRefines = [];
+      const blockedRefineKeys = new Set();
       // Map materials are slow to gather: saves everything for ONE elevation, the best gain per material
       // among the CFG.elevateSlots slots (e.g. weapons only). The others use no materials until that one is done.
       let elevUid = null;
@@ -3384,13 +3528,30 @@
               if (g > 1e-5 && (!best || w > best.w || (w === best.w && beats(v, d, best.v, best.d)))) best = { v, w, d, g, i, s, kind, c, ...extra };
             };
             const rk = it.refine || 0;
-            const safe = rk >= CFG.forgeSafeFrom;
-            if (rk < refCapOf(it) && (ore > 0 || CFG.buyOre)) { // up to the game's cap (+10 +1 per ★); protected from forgeSafeFrom
+            const nextRk = rk + 1;
+            const needsProtRule = !!(refProtCfg.refineRequireProtection && (rk >= minProtLv || nextRk >= minProtLv));
+            const safe = refProtCfg.refineRequireProtection ? needsProtRule : (rk >= CFG.forgeSafeFrom);
+            if (rk < refCapOf(it) && (ore > 0 || CFG.buyOre)) { // up to the game's cap (+10 +1 per ★); protected per refineProtectionMinLevel
               const tries = refTries(rk); // expected cost counts the failures (and the level drops)
               const buy = CFG.buyOre ? Math.max(0, tries - Math.max(0, ore)) : 0; // ore bought at the Blacksmith
               const c = Math.round(refineCost(it, B) * tries + buy * CFG.orePrice);
               const dneed = safe ? Math.ceil(refDust(it, B) * tries) : 0;
-              if (c <= gold && tries <= ore + buy + 1e-9 && dneed <= dust) tryAct('refine', () => { it.refine = rk + 1; }, c, { ore: tries, buy, dust: dneed });
+              if (needsProtRule && c <= gold && tries <= ore + buy + 1e-9 && dneed > dust) {
+                const bk = `${it.uid}:${rk}`;
+                if (!blockedRefineKeys.has(bk)) {
+                  blockedRefineKeys.add(bk);
+                  blockedRefines.push({
+                    kind: 'refine', hero: i, slot: s, uid: it.uid, defId: it.defId, rarity: it.rarity || 0,
+                    name: B[it.defId].name, from: rk, to: nextRk, gold: c, dustNeed: dneed,
+                    dustAvail: Math.max(0, Math.floor(dust)), minLevel: minProtLv, blocked: true, protect: true, blockKind: 'insufficient_dust',
+                  });
+                }
+              } else if (c <= gold && tries <= ore + buy + 1e-9 && dneed <= dust) {
+                tryAct('refine', () => { it.refine = nextRk; }, c, {
+                  ore: tries, buy, dust: dneed, protect: !!safe, minProtLevel: minProtLv,
+                  protStatus: safe ? 'protected' : 'unprotected',
+                });
+              }
             }
             if (!it.elev && (it.stars || 0) < starCapOf(it)) {
               const cp = copyPool(it, new Set([...chosen, ...usedCopies]));
@@ -3437,7 +3598,7 @@
         else if (best.kind === 'ascend') { it.stars = (it.stars || 0) + 1; gems -= best.gems; dust -= best.dust || 0; usedCopies.add(best.copy); }
         else { Object.assign(it, wae(it, best.toMap), { base: it.defId, elev: true, refine: it.refine, stars: it.stars }); bank = best.bank; mats = curTotal(bank); }
         gold -= best.c; cur = E.score(E.evalAll()); // recompute (elevation is measured in damage, not in the score)
-        acts.push({ kind: best.kind, hero: best.i, slot: best.s, uid: it.uid, name, from: prevVal, to: best.kind === 'refine' ? it.refine : best.kind === 'ascend' ? it.stars : B[it.defId].name, gold: best.c, dust: best.dust || 0, ore: best.ore || 0, gems: best.gems || 0, mats: best.mats || 0, toMap: best.toMap });
+        acts.push({ kind: best.kind, hero: best.i, slot: best.s, uid: it.uid, name, from: prevVal, to: best.kind === 'refine' ? it.refine : best.kind === 'ascend' ? it.stars : B[it.defId].name, gold: best.c, dust: best.dust || 0, ore: best.ore || 0, gems: best.gems || 0, mats: best.mats || 0, toMap: best.toMap, ...(best.kind === 'refine' ? { defId: it.defId, rarity: it.rarity || 0, protect: !!best.protect, minProtLevel: best.minProtLevel, protStatus: best.protStatus } : {}) });
       }
       const swaps = [];
       H.forEach((h, i) => {
@@ -3447,7 +3608,7 @@
         }
       });
       return {
-        score: cur, swaps, acts, after: E.evalAll(), eqFinal: target.map((e) => { const o = {}; for (const s of SLOTS) if (e[s]) o[s] = clone(e[s]); return o; }),
+        score: cur, swaps, acts, blockedRefines, after: E.evalAll(), eqFinal: target.map((e) => { const o = {}; for (const s of SLOTS) if (e[s]) o[s] = clone(e[s]); return o; }),
         spend: { gold: gold0 - gold, ore: (save.materials.minerio_de_refino || 0) - ore, oreBuy: Math.ceil(oreBuy - 1e-9), gems: (save.materials.pedra_de_ascensao || 0) - gems, mats: mats0 - mats, dust: dust0 - dust },
       };
     };
@@ -3458,8 +3619,8 @@
     const pickC = veqN.map((e) => { const o = {}; for (const s of SLOTS) if (e[s]) o[s] = e[s].uid; return o; });
     const cands = [improve(pickA), improve(pickB), improve(pickC)].sort((x, y) => y.score - x.score);
     let best = cands[0];
-    if (best.score - baseScore <= CFG.minGain) best = { score: baseScore, swaps: [], acts: [], after: before, spend: { gold: 0, ore: 0, oreBuy: 0, gems: 0, mats: 0 } };
-    return { curIdx, swaps: best.swaps, acts: best.acts, before, after: best.after, role, gain: best.score - baseScore, spend: best.spend, final: best.score, refInc: mk.refInc,
+    if (best.score - baseScore <= CFG.minGain) best = { score: baseScore, swaps: [], acts: [], blockedRefines: best.blockedRefines || [], after: before, spend: { gold: 0, ore: 0, oreBuy: 0, gems: 0, mats: 0 } };
+    return { curIdx, swaps: best.swaps, acts: best.acts, blockedRefines: best.blockedRefines || [], before, after: best.after, role, gain: best.score - baseScore, spend: best.spend, final: best.score, refInc: mk.refInc,
       cands: cands.filter((c) => c.score - baseScore > CFG.minGain).map((c) => ({ swaps: c.swaps, acts: c.acts, after: c.after, spend: c.spend, gain: c.score - baseScore, final: c.score, eqFinal: c.eqFinal })) };
   }
 
@@ -4877,15 +5038,25 @@
           await waitFor(() => ((itemOf(a.uid) || {}).stars || 0) > b);
           if (((itemOf(a.uid) || {}).stars || 0) <= b) { done.ascendMiss = (done.ascendMiss || 0) + 1; continue; } // failed (protected): tries again next round
         } else if (kind === 'refine') {
-          // can fail from +5; from +7 up a failure drops 1 level (climbs again). Protected refine
-          // (Dust) only from forgeSafeFrom, if within the cap
+          // can fail from +5; from +7 up a failure drops 1 level. Enforces profile refineProtectionMinLevel + Dust check before EVERY refine.
           let stop = false, ok = false;
           for (let t = 0; t < 30; t++) {
-            const b = (itemOf(a.uid) || {}).refine || 0;
-            if (b >= a.to || b >= refCapOf(itemOf(a.uid))) { ok = true; break; }
+            const curIt = itemOf(a.uid);
+            const b = (curIt || {}).refine || 0;
+            if (b >= a.to || b >= refCapOf(curIt)) { ok = true; break; }
             if (!(await ensureOre(list, a, b))) { errs.push('no ore (and no gold to buy it)'); stop = true; break; }
-            const safe = b >= CFG.forgeSafeFrom;
-            if (safe && (S.getState().save.materials.po_de_forja || 0) - CFG.forgeDustReserve < refDust(itemOf(a.uid), GAME.B)) { errs.push(`protected refine ${a.name}: not enough Dust`); break; }
+            const prot = evaluateRefineProtection(S.getState().save, { uid: a.uid, defId: curIt.defId, rarity: curIt.rarity || 0, from: b, to: b + 1, protect: a.protect });
+            if (prot.blocked) {
+              recordRefineProtectionBlock({ uid: a.uid, name: a.name, from: b, to: b + 1, minLevel: prot.minLevel, reason: prot.reason });
+              errs.push(prot.reason);
+              break;
+            }
+            const safe = prot.protect;
+            if (safe && (S.getState().save.materials.po_de_forja || 0) - CFG.forgeDustReserve < refDust(curIt, GAME.B)) {
+              recordRefineProtectionBlock({ uid: a.uid, name: a.name, from: b, to: b + 1, minLevel: prot.minLevel, reason: prot.reason || `protected refine ${a.name}: not enough Dust` });
+              errs.push(prot.reason || `protected refine ${a.name}: not enough Dust`);
+              break;
+            }
             const r = await send({ type: safe ? 'refineSafe' : 'refine', uid: a.uid });
             if (r && r.error) { errs.push(`refine ${a.name}: ${r.error}`); stop = /Minério|Ouro/.test(r.error); break; }
             await waitFor(() => ((itemOf(a.uid) || {}).refine || 0) !== b || (r && r.refine && !r.refine.ok));
@@ -5912,6 +6083,10 @@
     const recTabs = [['farm', 'Farm'], ['wb', 'World Boss'], ['depths', L('Profundezas', 'Depths')]];
     const apvCard = safeSection(L('Fila de Aprovação', 'Approval Queue'), () => {
       if (!APPROVAL_QUEUE.length) return '';
+      const formatApprovalDetailLine = (line) => esc(line)
+        .replace(/\[(Proteção: ON|Protection: ON)\]/g, '<span class="sfo-badge good">$1</span>')
+        .replace(/\[(Sem proteção|No protection)\]/g, '<span class="sfo-badge">$1</span>')
+        .replace(/\[(Bloqueado &gt;= \+\d+|Blocked &gt;= \+\d+|Falta Dust|Insufficient Dust)\]/g, '<span class="sfo-badge bad">$1</span>');
       const freeCnt = APPROVAL_QUEUE.filter((q) => (q.previewGroup || classifyPreviewGroup(q.category)) === 'free_gear').length;
       const ffCnt = APPROVAL_QUEUE.filter((q) => (q.previewGroup || classifyPreviewGroup(q.category)) === 'forge_fusion').length;
       const visibleQ = APPROVAL_QUEUE.filter((q) => PREVIEW_FILTER === 'all' || (q.previewGroup || classifyPreviewGroup(q.category)) === PREVIEW_FILTER);
@@ -5925,7 +6100,7 @@
           ? `<div class="sfo-scroll">`
             + visibleQ.map((q) => `<div class="apv-item"><input type="checkbox" data-apv-chk="${esc(q.id)}"${q.selected ? ' checked' : ''}><div class="m"><div><span class="apv-tag">${esc(q.categoryLabel)}</span> · <b>${esc(q.title)}</b></div>`
               + (q.cost || q.gainTxt ? `<div class="d">${q.cost ? `${L('Custo', 'Cost')}: ${esc(q.cost)}` : ''}${q.cost && q.gainTxt ? ' · ' : ''}${q.gainTxt ? `${L('Ganho est.', 'Est. gain')}: <span class="up">${esc(q.gainTxt)}</span>` : ''}</div>` : '')
-              + (q.details && q.details.length ? `<div class="d">${q.details.map(esc).join('<br>')}</div>` : '')
+              + (q.details && q.details.length ? `<div class="d">${q.details.map(formatApprovalDetailLine).join('<br>')}</div>` : '')
               + `</div><button class="b sm" data-apv-one="${esc(q.id)}"${(assistOn || APPROVAL_RUNNING || BUSY) ? ` disabled title="${assistOn ? L('Desative o Modo Assistente para executar', 'Disable Assistant Mode to execute') : L('Aguarde a execução atual terminar', 'Wait for the current run to finish')}"` : ''}>${L('Executar', 'Run')}</button></div>`).join('')
             + `</div>`
           : `<div class="muted small" style="padding:4px 0">${L('Nenhuma ação pendente neste filtro.', 'No pending actions in this filter.')}</div>`)
@@ -5934,6 +6109,26 @@
         + `<button class="b sm" data-act="apv-cancel"${APPROVAL_RUNNING ? ' disabled' : ''}>${L('Cancelar / Pular desta vez', 'Cancel / Skip')}</button></div></div>`;
     });
 
+    const renderRefineProtectionControl = (svObj, compact = false) => {
+      const rp = loadRefineProtectionConfig();
+      const dustHave = Math.max(0, Number((svObj && svObj.materials && svObj.materials.po_de_forja) || 0));
+      const dustReserve = (typeof CFG !== 'undefined' && CFG && Number.isFinite(Number(CFG.forgeDustReserve))) ? Math.max(0, Number(CFG.forgeDustReserve)) : 0;
+      const dustUsable = Math.max(0, Math.floor(dustHave - dustReserve));
+      return `<div class="sfo-cmp" style="margin:${compact ? '6px 0 4px' : '0 0 6px'}">`
+        + `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">`
+        + `<b>${L('Proteção no Refino', 'Refine Protection')} <span class="sfo-badge ${rp.refineRequireProtection ? 'good' : 'warn'}">${rp.refineRequireProtection ? `>= +${rp.refineProtectionMinLevel}` : L('OFF', 'OFF')}</span></b>`
+        + `<span class="muted small">Dust ${L('disp.', 'avail.')}: <b>${fmtRefineNum(dustUsable)}</b>${REFINE_PROT_BLOCKED_COUNT > 0 ? ` · <span class="sfo-badge bad">${L('Bloq.', 'Blk.')}: ${REFINE_PROT_BLOCKED_COUNT}</span>` : ''}</span>`
+        + `</div>`
+        + `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">`
+        + `<span class="muted small">${L('A partir de +', 'Starting at +')}</span>`
+        + `<button type="button" class="b sm" data-refprot-step="-1" style="padding:1px 7px;min-width:24px" aria-label="${L('Diminuir nível', 'Decrease level')}">−</button>`
+        + `<input type="number" min="1" max="20" step="1" data-refprot="min" value="${rp.refineProtectionMinLevel}" style="width:48px;height:24px;padding:0 5px;background:#00000059;border:1px solid #ffffff17;color:var(--sf-text);font-size:11.5px;border-radius:4px;text-align:center">`
+        + `<button type="button" class="b sm" data-refprot-step="1" style="padding:1px 7px;min-width:24px" aria-label="${L('Aumentar nível', 'Increase level')}">+</button>`
+        + `<label style="display:flex;align-items:center;gap:5px;margin-left:auto;cursor:pointer;font-size:11.5px"><input type="checkbox" class="tg" data-refprot="req"${rp.refineRequireProtection ? ' checked' : ''}><span>${L(`Exigir >= +${rp.refineProtectionMinLevel}`, `Require >= +${rp.refineProtectionMinLevel}`)}</span></label>`
+        + `</div>`
+        + (compact ? '' : `<div class="muted" style="font-size:11px;margin-top:3px">${L('Abaixo do nível escolhido, refino segue normal. No nível ou acima, exige Pó de Têmpera (refineSafe); sem recurso, bloqueia a execução.', 'Below the chosen level, refine runs normally. At or above, requires Tempering Dust (refineSafe); without it, execution is blocked.')}</div>`)
+        + `</div>`;
+    };
     // ---- Home: 1 main CTA + status + presets + approval queue
     if (tab === 'home') {
       const rep = legacyOn ? safeSection('Report', () => reportDay()) : null;
@@ -5957,6 +6152,7 @@
         + `<button type="button" data-rfprio="dps" class="${rfPrio === 'dps' ? 'on' : ''}" aria-pressed="${rfPrio === 'dps'}" title="${esc(reforgePriorityDesc('dps'))}">${L('Reforja: DPS Puro', 'Reforge: Pure DPS')}</button>`
         + `<button type="button" data-rfprio="balanced" class="${rfPrio === 'balanced' ? 'on' : ''}" aria-pressed="${rfPrio === 'balanced'}" title="${esc(reforgePriorityDesc('balanced'))}">${L('Reforja: DPS + Sobrev.', 'Reforge: DPS + Surv.')}</button>`
         + `</div>`
+        + renderRefineProtectionControl(save, true)
         + `<div class="acts"><button class="b pri" data-act="improve-team"${(IMPROVE_TEAM_BUSY || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${IMPROVE_TEAM_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Otimizando…', 'Optimizing…')}` : `${ic('hammer')}${L('Melhorar o time', 'Improve Team')}`}</button>`
         + `<button class="b sm" data-act="preview"${(PREVIEW_BUSY || BUSY || APPROVAL_RUNNING) ? ' disabled' : ''}>${PREVIEW_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Analisando…', 'Analyzing…')}` : `${ic('list')}${L('Pré-visualizar ações', 'Preview actions')}`}</button></div>`
         + `<div class="muted small" style="margin-top:5px">${L(`Atua somente no trio ativo em ${modeDisplayLabel(homeMode)} (gear livre, skills e pontos livres) e envia automaticamente a fila detalhada do Ferreiro (Refino, ★, Transferir, Elevar e Reforja) para aprovação.`, `Applies to the active trio in ${modeDisplayLabel(homeMode)} (free gear, skills and free points) and automatically queues the detailed Blacksmith plan (Refine, ★, Transfer, Elevate and Reforge) for approval.`)}</div></div>`);
@@ -6349,6 +6545,7 @@
         + `<div class="muted" style="font-size:11px">${esc(reforgePriorityDesc(rfPrio))}</div>`
         + (rfPrev ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid #ffffff12;font-size:11.5px"><b>${esc(rfPrev.priorityTag || reforgePriorityTag(rfPrev.priority))} ${esc(rfPrev.hero || '?')}:</b> ${esc(stripTags(rfPrev.name || ''))} · ${esc(rfPrev.beforeText || '')} → ${esc(rfPrev.afterText || '')} <span class="up">(~${esc(formatDpsDelta(rfPrev.expDpsPct || 0))})</span></div>` : '')
         + `</div>`
+        + renderRefineProtectionControl(save, false)
         + `<div class="acts">`
         + `<button class="b sm" data-act="ops-smith"${(SMITH_BUSY || BUSY) ? ' disabled' : ''} title="${esc(L('Planeja refino, ★, elevação e reforja segura mantendo reserva de ouro e sets protegidos.', 'Plans safe refine, ★, elevation and reforge while keeping gold reserve and protected sets.'))}">${SMITH_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Planejando…', 'Planning…')}` : `${ic('hammer')}${L('Ferreiro (fila)', 'Blacksmith (queue)')}`}</button>`
         + `<button class="b sm" data-act="ops-nima"${(NIMA_BUSY || BUSY) ? ' disabled' : ''} title="${esc(L('Simula criação na Artesã Nima e Mestre Ferrão (Antes vs. Depois) usando o motor vivo de Farm/WB/Profundezas.', 'Simulates Artisan Nima and Master Ferrao crafting (Before vs. After) using the live Farm/WB/Depths engine.'))}">${NIMA_BUSY ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Simulando…', 'Simulating…')}` : `${ic('sparkles')}${L('Simular Nima & Ferrão', 'Simulate Nima & Ferrao')}`}</button>`
@@ -6605,6 +6802,25 @@
         const next = setReforgePriority(b.dataset.rfprio);
         render();
         setStatus(`${L('Prioridade da Reforja:', 'Reforge priority:')} ${reforgePriorityLabel(next)} ${reforgePriorityTag(next)} [${LOCAL_PROFILE()}]`);
+      };
+    });
+    box.querySelectorAll('input[data-refprot="min"]').forEach((el) => el.addEventListener('change', () => {
+      const next = saveRefineProtectionConfig({ refineProtectionMinLevel: Number(el.value) });
+      render();
+      setStatus(`${L('Proteção de refino a partir de', 'Refine protection starting at')} +${next.refineProtectionMinLevel} [${LOCAL_PROFILE()}]`);
+    }));
+    box.querySelectorAll('input[data-refprot="req"]').forEach((el) => el.addEventListener('change', () => {
+      const next = saveRefineProtectionConfig({ refineRequireProtection: el.checked });
+      render();
+      setStatus(`${L('Exigir proteção no refino', 'Require refine protection')} (>= +${next.refineProtectionMinLevel}): ${next.refineRequireProtection ? 'ON' : 'OFF'} [${LOCAL_PROFILE()}]`);
+    }));
+    box.querySelectorAll('[data-refprot-step]').forEach((b) => {
+      b.onclick = () => {
+        const cur = loadRefineProtectionConfig();
+        const delta = Number(b.dataset.refprotStep || 0);
+        const next = saveRefineProtectionConfig({ refineProtectionMinLevel: cur.refineProtectionMinLevel + delta });
+        render();
+        setStatus(`${L('Proteção de refino a partir de', 'Refine protection starting at')} +${next.refineProtectionMinLevel} [${LOCAL_PROFILE()}]`);
       };
     });
     box.querySelectorAll('[data-recm]').forEach((b) => { b.onclick = () => { REC_MODE = b.dataset.recm; if (SHOP_LIST) SHOP_LIST = buildMarketShoppingList(liveSave(), REC_MODE); scheduleLiveModeSimulation('mode_switch'); render(); fitPanel(); }; });
@@ -14991,6 +15207,15 @@
             detail: L(`Fila de Aprovação: ${APPROVAL_QUEUE.length} pendente(s)`, `Approval Queue: ${APPROVAL_QUEUE.length} pending`),
             queuedAdded: Math.max(1, queuedAdded),
           });
+        } else if (sp && sp.blockedRefineCount > 0) {
+          const minL = loadRefineProtectionConfig().refineProtectionMinLevel;
+          const b0 = sp.blockedRefines[0];
+          const firstReason = (b0 && b0.prot && b0.prot.reason)
+            || L(`Bloqueado: +${b0 ? b0.from : minL} → +${b0 ? b0.to : minL + 1} exige proteção (limite >= +${minL})`, `Blocked: +${b0 ? b0.from : minL} → +${b0 ? b0.to : minL + 1} requires protection (limit >= +${minL})`);
+          finishUiFeedback('warn', `${sp.blockedRefineCount} ${L('refino(s) bloqueado(s)', 'refine(s) blocked')} — ${firstReason}`, {
+            title: L('Refino bloqueado sem proteção', 'Refine blocked without protection'),
+            detail: st.summary,
+          });
         } else {
           finishUiFeedback('warn', st.summary, {
             title: L('Nenhuma melhoria disponível', 'No upgrades available'),
@@ -16624,7 +16849,12 @@
     if (a && a.gems) costParts.push(`${Math.round(a.gems)} ${L('Pedras', 'Stones')}`);
     if (a && a.mats) costParts.push(`${Math.round(a.mats)} mat.`);
     const costTxt = costParts.length ? ` — ${costParts.join(' · ')}` : '';
-    return `${kindLbl}: ${heroName ? heroName + ' ' : ''}${slotLbl ? '(' + slotLbl + ') ' : ''}${itemLbl}${transitionTxt}${costTxt}`;
+    let protTxt = '';
+    if (a && a.kind === 'refine') {
+      const prot = evaluateRefineProtection(sv, a);
+      protTxt = ` ${prot.badge}${prot.blocked ? ` — ${prot.reason}` : ''}`;
+    }
+    return `${kindLbl}: ${heroName ? heroName + ' ' : ''}${slotLbl ? '(' + slotLbl + ') ' : ''}${itemLbl}${transitionTxt}${costTxt}${protTxt}`;
   }
   function formatTransferDetail(sv, tr) {
     if (!tr) return '';
@@ -16878,6 +17108,41 @@
         if (fx.includes('u_transbordar') || fx.some((x) => /^u_/.test(x))) cleanProtected.push(stripTags(itemName(it)));
       }
     }
+    const blockedRefines = [];
+    const seenBlocked = new Set();
+    if (fp && Array.isArray(fp.blockedRefines)) {
+      for (const b of fp.blockedRefines) {
+        const k = `${b.uid}:${b.from}:${b.to}`;
+        if (seenBlocked.has(k)) continue;
+        seenBlocked.add(k);
+        const prot = evaluateRefineProtection(sv, b);
+        const entry = Object.assign({}, b, { prot });
+        blockedRefines.push(entry);
+        recordRefineProtectionBlock({ uid: b.uid, name: b.name, from: b.from, to: b.to, minLevel: prot.minLevel, reason: prot.reason });
+      }
+    }
+    if (fp && Array.isArray(fp.acts)) {
+      const keptActs = [];
+      for (const a of fp.acts) {
+        if (a && a.kind === 'refine') {
+          const prot = evaluateRefineProtection(sv, a);
+          if (prot.blocked) {
+            const k = `${a.uid}:${a.from}:${a.to}`;
+            if (!seenBlocked.has(k)) {
+              seenBlocked.add(k);
+              blockedRefines.push(Object.assign({}, a, { blocked: true, prot }));
+              recordRefineProtectionBlock({ uid: a.uid, name: a.name, from: a.from, to: a.to, minLevel: prot.minLevel, reason: prot.reason });
+            }
+            continue;
+          }
+          a.protect = prot.protect;
+          a.minProtLevel = prot.minLevel;
+          a.protStatus = prot.status;
+        }
+        keptActs.push(a);
+      }
+      fp.acts = keptActs;
+    }
     const counts = { transfer: tr ? 1 : 0, swap: (fp && fp.swaps.length) || 0, refine: 0, ascend: 0, elevate: 0, reforge: rf ? 1 : 0 };
     if (fp && Array.isArray(fp.acts)) {
       for (const a of fp.acts) {
@@ -16928,6 +17193,12 @@
       details.push(...shownActs);
       if (fp.acts.length > 16) details.push(`(+${fp.acts.length - 16} ${L('ação(ões) adicional(is)', 'more action(s)')})`);
     }
+    if (blockedRefines.length) {
+      for (const b of blockedRefines.slice(0, 8)) {
+        details.push(`⚠ ${formatForgeActDetail(sv, b)}`);
+      }
+      if (blockedRefines.length > 8) details.push(`⚠ (+${blockedRefines.length - 8} ${L('refino(s) bloqueado(s) sem proteção', 'more refine(s) blocked w/o protection')})`);
+    }
     if (rf) {
       const rfSlot = rf.slot ? ` (${resolveSlotLabel(rf.slot)})` : '';
       const rfCost = [];
@@ -16942,6 +17213,7 @@
 
     const out = {
       at: Date.now(), mode, fp, tr, rf, reforgePriority: rfPrio, reforgePriorityTag: rfTag, pol, counts, totalActions,
+      blockedRefines, blockedRefineCount: blockedRefines.length, refineProtectionCfg: loadRefineProtectionConfig(),
       spend: { gold, dust, ore, gems, mats }, costText, netDeltaPct, scoreGainPct, gainTxt,
       details, hasActions: totalActions > 0,
     };
@@ -16969,7 +17241,8 @@
     if (c.elevate) labelParts.push(`${L('Elevar', 'Elevate')}×${c.elevate}`);
     if (c.swap) labelParts.push(`${L('Troca', 'Swap')}×${c.swap}`);
     if (c.reforge) labelParts.push(`${L('Reforja', 'Reforge')} ${sp.reforgePriorityTag || reforgePriorityTag(sp.reforgePriority)}×${c.reforge}`);
-    const title = `${sp.totalActions} ${L('ação(ões)', 'action(s)')}${labelParts.length ? ` (${labelParts.join(' · ')})` : ''}`;
+    const blkSuffix = sp.blockedRefineCount > 0 ? ` · ⚠ ${sp.blockedRefineCount} ${L('bloqueado(s) s/ proteção', 'blocked w/o protection')}` : '';
+    const title = `${sp.totalActions} ${L('ação(ões)', 'action(s)')}${labelParts.length ? ` (${labelParts.join(' · ')})` : ''}${blkSuffix}`;
     const qGainTxt = c.reforge && sp.reforgePriorityTag && !String(sp.gainTxt || '').includes('[DPS')
       ? `${sp.reforgePriorityTag} ${sp.gainTxt}`
       : sp.gainTxt;
@@ -17007,7 +17280,17 @@
       const fc = lsGet(LS.focus, 'caca');
       const sp = await buildBlacksmithPlanFull(liveSave(), loadRoles(), fc, getHomeImproveMode());
       if (!sp.hasActions) {
-        finishUiFeedback('warn', L('Ferreiro: nenhuma melhoria segura disponível agora.', 'Blacksmith: no safe upgrade available right now.'));
+        if (sp.blockedRefineCount > 0) {
+          const minL = loadRefineProtectionConfig().refineProtectionMinLevel;
+          const b0 = sp.blockedRefines[0];
+          const firstReason = (b0 && b0.prot && b0.prot.reason)
+            || L(`Bloqueado: +${b0 ? b0.from : minL} → +${b0 ? b0.to : minL + 1} exige proteção (limite >= +${minL})`, `Blocked: +${b0 ? b0.from : minL} → +${b0 ? b0.to : minL + 1} requires protection (limit >= +${minL})`);
+          finishUiFeedback('warn', `${sp.blockedRefineCount} ${L('refino(s) bloqueado(s)', 'refine(s) blocked')} — ${firstReason}`, {
+            title: L('Refino bloqueado sem proteção', 'Refine blocked without protection'),
+          });
+        } else {
+          finishUiFeedback('warn', L('Ferreiro: nenhuma melhoria segura disponível agora.', 'Blacksmith: no safe upgrade available right now.'));
+        }
         return;
       }
       queueApprovalItem(buildBlacksmithQueueEntry(sp, fc));
@@ -18042,7 +18325,7 @@
     }
   }, 2500);
 
-  window.__sfoDebug = { VERSION, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, refineProtectionMinLevel: () => loadRefineProtectionConfig().refineProtectionMinLevel, refineProtectionBlockedCount: () => REFINE_PROT_BLOCKED_COUNT, refineProtectionLastBlocked: () => REFINE_PROT_LAST_BLOCKED.slice(), loadRefineProtectionConfig, saveRefineProtectionConfig, evaluateRefineProtection, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
