@@ -32,6 +32,7 @@ namespace SoulForgeDesktop
         private readonly HubPillButton _reloadBtn;
         private readonly HubPillButton _autoUpdateBtn;
         private readonly HubPillButton _langBtn;
+        private readonly HubPillButton _licenseBtn;
         private readonly HubPillButton _queueBtn;
         private readonly HubPillButton _exitBtn;
         private readonly Panel _updateBanner;
@@ -467,6 +468,9 @@ namespace SoulForgeDesktop
                 Color.FromArgb(182, 226, 255));
             _langBtn.Click += OnToggleLanguageClick;
 
+            _licenseBtn = new HubPillButton("Licença: Validando...", _uiBoldFont, 32, 10, 110);
+            _licenseBtn.Click += OnLicenseButtonClick;
+
             _queueBtn = new HubPillButton("Fila: 0", _uiBoldFont, 32, 11, 74);
             _queueBtn.Click += OnQueueButtonClick;
 
@@ -482,6 +486,7 @@ namespace SoulForgeDesktop
             _controlsFlow.Controls.Add(_reloadBtn);
             _controlsFlow.Controls.Add(_autoUpdateBtn);
             _controlsFlow.Controls.Add(_langBtn);
+            _controlsFlow.Controls.Add(_licenseBtn);
             _controlsFlow.Controls.Add(_queueBtn);
             _controlsFlow.Controls.Add(_exitBtn);
 
@@ -798,9 +803,136 @@ namespace SoulForgeDesktop
                 _toolTip.SetToolTip(_queueBtn, I18n.T(_lang, "tip.queue.empty"));
             }
 
+            if (_activeTab != null && _activeTab.IsLicenseChecking)
+            {
+                _licenseBtn.Text = I18n.T(_lang, "lic.btn.checking");
+                _licenseBtn.SetPalette(
+                    Color.FromArgb(29, 26, 40),
+                    Color.FromArgb(46, 42, 64),
+                    Color.FromArgb(46, 42, 64),
+                    Color.FromArgb(165, 160, 184));
+            }
+            else if (_activeTab != null && _activeTab.IsLicenseValid)
+            {
+                bool isTrial = string.Equals(_activeTab.LicenseResult.Plan, "trial", StringComparison.OrdinalIgnoreCase);
+                _licenseBtn.Text = LicenseVerifier.FormatShortStatus(_activeTab.LicenseResult, _lang);
+                if (isTrial)
+                {
+                    _licenseBtn.SetPalette(
+                        Color.FromArgb(62, 46, 18),
+                        Color.FromArgb(84, 62, 24),
+                        Color.FromArgb(245, 183, 59),
+                        Color.FromArgb(255, 208, 102));
+                }
+                else
+                {
+                    _licenseBtn.SetPalette(
+                        Color.FromArgb(24, 64, 44),
+                        Color.FromArgb(30, 82, 56),
+                        Color.FromArgb(52, 199, 123),
+                        Color.FromArgb(182, 248, 212));
+                }
+            }
+            else
+            {
+                _licenseBtn.Text = I18n.T(_lang, "lic.btn.blocked");
+                _licenseBtn.SetPalette(
+                    Color.FromArgb(64, 24, 34),
+                    Color.FromArgb(86, 30, 44),
+                    Color.FromArgb(224, 82, 96),
+                    Color.FromArgb(255, 192, 200));
+            }
+            _toolTip.SetToolTip(_licenseBtn, I18n.T(_lang, "lic.tip"));
+
             _tray.SetAutoUpdateChecked(_autoUpdateEnabled);
             _tray.SetStatusSummary(assistantOn, pendingCount);
             RefreshTabChips();
+        }
+
+        private async void OnLicenseButtonClick(object sender, EventArgs e)
+        {
+            if (_activeTab == null) return;
+            AccountTabPage tab = _activeTab;
+            LicenseCheckResult res = tab.LicenseResult;
+            using (Form dlg = new Form())
+            {
+                dlg.Text = I18n.Format(_lang, "lic.dialog.title", tab.ProfileName);
+                dlg.Width = 480;
+                dlg.Height = 290;
+                dlg.BackColor = Color.FromArgb(29, 26, 40);
+                dlg.ForeColor = Color.FromArgb(242, 240, 247);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+
+                string statusTxt = (res != null && res.IsValid)
+                    ? LicenseVerifier.FormatShortStatus(res, _lang)
+                    : LicenseVerifier.DescribeFailure(res, _lang);
+                Label info = new Label();
+                info.Left = 16;
+                info.Top = 14;
+                info.Width = 440;
+                info.Height = 96;
+                info.ForeColor = (res != null && res.IsValid) ? Color.FromArgb(52, 199, 123) : Color.FromArgb(224, 82, 96);
+                info.Text =
+                    I18n.T(_lang, "lic.dialog.status") + " " + statusTxt + "\r\n" +
+                    I18n.T(_lang, "lic.dialog.plan") + " " + (res != null && !string.IsNullOrEmpty(res.Plan) ? res.Plan : "-") + "\r\n" +
+                    I18n.T(_lang, "lic.dialog.id") + " " + (res != null && !string.IsNullOrEmpty(res.LicenseId) ? res.LicenseId : "-") + "\r\n" +
+                    I18n.T(_lang, "lic.dialog.expires") + " " + (res != null && !string.IsNullOrEmpty(res.ExpiresAt) ? res.ExpiresAt : "-") + "\r\n" +
+                    I18n.T(_lang, "lic.dialog.path") + " " + LicenseVerifier.GetLicenseKeyPath(tab.ProfileName);
+
+                Label keyLbl = new Label();
+                keyLbl.Left = 16;
+                keyLbl.Top = 118;
+                keyLbl.Width = 440;
+                keyLbl.Text = I18n.T(_lang, "lic.dialog.keyLabel");
+
+                TextBox tb = new TextBox();
+                tb.Left = 16;
+                tb.Top = 142;
+                tb.Width = 434;
+                tb.Font = new Font("Consolas", 9.75f, FontStyle.Regular);
+                tb.BackColor = Color.FromArgb(20, 18, 28);
+                tb.ForeColor = Color.FromArgb(242, 240, 247);
+                tb.Text = LicenseVerifier.LoadProfileLicenseKey(tab.ProfileName);
+
+                Button btnSave = new Button();
+                btnSave.Text = I18n.T(_lang, "lic.dialog.saveBtn");
+                btnSave.Left = 16;
+                btnSave.Top = 186;
+                btnSave.Width = 160;
+                btnSave.Height = 32;
+                btnSave.FlatStyle = FlatStyle.Flat;
+                btnSave.BackColor = Color.FromArgb(245, 183, 59);
+                btnSave.ForeColor = Color.FromArgb(20, 18, 28);
+                btnSave.DialogResult = DialogResult.OK;
+
+                Button btnClose = new Button();
+                btnClose.Text = I18n.T(_lang, "lic.dialog.closeBtn");
+                btnClose.Left = 356;
+                btnClose.Top = 186;
+                btnClose.Width = 94;
+                btnClose.Height = 32;
+                btnClose.FlatStyle = FlatStyle.Flat;
+                btnClose.BackColor = Color.FromArgb(46, 42, 64);
+                btnClose.ForeColor = Color.FromArgb(242, 240, 247);
+                btnClose.DialogResult = DialogResult.Cancel;
+
+                dlg.Controls.Add(info);
+                dlg.Controls.Add(keyLbl);
+                dlg.Controls.Add(tb);
+                dlg.Controls.Add(btnSave);
+                dlg.Controls.Add(btnClose);
+                dlg.AcceptButton = btnSave;
+                dlg.CancelButton = btnClose;
+
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    await tab.ApplyLicenseKeyAndVerifyAsync(tb.Text, _appDir);
+                    UpdateHubVisuals();
+                }
+            }
         }
 
         private void OnQueueButtonClick(object sender, EventArgs e)

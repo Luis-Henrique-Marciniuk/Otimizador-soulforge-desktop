@@ -1,0 +1,1531 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const ADMIN_DIR = path.dirname(__filename);
+const DESKTOP_ROOT = path.resolve(ADMIN_DIR, '..', '..');
+const ISSUER_ROOT = path.resolve(
+  process.env.SOULFORGE_ISSUER_DIR || path.join(DESKTOP_ROOT, '..', 'soulforge-license-issuer')
+);
+const PUBLIC_LICENSES_ROOT = path.resolve(
+  process.env.SOULFORGE_PUBLIC_LICENSES_DIR || path.join(DESKTOP_ROOT, '..', 'soulforge-licenses-public')
+);
+
+const DATA_DIR = path.join(ADMIN_DIR, 'data');
+const NOTES_PATH = path.join(DATA_DIR, 'notes.json');
+
+const ISSUER_SCRIPTS_DIR = path.join(ISSUER_ROOT, 'scripts');
+const ISSUER_DIST_DIR = path.join(ISSUER_ROOT, 'dist-public');
+const ISSUER_LEDGER_PATH = path.join(ISSUER_ROOT, 'ledger.jsonl');
+const PUBLIC_KEY_PATH = path.join(ISSUER_ROOT, 'config', 'public-key.xml');
+const PUBLISH_CONFIG_PATH = path.join(ISSUER_ROOT, 'config', 'publish-config.json');
+const PRIVATE_KEY_PATH = path.join(os.homedir(), '.soulforge-desktop', 'issuer-keys', 'private-key.xml');
+
+const VERSION_PATH = path.join(DESKTOP_ROOT, 'VERSION');
+const OPTIMIZER_PATH = path.join(DESKTOP_ROOT, 'optimizer.user.js');
+const GENERATED_VERSION_PATH = path.join(DESKTOP_ROOT, 'src', 'GeneratedVersion.cs');
+const BUILD_SCRIPT_PATH = path.join(DESKTOP_ROOT, 'build.ps1');
+const DIST_DIR = path.join(DESKTOP_ROOT, 'dist');
+
+const DEFAULT_PUBLISH_REPO_URL = 'https://github.com/Luis-Henrique-Marciniuk/soulforge-licenses-public.git';
+const DEFAULT_PUBLISH_BRANCH = 'main';
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const ALLOWED_PLANS = new Set(['trial', 'monthly', 'owner']);
+const ALLOWED_REVOKE_REASONS = new Set(['manual', 'chargeback', 'replaced', 'abuse', 'revoked-by-owner']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_BODY_BYTES = 256 * 1024;
+const PROTECTED_FILES = new Set(['.github/workflows/release.yml', 'update-source.txt']);
+
+function parseArgs(argv) {
+  let host = process.env.PANEL_HOST || '127.0.0.1';
+  let port = Number.parseInt(process.env.PANEL_PORT || '8787', 10);
+  let openBrowser = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--host' && i + 1 < argv.length) {
+      host = argv[++i];
+    } else if (arg === '--port' && i + 1 < argv.length) {
+      port = Number.parseInt(argv[++i], 10);
+    } else if (arg === '--open') {
+      openBrowser = true;
+    }
+  }
+  return { host: String(host).trim(), port, openBrowser };
+}
+
+const { host: HOST, port: PORT, openBrowser: OPEN_BROWSER } = parseArgs(process.argv.slice(2));
+
+// Hard security gate: bind EXCLUSIVELY to 127.0.0.1
+if (HOST !== '127.0.0.1') {
+  console.error(`[SEGURANCA] Bind recusado em "${HOST}". Este painel aceita EXCLUSIVAMENTE 127.0.0.1.`);
+  process.exit(1);
+}
+
+if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) {
+  console.error(`[ERRO] Porta invalida: ${PORT}. Informe um inteiro entre 1024 e 65535.`);
+  process.exit(1);
+}
+
+const EXPECTED_HOST_HEADER = `127.0.0.1:${PORT}`;
+const EXPECTED_ORIGIN = `http://127.0.0.1:${PORT}`;
+const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
+const SESSION_TOKEN_BUF = Buffer.from(SESSION_TOKEN, 'utf8');
+
+let mutationInProgress = false;
+
+function setCommonSecurityHeaders(res) {
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
+function sendJson(res, statusCode, payload) {
+  setCommonSecurityHeaders(res);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.writeHead(statusCode);
+  res.end(JSON.stringify(payload));
+}
+
+function sendText(res, statusCode, contentType, body, extraHeaders = {}) {
+  setCommonSecurityHeaders(res);
+  res.setHeader('Content-Type', contentType);
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    res.setHeader(k, v);
+  }
+  res.writeHead(statusCode);
+  res.end(body);
+}
+
+function startNdjson(res) {
+  setCommonSecurityHeaders(res);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.writeHead(200);
+  return (obj) => {
+    if (!res.writableEnded) {
+      res.write(`${JSON.stringify(obj)}\n`);
+    }
+  };
+}
+
+function verifyToken(provided) {
+  if (typeof provided !== 'string' || provided.length === 0) return false;
+  const buf = Buffer.from(provided, 'utf8');
+  if (buf.length !== SESSION_TOKEN_BUF.length) return false;
+  return crypto.timingSafeEqual(buf, SESSION_TOKEN_BUF);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const contentType = String(req.headers['content-type'] || '');
+    if (!contentType.toLowerCase().includes('application/json')) {
+      const err = new Error('Content-Type deve ser application/json.');
+      err.statusCode = 415;
+      reject(err);
+      return;
+    }
+
+    const chunks = [];
+    let total = 0;
+
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        const err = new Error('Corpo JSON excede o limite de 256 KB.');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const err = new Error('Corpo JSON deve ser um objeto.');
+          err.statusCode = 400;
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        const err = new Error('JSON malformado no corpo da requisicao.');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on('error', (e) => reject(e));
+  });
+}
+
+function sanitizeCleanString(val, maxLen = 120) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (trimmed.length > maxLen || CONTROL_CHAR_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sha256File(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const hash = crypto.createHash('sha256');
+    hash.update(fs.readFileSync(filePath));
+    return hash.digest('hex').toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function sha256JsonNormalized(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const text = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+    const hash = crypto.createHash('sha256');
+    hash.update(text, 'utf8');
+    return hash.digest('hex').toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function readPublishConfig() {
+  const cfg = { repoUrl: DEFAULT_PUBLISH_REPO_URL, branch: DEFAULT_PUBLISH_BRANCH };
+  try {
+    if (fs.existsSync(PUBLISH_CONFIG_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(PUBLISH_CONFIG_PATH, 'utf8'));
+      if (typeof raw.repoUrl === 'string' && raw.repoUrl.trim()) cfg.repoUrl = raw.repoUrl.trim();
+      if (typeof raw.branch === 'string' && raw.branch.trim()) cfg.branch = raw.branch.trim();
+    }
+    const localPath = path.join(ISSUER_ROOT, 'publish-config.local.json');
+    if (fs.existsSync(localPath)) {
+      const raw = JSON.parse(fs.readFileSync(localPath, 'utf8'));
+      if (typeof raw.repoUrl === 'string' && raw.repoUrl.trim()) cfg.repoUrl = raw.repoUrl.trim();
+      if (typeof raw.branch === 'string' && raw.branch.trim()) cfg.branch = raw.branch.trim();
+    }
+  } catch {}
+  return cfg;
+}
+
+function loadNotes() {
+  try {
+    if (!fs.existsSync(NOTES_PATH)) return {};
+    const parsed = JSON.parse(fs.readFileSync(NOTES_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveNote(key, noteText) {
+  if (!key || !noteText) return;
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const notes = loadNotes();
+  notes[key] = {
+    note: noteText,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(NOTES_PATH, JSON.stringify(notes, null, 2) + '\n', 'utf8');
+}
+
+function runCommand(bin, args, { cwd = DESKTOP_ROOT, timeoutMs = 120000, onLine = null } = {}) {
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutParts = [];
+    const stderrParts = [];
+    let outBuf = '';
+    let errBuf = '';
+    let settled = false;
+
+    const flushLines = (streamName, chunk) => {
+      const text = chunk.toString('utf8');
+      if (streamName === 'stdout') stdoutParts.push(text);
+      else stderrParts.push(text);
+
+      if (!onLine) return;
+      if (streamName === 'stdout') {
+        outBuf += text;
+        const lines = outBuf.split(/\r?\n/);
+        outBuf = lines.pop() ?? '';
+        for (const line of lines) onLine('stdout', line);
+      } else {
+        errBuf += text;
+        const lines = errBuf.split(/\r?\n/);
+        errBuf = lines.pop() ?? '';
+        for (const line of lines) onLine('stderr', line);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({
+        exitCode: -1,
+        stdout: stdoutParts.join('').trim(),
+        stderr: `${stderrParts.join('')}\nTempo limite excedido (${Math.round(timeoutMs / 1000)}s).`.trim(),
+        durationMs: Date.now() - startedAt,
+      });
+    }, timeoutMs);
+
+    child.stdout.on('data', (c) => flushLines('stdout', c));
+    child.stderr.on('data', (c) => flushLines('stderr', c));
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: -1,
+        stdout: stdoutParts.join('').trim(),
+        stderr: err.message,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (onLine) {
+        if (outBuf.length > 0) onLine('stdout', outBuf);
+        if (errBuf.length > 0) onLine('stderr', errBuf);
+      }
+      resolve({
+        exitCode: typeof code === 'number' ? code : -1,
+        stdout: stdoutParts.join('').trim(),
+        stderr: stderrParts.join('').trim(),
+        durationMs: Date.now() - startedAt,
+      });
+    });
+  });
+}
+
+function runPsScriptInIssuer(scriptRelPath, args = [], opts = {}) {
+  const fullPath = path.resolve(ISSUER_ROOT, scriptRelPath);
+  const allowedRoot = path.resolve(ISSUER_SCRIPTS_DIR) + path.sep;
+  if (!fullPath.startsWith(allowedRoot)) {
+    throw new Error('Caminho de script fora de soulforge-license-issuer/scripts/ recusado.');
+  }
+  return runCommand(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fullPath, ...args],
+    { cwd: ISSUER_ROOT, timeoutMs: opts.timeoutMs || 120000, onLine: opts.onLine || null }
+  );
+}
+
+function compareSemVer(a, b) {
+  const pa = a.split('.').map((n) => Number.parseInt(n, 10));
+  const pb = b.split('.').map((n) => Number.parseInt(n, 10));
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function readVersionInfo() {
+  const version = fs.existsSync(VERSION_PATH)
+    ? fs.readFileSync(VERSION_PATH, 'utf8').replace(/^\uFEFF/, '').trim()
+    : '';
+  let optimizerHeaderVersion = '';
+  let optimizerConstVersion = '';
+  if (fs.existsSync(OPTIMIZER_PATH)) {
+    const content = fs.readFileSync(OPTIMIZER_PATH, 'utf8');
+    const hdr = content.match(/^\s*\/\/\s*@version\s+(\S+)/m);
+    const cst = content.match(/const\s+VERSION\s*=\s*'([^']+)'/);
+    if (hdr) optimizerHeaderVersion = hdr[1].trim();
+    if (cst) optimizerConstVersion = cst[1].trim();
+  }
+  let generatedVersion = '';
+  if (fs.existsSync(GENERATED_VERSION_PATH)) {
+    const gen = fs.readFileSync(GENERATED_VERSION_PATH, 'utf8');
+    const m = gen.match(/AppVersion\s*=\s*"([^"]+)"/);
+    if (m) generatedVersion = m[1].trim();
+  }
+  const versionDrift = Boolean(
+    (optimizerHeaderVersion && optimizerHeaderVersion !== version) ||
+    (optimizerConstVersion && optimizerConstVersion !== version) ||
+    (generatedVersion && generatedVersion !== version)
+  );
+  return {
+    version,
+    optimizerVersion: optimizerConstVersion || optimizerHeaderVersion,
+    optimizerHeaderVersion,
+    optimizerConstVersion,
+    generatedVersion,
+    versionDrift,
+  };
+}
+
+function readDistArtifacts(currentVersion) {
+  const exePath = path.join(DIST_DIR, 'OtimizadorSoulForge.exe');
+  const distScriptPath = path.join(DIST_DIR, 'optimizer.user.js');
+  const rootScriptSha = sha256File(OPTIMIZER_PATH);
+  const distScriptSha = sha256File(distScriptPath);
+  const exeSha = sha256File(exePath);
+
+  let zipName = currentVersion ? `OtimizadorSoulForge-v${currentVersion}-win-x64.zip` : '';
+  let zipPath = zipName ? path.join(DIST_DIR, zipName) : '';
+  if (!zipPath || !fs.existsSync(zipPath)) {
+    try {
+      const zips = fs.readdirSync(DIST_DIR).filter((n) => /^OtimizadorSoulForge-v.*-win-x64\.zip$/i.test(n));
+      if (zips.length > 0) {
+        zips.sort().reverse();
+        zipName = zips[0];
+        zipPath = path.join(DIST_DIR, zipName);
+      }
+    } catch {}
+  }
+
+  const zipExists = Boolean(zipPath && fs.existsSync(zipPath));
+  const zipSizeBytes = zipExists ? fs.statSync(zipPath).size : 0;
+  const zipSha = zipExists ? sha256File(zipPath) : null;
+
+  return {
+    exe: {
+      name: 'OtimizadorSoulForge.exe',
+      exists: fs.existsSync(exePath),
+      sizeBytes: fs.existsSync(exePath) ? fs.statSync(exePath).size : 0,
+      sha256: exeSha,
+    },
+    script: {
+      name: 'dist/optimizer.user.js',
+      exists: fs.existsSync(distScriptPath),
+      sizeBytes: fs.existsSync(distScriptPath) ? fs.statSync(distScriptPath).size : 0,
+      rootSha256: rootScriptSha,
+      sha256: distScriptSha,
+    },
+    zip: {
+      name: zipName || null,
+      exists: zipExists,
+      sizeBytes: zipSizeBytes,
+      sizeKb: zipExists ? Number((zipSizeBytes / 1024).toFixed(1)) : 0,
+      sha256: zipSha,
+    },
+    sha256Match: Boolean(rootScriptSha && distScriptSha && rootScriptSha === distScriptSha),
+  };
+}
+
+function listJsonFiles(dirPath) {
+  if (!fs.existsSync(dirPath)) return [];
+  return fs.readdirSync(dirPath)
+    .filter((n) => n.toLowerCase().endsWith('.json'))
+    .sort((a, b) => a.localeCompare(b));
+}
+
+function computePublishPreview() {
+  const cfg = readPublishConfig();
+  const distFiles = listJsonFiles(ISSUER_DIST_DIR);
+  const localCloneExists = fs.existsSync(path.join(PUBLIC_LICENSES_ROOT, '.git'));
+  const cloneFiles = localCloneExists ? listJsonFiles(PUBLIC_LICENSES_ROOT) : [];
+
+  const added = [];
+  const modified = [];
+  const removed = [];
+  const unchanged = [];
+
+  if (localCloneExists) {
+    const distSet = new Set(distFiles);
+    for (const f of distFiles) {
+      const distPath = path.join(ISSUER_DIST_DIR, f);
+      const clonePath = path.join(PUBLIC_LICENSES_ROOT, f);
+      if (!fs.existsSync(clonePath)) {
+        added.push(f);
+      } else {
+        const h1 = sha256JsonNormalized(distPath);
+        const h2 = sha256JsonNormalized(clonePath);
+        if (h1 !== h2) modified.push(f);
+        else unchanged.push(f);
+      }
+    }
+    for (const f of cloneFiles) {
+      if (!distSet.has(f) && f !== 'revoked.json') {
+        removed.push(f);
+      }
+    }
+  } else {
+    added.push(...distFiles);
+  }
+
+  const changedCount = added.length + modified.length + removed.length;
+  const stamp = new Date().toISOString().slice(0, 10);
+  const commitMsg = `sync: dist-public (${stamp}, +${added.length} ~${modified.length} -${removed.length})`;
+
+  const commands = [
+    `git clone --depth 1 --branch ${cfg.branch} ${cfg.repoUrl} %TEMP%\\sf-pub-sync`,
+    `# copiar *.json de "${ISSUER_DIST_DIR}" para %TEMP%\\sf-pub-sync`,
+  ];
+  for (const rem of removed) {
+    commands.push(`del "%TEMP%\\sf-pub-sync\\${rem}"`);
+  }
+  commands.push(
+    `git -C %TEMP%\\sf-pub-sync add -A`,
+    `git -C %TEMP%\\sf-pub-sync commit -m "${commitMsg}"`,
+    `git -C %TEMP%\\sf-pub-sync push -u origin ${cfg.branch}`
+  );
+  if (localCloneExists) {
+    commands.push(`git -C "${PUBLIC_LICENSES_ROOT}" pull --ff-only origin ${cfg.branch}`);
+  }
+
+  return {
+    ok: true,
+    repoUrl: cfg.repoUrl,
+    branch: cfg.branch,
+    issuerDistDir: ISSUER_DIST_DIR,
+    localCloneExists,
+    localCloneDir: PUBLIC_LICENSES_ROOT,
+    distFiles,
+    changes: {
+      added,
+      modified,
+      removed,
+      unchanged,
+      totalPending: changedCount,
+    },
+    commitMessage: commitMsg,
+    commands,
+  };
+}
+
+function readLicensesState() {
+  const notes = loadNotes();
+  const revPath = path.join(ISSUER_DIST_DIR, 'revoked.json');
+  const revokedList = [];
+  if (fs.existsSync(revPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(revPath, 'utf8'));
+      if (Array.isArray(parsed.revoked)) {
+        for (const e of parsed.revoked) {
+          revokedList.push({
+            licenseKeyHash: String(e.licenseKeyHash || '').toLowerCase(),
+            licenseId: String(e.licenseId || ''),
+            revokedAt: String(e.revokedAt || ''),
+            reason: String(e.reason || 'revoked'),
+          });
+        }
+      }
+    } catch {}
+  }
+
+  const byHash = new Map();
+  if (fs.existsSync(ISSUER_LEDGER_PATH)) {
+    const lines = fs.readFileSync(ISSUER_LEDGER_PATH, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec;
+      try { rec = JSON.parse(trimmed); } catch { continue; }
+      const action = String(rec.action || 'issue').toLowerCase();
+      const rawHash = String(rec.licenseKeyHash || '').toLowerCase();
+      if (!rawHash) continue;
+
+      if (action === 'revoke') {
+        let matched = null;
+        if (byHash.has(rawHash)) {
+          matched = byHash.get(rawHash);
+        } else {
+          for (const [fullKey, row] of byHash.entries()) {
+            if (fullKey.startsWith(rawHash)) {
+              matched = row;
+              break;
+            }
+          }
+        }
+        if (matched) {
+          const recLicId = String(rec.licenseId || '');
+          if (!recLicId || recLicId.toLowerCase() === String(matched.licenseId || '').toLowerCase()) {
+            matched.status = 'revoked';
+            matched.revokedAt = String(rec.timestamp || '');
+            matched.reason = String(rec.reason || 'manual');
+          }
+        } else {
+          byHash.set(rawHash, {
+            customerRef: String(rec.customerRef || ''),
+            plan: '',
+            licenseId: String(rec.licenseId || ''),
+            licenseKeyHash: rawHash,
+            hashPrefix: rawHash.slice(0, 12),
+            issuedAt: '',
+            expiresAt: '',
+            daysLeft: null,
+            status: 'revoked',
+            revokedAt: String(rec.timestamp || ''),
+            reason: String(rec.reason || 'manual'),
+          });
+        }
+      } else {
+        byHash.set(rawHash, {
+          customerRef: String(rec.customerRef || ''),
+          plan: String(rec.plan || ''),
+          licenseId: String(rec.licenseId || ''),
+          licenseKeyHash: rawHash,
+          hashPrefix: rawHash.slice(0, 12),
+          issuedAt: String(rec.timestamp || ''),
+          expiresAt: String(rec.expiresAt || ''),
+          daysLeft: null,
+          status: 'active',
+          revokedAt: '',
+          reason: '',
+        });
+      }
+    }
+  }
+
+  // Reconcile against signed revoked.json entries
+  for (const rev of revokedList) {
+    const row = byHash.get(rev.licenseKeyHash);
+    if (row) {
+      if (!rev.licenseId || rev.licenseId.toLowerCase() === String(row.licenseId || '').toLowerCase()) {
+        row.status = 'revoked';
+        row.revokedAt = rev.revokedAt || row.revokedAt;
+        row.reason = rev.reason || row.reason;
+      }
+    } else if (rev.licenseKeyHash) {
+      byHash.set(rev.licenseKeyHash, {
+        customerRef: '',
+        plan: '',
+        licenseId: rev.licenseId,
+        licenseKeyHash: rev.licenseKeyHash,
+        hashPrefix: rev.licenseKeyHash.slice(0, 12),
+        issuedAt: '',
+        expiresAt: '',
+        daysLeft: null,
+        status: 'revoked',
+        revokedAt: rev.revokedAt,
+        reason: rev.reason,
+      });
+    }
+  }
+
+  const nowMs = Date.now();
+  const cloneExists = fs.existsSync(path.join(PUBLIC_LICENSES_ROOT, '.git'));
+  const cloneRevokedHashes = new Set();
+  if (cloneExists) {
+    const cloneRevPath = path.join(PUBLIC_LICENSES_ROOT, 'revoked.json');
+    if (fs.existsSync(cloneRevPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cloneRevPath, 'utf8'));
+        for (const e of parsed.revoked || []) {
+          cloneRevokedHashes.add(String(e.licenseKeyHash || '').toLowerCase());
+        }
+      } catch {}
+    }
+  }
+
+  const rows = [];
+  let totalActive = 0;
+  let totalExpiring = 0;
+  let totalExpired = 0;
+  let totalRevoked = 0;
+
+  for (const row of byHash.values()) {
+    const noteEntry = notes[row.licenseKeyHash] || notes[row.licenseId] || null;
+    const noteText = noteEntry && typeof noteEntry.note === 'string' ? noteEntry.note : '';
+    const isFullHash = SHA256_HEX_RE.test(row.licenseKeyHash);
+    const distFile = isFullHash ? path.join(ISSUER_DIST_DIR, `${row.licenseKeyHash}.json`) : '';
+    const inDistPublic = Boolean(distFile && fs.existsSync(distFile));
+
+    let publishedInLocalClone = null;
+    if (cloneExists && isFullHash) {
+      const cloneFile = path.join(PUBLIC_LICENSES_ROOT, `${row.licenseKeyHash}.json`);
+      if (row.status === 'revoked') {
+        publishedInLocalClone = cloneRevokedHashes.has(row.licenseKeyHash) && !fs.existsSync(cloneFile);
+      } else {
+        publishedInLocalClone = fs.existsSync(cloneFile) && inDistPublic && sha256JsonNormalized(cloneFile) === sha256JsonNormalized(distFile);
+      }
+    }
+
+    if (row.status === 'revoked') {
+      totalRevoked += 1;
+    } else {
+      const expMs = row.expiresAt ? Date.parse(row.expiresAt) : NaN;
+      if (Number.isFinite(expMs)) {
+        const daysLeft = Math.ceil((expMs - nowMs) / 86400000);
+        row.daysLeft = daysLeft;
+        if (nowMs > expMs) {
+          row.status = 'expired';
+          totalExpired += 1;
+        } else {
+          row.status = 'active';
+          totalActive += 1;
+          if (daysLeft <= 7) totalExpiring += 1;
+        }
+      } else {
+        row.status = 'expired';
+        totalExpired += 1;
+      }
+    }
+
+    rows.push({
+      ...row,
+      note: noteText,
+      inDistPublic,
+      publishedInLocalClone,
+    });
+  }
+
+  const rank = { active: 0, expired: 1, revoked: 2 };
+  rows.sort((a, b) => {
+    const rDiff = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
+    if (rDiff !== 0) return rDiff;
+    if (a.status === 'active' && a.daysLeft !== null && b.daysLeft !== null && a.daysLeft !== b.daysLeft) {
+      return a.daysLeft - b.daysLeft;
+    }
+    return String(b.issuedAt || b.revokedAt).localeCompare(String(a.issuedAt || a.revokedAt));
+  });
+
+  const publishPreview = computePublishPreview();
+
+  return {
+    ok: true,
+    generatedAt: new Date().toISOString(),
+    issuerFound: fs.existsSync(ISSUER_ROOT),
+    privateKeyConfigured: fs.existsSync(PRIVATE_KEY_PATH),
+    publicKeyConfigured: fs.existsSync(PUBLIC_KEY_PATH),
+    totalActive,
+    totalExpiring,
+    totalExpired,
+    totalRevoked,
+    pendingPublishCount: publishPreview.changes.totalPending,
+    licenses: rows,
+  };
+}
+
+async function resolveGitAuthor(repoDir) {
+  const nameRes = await runCommand('git', ['-C', repoDir, 'config', 'user.name'], { cwd: repoDir, timeoutMs: 10000 });
+  const emailRes = await runCommand('git', ['-C', repoDir, 'config', 'user.email'], { cwd: repoDir, timeoutMs: 10000 });
+  if (nameRes.exitCode === 0 && nameRes.stdout && emailRes.exitCode === 0 && emailRes.stdout) {
+    return { name: nameRes.stdout, email: emailRes.stdout, fromConfig: true };
+  }
+  const logRes = await runCommand('git', ['-C', DESKTOP_ROOT, 'log', '-1', '--format=%an|%ae'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 });
+  if (logRes.exitCode === 0 && logRes.stdout.includes('|')) {
+    const [an, ae] = logRes.stdout.split('|');
+    if (an && ae) return { name: an.trim(), email: ae.trim(), fromConfig: false };
+  }
+  return { name: 'SoulForge Issuer', email: 'issuer@soulforge.local', fromConfig: false };
+}
+
+function unquoteGitPath(rawPath) {
+  let p = rawPath.trim();
+  if (p.includes(' -> ')) {
+    p = p.split(' -> ').pop().trim();
+  }
+  if (p.startsWith('"') && p.endsWith('"')) {
+    p = p.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return p.replace(/\\/g, '/');
+}
+
+function isForbiddenReleasePath(relPath) {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const lower = norm.toLowerCase();
+  if (PROTECTED_FILES.has(lower)) return 'Arquivo protegido (release.yml / update-source.txt)';
+  if (lower.startsWith('dist/')) return 'Pasta dist/ nao entra no git';
+  if (lower.startsWith('tools/local-admin/data/')) return 'Dados locais (gitignored)';
+  if (lower.startsWith('.packages/')) return 'Cache de pacotes';
+  if (lower.endsWith('private-key.xml') || lower.endsWith('.key') || lower.endsWith('.pem')) {
+    return 'Chave/credencial sensivel';
+  }
+  if (/\.(exe|dll|zip|old|pdb)$/i.test(lower)) return 'Binario gerado';
+  return null;
+}
+
+async function computeReleaseGitPlan(targetVersion, rawMessage) {
+  const vInfo = readVersionInfo();
+  const cleanVer = String(targetVersion || vInfo.version || '').trim().replace(/^v/i, '');
+  if (!SEMVER_RE.test(cleanVer)) {
+    return { ok: false, error: `Versao SemVer invalida: "${targetVersion}" (esperado X.Y.Z).` };
+  }
+  const tag = `v${cleanVer}`;
+  const commitMessage = sanitizeCleanString(rawMessage || '', 160);
+  if (commitMessage === null) {
+    return { ok: false, error: 'Mensagem de commit invalida.' };
+  }
+  const finalMessage = commitMessage || `chore(release): ${tag}`;
+
+  const [branchRes, statusRes, tagRes] = await Promise.all([
+    runCommand('git', ['branch', '--show-current'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+    runCommand('git', ['status', '--porcelain=v1', '-uall'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+    runCommand('git', ['tag', '-l', tag], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+  ]);
+
+  const branch = (branchRes.stdout || 'main').trim() || 'main';
+  const tagExists = Boolean(tagRes.stdout && tagRes.stdout.trim() === tag);
+
+  const stagePaths = [];
+  const blockedPaths = [];
+  const statusLines = statusRes.stdout ? statusRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+  for (const line of statusLines) {
+    const rawPath = line.slice(3);
+    const relPath = unquoteGitPath(rawPath);
+    if (!relPath) continue;
+    const reason = isForbiddenReleasePath(relPath);
+    if (reason) {
+      blockedPaths.push({ path: relPath, status: line.slice(0, 2).trim() || '?', reason });
+    } else {
+      stagePaths.push(relPath);
+    }
+  }
+
+  const protectedModified = blockedPaths.filter((b) => PROTECTED_FILES.has(b.path.toLowerCase()));
+  const uniqueStage = [...new Set(stagePaths)].sort((a, b) => a.localeCompare(b));
+  const quotedStage = uniqueStage.map((p) => (p.includes(' ') ? `"${p}"` : p));
+
+  const commands = [];
+  if (quotedStage.length > 0) {
+    commands.push(`git add -- ${quotedStage.join(' ')}`);
+  } else {
+    commands.push('# nenhum arquivo elegivel modificado para stage');
+  }
+  commands.push(
+    `git commit -m "${finalMessage.replace(/"/g, '\\"')}"`,
+    `git tag ${tag}`,
+    `git push origin ${branch}`,
+    `git push origin ${tag}`
+  );
+
+  return {
+    ok: true,
+    branch,
+    targetVersion: cleanVer,
+    tag,
+    tagExists,
+    commitMessage: finalMessage,
+    stagePaths: uniqueStage,
+    blockedPaths,
+    protectedModified,
+    commands,
+    canExecute: uniqueStage.length > 0 && !tagExists && protectedModified.length === 0,
+  };
+}
+
+async function getFullStatus() {
+  const vInfo = readVersionInfo();
+  const dist = readDistArtifacts(vInfo.version);
+  const cfg = readPublishConfig();
+  const [branchRes, tagRes, statusRes] = await Promise.all([
+    runCommand('git', ['branch', '--show-current'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+    runCommand('git', ['describe', '--tags', '--abbrev=0', '--match', 'v*'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+    runCommand('git', ['status', '--short'], { cwd: DESKTOP_ROOT, timeoutMs: 10000 }),
+  ]);
+  const gitStatusLines = statusRes.stdout ? statusRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+  const pubPreview = computePublishPreview();
+
+  return {
+    ok: true,
+    host: HOST,
+    port: PORT,
+    version: vInfo.version,
+    optimizerVersion: vInfo.optimizerVersion,
+    optimizerHeaderVersion: vInfo.optimizerHeaderVersion,
+    optimizerConstVersion: vInfo.optimizerConstVersion,
+    generatedVersion: vInfo.generatedVersion,
+    versionDrift: vInfo.versionDrift,
+    branch: (branchRes.stdout || '').trim() || 'HEAD',
+    lastTag: tagRes.exitCode === 0 ? tagRes.stdout.trim() : '',
+    gitStatus: statusRes.stdout || '',
+    gitStatusLines,
+    dist,
+    issuer: {
+      found: fs.existsSync(ISSUER_ROOT),
+      issuerDir: ISSUER_ROOT,
+      privateKeyConfigured: fs.existsSync(PRIVATE_KEY_PATH),
+      publicKeyConfigured: fs.existsSync(PUBLIC_KEY_PATH),
+      publishRepoUrl: cfg.repoUrl,
+      publishBranch: cfg.branch,
+      pendingPublishCount: pubPreview.changes.totalPending,
+    },
+  };
+}
+
+function parseIssueOutput(stdout) {
+  const keyMatch = stdout.match(/^\s*(SF-(?:TRIAL|MONTH|OWNER)-[A-Z0-9-]+)\s*$/m);
+  const licenseIdMatch = stdout.match(/LicenseId:\s+([^\r\n]+)/);
+  const expiresMatch = stdout.match(/Expira em:\s+([^\r\n]+)/);
+  const shaMatch = stdout.match(/SHA-256:\s+([0-9a-f]{64})/i);
+  return {
+    licenseKey: keyMatch ? keyMatch[1].trim() : '',
+    licenseId: licenseIdMatch ? licenseIdMatch[1].trim() : '',
+    expiresAt: expiresMatch ? expiresMatch[1].trim() : '',
+    licenseKeyHash: shaMatch ? shaMatch[1].trim().toLowerCase() : '',
+  };
+}
+
+function openInDefaultBrowser(url) {
+  const child = spawn('cmd.exe', ['/c', 'start', '', url], {
+    shell: false,
+    windowsHide: true,
+    stdio: 'ignore',
+    detached: true,
+  });
+  child.unref();
+}
+
+async function handleApi(req, res, urlObj) {
+  const origin = req.headers.origin;
+  if (origin && origin !== EXPECTED_ORIGIN) {
+    sendJson(res, 403, { ok: false, error: 'Origem externa bloqueada.' });
+    return;
+  }
+
+  const pathname = urlObj.pathname;
+
+  // Read-only status endpoint (allows direct local smoke test GET /api/status)
+  if (req.method === 'GET' && pathname === '/api/status') {
+    const status = await getFullStatus();
+    sendJson(res, 200, status);
+    return;
+  }
+
+  // Enforce CSRF session token on all other /api/* endpoints
+  const providedToken = req.headers['x-session-token'];
+  if (!verifyToken(providedToken)) {
+    sendJson(res, 401, { ok: false, error: 'Token de sessao local invalido ou ausente.' });
+    return;
+  }
+
+  // ---------- TAB 1: LICENSES ----------
+  if (req.method === 'GET' && pathname === '/api/licenses') {
+    sendJson(res, 200, readLicensesState());
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/licenses/publish-preview') {
+    sendJson(res, 200, computePublishPreview());
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/issue') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria para emitir licenca.' });
+      return;
+    }
+
+    const customerRef = sanitizeCleanString(body.customerRef, 120);
+    if (!customerRef) {
+      sendJson(res, 400, { ok: false, error: 'Identificador do usuario (customerRef) obrigatorio.' });
+      return;
+    }
+    const plan = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
+    if (!ALLOWED_PLANS.has(plan)) {
+      sendJson(res, 400, { ok: false, error: 'Plano invalido: use trial, monthly ou owner.' });
+      return;
+    }
+    let days = 0;
+    if (body.days !== undefined && body.days !== null && body.days !== '') {
+      days = Number(body.days);
+      if (!Number.isInteger(days) || days < 1 || days > 3650) {
+        sendJson(res, 400, { ok: false, error: 'Dias customizados invalidos (1 a 3650).' });
+        return;
+      }
+    }
+    const note = sanitizeCleanString(body.note || '', 300);
+    if (note === null) {
+      sendJson(res, 400, { ok: false, error: 'Observacao invalida (max 300 chars, sem caracteres de controle).' });
+      return;
+    }
+
+    const args = ['-Plan', plan, '-CustomerRef', customerRef];
+    if (days > 0) args.push('-Days', String(days));
+
+    mutationInProgress = true;
+    try {
+      const result = await runPsScriptInIssuer('scripts/issue-and-publish.ps1', args);
+      const parsed = parseIssueOutput(result.stdout);
+      if (result.exitCode === 0 && note) {
+        if (parsed.licenseKeyHash) saveNote(parsed.licenseKeyHash, note);
+        else if (parsed.licenseId) saveNote(parsed.licenseId, note);
+      }
+      sendJson(res, result.exitCode === 0 ? 200 : 500, {
+        ok: result.exitCode === 0,
+        exitCode: result.exitCode,
+        licenseKey: parsed.licenseKey,
+        licenseId: parsed.licenseId,
+        expiresAt: parsed.expiresAt,
+        licenseKeyHash: parsed.licenseKeyHash,
+        plan,
+        days: days || (plan === 'trial' ? 3 : plan === 'monthly' ? 30 : 365),
+        customerRef,
+        note,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs: result.durationMs,
+      });
+    } finally {
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/revoke') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria para revogar.' });
+      return;
+    }
+
+    const licenseKeyHash = typeof body.licenseKeyHash === 'string' ? body.licenseKeyHash.trim().toLowerCase() : '';
+    const licenseKey = sanitizeCleanString(body.licenseKey || '', 80);
+    if (!SHA256_HEX_RE.test(licenseKeyHash) && !licenseKey) {
+      sendJson(res, 400, { ok: false, error: 'Informe licenseKeyHash (64 hex) ou licenseKey.' });
+      return;
+    }
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : 'manual';
+    if (!ALLOWED_REVOKE_REASONS.has(reason)) {
+      sendJson(res, 400, { ok: false, error: 'Motivo de revogacao invalido.' });
+      return;
+    }
+    const licenseId = sanitizeCleanString(body.licenseId || '', 80);
+    const customerRef = sanitizeCleanString(body.customerRef || '', 120);
+    if (licenseId === null || customerRef === null) {
+      sendJson(res, 400, { ok: false, error: 'Campos invalidos.' });
+      return;
+    }
+
+    const args = ['-Revoke', '-RevokeReason', reason];
+    if (SHA256_HEX_RE.test(licenseKeyHash)) args.push('-LicenseKeyHash', licenseKeyHash);
+    else args.push('-LicenseKey', licenseKey);
+    if (licenseId) args.push('-LicenseId', licenseId);
+    if (customerRef) args.push('-CustomerRef', customerRef);
+
+    mutationInProgress = true;
+    try {
+      const result = await runPsScriptInIssuer('scripts/issue-and-publish.ps1', args);
+      sendJson(res, result.exitCode === 0 ? 200 : 500, {
+        ok: result.exitCode === 0,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs: result.durationMs,
+      });
+    } finally {
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/publish') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria antes de publicar dist-public.' });
+      return;
+    }
+
+    mutationInProgress = true;
+    const emit = startNdjson(res);
+    const startedAt = Date.now();
+    const tmpDir = path.join(os.tmpdir(), `sf-admin-pub-${crypto.randomUUID()}`);
+
+    try {
+      const preview = computePublishPreview();
+      emit({ type: 'log', stream: 'stdout', line: `==> Validando JSONs em ${ISSUER_DIST_DIR} com config/public-key.xml` });
+
+      const validatePs = [
+        "$ErrorActionPreference='Stop'",
+        `. '${path.join(ISSUER_SCRIPTS_DIR, 'lib', 'LicenseCrypto.ps1').replace(/'/g, "''")}'`,
+        `$pub = Read-PublicKeyXmlOnly -PublicKeyPath '${PUBLIC_KEY_PATH.replace(/'/g, "''")}'`,
+        `$dist = '${ISSUER_DIST_DIR.replace(/'/g, "''")}'`,
+        "$revPath = Join-Path $dist 'revoked.json'",
+        "if (-not (Test-Path -LiteralPath $revPath)) { throw 'revoked.json nao encontrado em dist-public.' }",
+        "$rv = Test-RevokedJson -RawJson ([IO.File]::ReadAllText($revPath, [Text.Encoding]::UTF8)) -PublicKeyXml $pub",
+        "if (-not $rv.IsValid) { throw ('revoked.json invalido: ' + $rv.Message) }",
+        "$count = 0",
+        "Get-ChildItem -LiteralPath $dist -Filter '*.json' | Where-Object { $_.Name -ne 'revoked.json' } | ForEach-Object {",
+        "  $raw = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8)",
+        "  $r = Test-LicenseJson -RawJson $raw -PublicKeyXml $pub -RevokedEntries $rv.Entries",
+        "  if (-not $r.IsValid -and $r.StatusCode -notin @('expired','revoked')) { throw ($_.Name + ' invalido: ' + $r.StatusCode + ' ' + $r.Message) }",
+        "  $count++",
+        "}",
+        "Write-Host ('OK: revoked.json + ' + $count + ' manifesto(s) validado(s) com RS256.')"
+      ].join('; ');
+
+      const valRes = await runCommand('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', validatePs], {
+        cwd: ISSUER_ROOT,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (valRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: valRes.exitCode, error: 'Validacao criptografica falhou; publicacao abortada.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> Clonando ${preview.repoUrl} (${preview.branch})` });
+      const cloneRes = await runCommand('git', ['clone', '--depth', '1', '--branch', preview.branch, preview.repoUrl, tmpDir], {
+        cwd: ISSUER_ROOT,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (cloneRes.exitCode !== 0) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        fs.mkdirSync(tmpDir, { recursive: true });
+        await runCommand('git', ['-C', tmpDir, 'init', '-b', preview.branch], { cwd: tmpDir });
+        await runCommand('git', ['-C', tmpDir, 'remote', 'add', 'origin', preview.repoUrl], { cwd: tmpDir });
+      }
+
+      const distFiles = listJsonFiles(ISSUER_DIST_DIR);
+      const distSet = new Set(distFiles);
+      for (const f of distFiles) {
+        fs.copyFileSync(path.join(ISSUER_DIST_DIR, f), path.join(tmpDir, f));
+      }
+      for (const existing of listJsonFiles(tmpDir)) {
+        if (!distSet.has(existing) && existing !== 'revoked.json') {
+          fs.unlinkSync(path.join(tmpDir, existing));
+          emit({ type: 'log', stream: 'stdout', line: `==> Removido manifesto revogado/obsoleto: ${existing}` });
+        }
+      }
+
+      await runCommand('git', ['-C', tmpDir, 'add', '-A'], { cwd: tmpDir });
+      const statusCheck = await runCommand('git', ['-C', tmpDir, 'status', '--porcelain'], { cwd: tmpDir });
+      if (!statusCheck.stdout.trim()) {
+        emit({ type: 'log', stream: 'stdout', line: '==> Nenhuma alteracao pendente em dist-public para publicar.' });
+        emit({ type: 'done', ok: true, exitCode: 0, pushStatus: 'no_changes', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      const author = await resolveGitAuthor(tmpDir);
+      const commitArgs = author.fromConfig
+        ? ['-C', tmpDir, 'commit', '-m', preview.commitMessage]
+        : ['-C', tmpDir, '-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`, 'commit', '-m', preview.commitMessage];
+
+      emit({ type: 'log', stream: 'stdout', line: `==> Commit: ${preview.commitMessage}` });
+      const commitRes = await runCommand('git', commitArgs, {
+        cwd: tmpDir,
+        timeoutMs: 30000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (commitRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: commitRes.exitCode, error: 'git commit falhou.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> Push para origin ${preview.branch}` });
+      const pushRes = await runCommand('git', ['-C', tmpDir, 'push', '-u', 'origin', preview.branch], {
+        cwd: tmpDir,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (pushRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: pushRes.exitCode, error: 'git push falhou.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      if (fs.existsSync(path.join(PUBLIC_LICENSES_ROOT, '.git'))) {
+        emit({ type: 'log', stream: 'stdout', line: `==> Sincronizando clone local ${PUBLIC_LICENSES_ROOT}` });
+        await runCommand('git', ['-C', PUBLIC_LICENSES_ROOT, 'pull', '--ff-only', 'origin', preview.branch], {
+          cwd: PUBLIC_LICENSES_ROOT,
+          timeoutMs: 30000,
+          onLine: (stream, line) => emit({ type: 'log', stream, line }),
+        });
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: '==> Publicacao de dist-public concluida com sucesso!' });
+      emit({ type: 'done', ok: true, exitCode: 0, pushStatus: 'published', commitMessage: preview.commitMessage, durationMs: Date.now() - startedAt });
+      res.end();
+    } catch (err) {
+      emit({ type: 'done', ok: false, exitCode: -1, error: String(err?.message || err), durationMs: Date.now() - startedAt });
+      res.end();
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/test-crypto') {
+    const emit = startNdjson(res);
+    const result = await runPsScriptInIssuer('scripts/test-crypto.ps1', [], {
+      timeoutMs: 180000,
+      onLine: (stream, line) => emit({ type: 'log', stream, line }),
+    });
+    emit({ type: 'done', ok: result.exitCode === 0, exitCode: result.exitCode, durationMs: result.durationMs });
+    res.end();
+    return;
+  }
+
+  // ---------- TAB 2: RELEASE (SEMVER) ----------
+  if (req.method === 'POST' && pathname === '/api/release/validate') {
+    const emit = startNdjson(res);
+    const startedAt = Date.now();
+    let ok = true;
+
+    emit({ type: 'log', stream: 'stdout', line: '==> 1/3 Verificando Node.js' });
+    const nodeVer = await runCommand('node', ['--version'], {
+      cwd: DESKTOP_ROOT,
+      timeoutMs: 15000,
+      onLine: (stream, line) => emit({ type: 'log', stream, line }),
+    });
+    if (nodeVer.exitCode !== 0) {
+      ok = false;
+      emit({ type: 'log', stream: 'stderr', line: 'Node.js nao encontrado ou falhou.' });
+    }
+
+    emit({ type: 'log', stream: 'stdout', line: '==> 2/3 Executando node --check optimizer.user.js' });
+    const checkRes = await runCommand('node', ['--check', OPTIMIZER_PATH], {
+      cwd: DESKTOP_ROOT,
+      timeoutMs: 60000,
+      onLine: (stream, line) => emit({ type: 'log', stream, line }),
+    });
+    if (checkRes.exitCode === 0) {
+      emit({ type: 'log', stream: 'stdout', line: 'NODE_CHECK_OK=True' });
+    } else {
+      ok = false;
+      emit({ type: 'log', stream: 'stderr', line: `NODE_CHECK_OK=False (exit ${checkRes.exitCode})` });
+    }
+
+    emit({ type: 'log', stream: 'stdout', line: '==> 3/3 Conferindo arquivos protegidos (.github/workflows/release.yml e update-source.txt)' });
+    const protRes = await runCommand('git', ['status', '--porcelain', '--', '.github/workflows/release.yml', 'update-source.txt'], {
+      cwd: DESKTOP_ROOT,
+      timeoutMs: 15000,
+    });
+    if (protRes.stdout.trim()) {
+      ok = false;
+      emit({ type: 'log', stream: 'stderr', line: `ALERTA: arquivos protegidos modificados:\n${protRes.stdout}` });
+    } else {
+      emit({ type: 'log', stream: 'stdout', line: 'OK: release.yml e update-source.txt intactos.' });
+    }
+
+    emit({ type: 'done', ok, exitCode: ok ? 0 : 1, durationMs: Date.now() - startedAt });
+    res.end();
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release/build') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria antes de alterar VERSION e rodar build.ps1.' });
+      return;
+    }
+
+    const vInfo = readVersionInfo();
+    const targetVersion = String(body.targetVersion || '').trim().replace(/^v/i, '');
+    const forceExe = body.forceExe === true;
+
+    if (!SEMVER_RE.test(targetVersion)) {
+      sendJson(res, 400, { ok: false, error: `Versao SemVer invalida: "${targetVersion}" (esperado X.Y.Z).` });
+      return;
+    }
+    if (SEMVER_RE.test(vInfo.version) && compareSemVer(targetVersion, vInfo.version) < 0) {
+      sendJson(res, 400, { ok: false, error: `Nova versao (${targetVersion}) nao pode ser menor que a atual (${vInfo.version}).` });
+      return;
+    }
+
+    mutationInProgress = true;
+    const emit = startNdjson(res);
+    const startedAt = Date.now();
+    try {
+      emit({ type: 'log', stream: 'stdout', line: `==> Atualizando VERSION: ${vInfo.version} -> ${targetVersion}` });
+      fs.writeFileSync(VERSION_PATH, `${targetVersion}\n`, 'utf8');
+
+      emit({ type: 'log', stream: 'stdout', line: `==> Atualizando @version e const VERSION em optimizer.user.js -> ${targetVersion}` });
+      const rawOpt = fs.readFileSync(OPTIMIZER_PATH, 'utf8');
+      const nextOpt = rawOpt
+        .replace(/^(\s*\/\/\s*@version\s+)\S+/m, `$1${targetVersion}`)
+        .replace(/(const\s+VERSION\s*=\s*')[^']+(')/, `$1${targetVersion}$2`);
+      if (nextOpt !== rawOpt) {
+        fs.writeFileSync(OPTIMIZER_PATH, nextOpt, 'utf8');
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: '==> Validando sintaxe (node --check optimizer.user.js)' });
+      const chk = await runCommand('node', ['--check', OPTIMIZER_PATH], {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (chk.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: chk.exitCode, error: 'node --check falhou apos atualizar VERSION.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', BUILD_SCRIPT_PATH];
+      if (forceExe) psArgs.push('-ForceExe');
+      emit({ type: 'log', stream: 'stdout', line: `==> Executando build.ps1${forceExe ? ' -ForceExe' : ' (preservando .exe se src/*.cs nao mudou)'}` });
+
+      const buildRes = await runCommand('powershell.exe', psArgs, {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 240000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (buildRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: buildRes.exitCode, error: `build.ps1 falhou (exit ${buildRes.exitCode}).`, durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      const dist = readDistArtifacts(targetVersion);
+      emit({ type: 'log', stream: 'stdout', line: `SHA256_MATCH=${dist.sha256Match ? 'True' : 'False'}` });
+      if (dist.zip.exists) {
+        emit({ type: 'log', stream: 'stdout', line: `ZIP=${dist.zip.name} (${dist.zip.sizeBytes} bytes / ${dist.zip.sizeKb} KB)` });
+      }
+      emit({
+        type: 'meta',
+        targetVersion,
+        forceExe,
+        dist,
+        sha256Match: dist.sha256Match,
+        zipSizeBytes: dist.zip.sizeBytes,
+        zipSizeKb: dist.zip.sizeKb,
+      });
+      emit({ type: 'done', ok: true, exitCode: 0, durationMs: Date.now() - startedAt });
+      res.end();
+    } catch (err) {
+      emit({ type: 'done', ok: false, exitCode: -1, error: String(err?.message || err), durationMs: Date.now() - startedAt });
+      res.end();
+    } finally {
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release/git-plan') {
+    const body = await readJsonBody(req);
+    const plan = await computeReleaseGitPlan(body.targetVersion, body.commitMessage);
+    sendJson(res, plan.ok ? 200 : 400, plan);
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release/git-execute') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria.' });
+      return;
+    }
+    const plan = await computeReleaseGitPlan(body.targetVersion, body.commitMessage);
+    if (!plan.ok) {
+      sendJson(res, 400, plan);
+      return;
+    }
+    if (String(body.confirmTag || '').trim() !== plan.tag) {
+      sendJson(res, 400, { ok: false, error: `Digite exatamente "${plan.tag}" para confirmar Commit/Tag/Push.` });
+      return;
+    }
+    if (!plan.canExecute) {
+      sendJson(res, 400, { ok: false, error: 'Plano bloqueado (tag existente, nenhum arquivo elegivel ou arquivo protegido modificado).' });
+      return;
+    }
+
+    mutationInProgress = true;
+    const emit = startNdjson(res);
+    const startedAt = Date.now();
+    try {
+      emit({ type: 'log', stream: 'stdout', line: `==> git add -- ${plan.stagePaths.join(' ')}` });
+      const addRes = await runCommand('git', ['add', '--', ...plan.stagePaths], {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 30000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (addRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: addRes.exitCode, error: 'git add falhou.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      const stagedRes = await runCommand('git', ['diff', '--cached', '--name-only'], { cwd: DESKTOP_ROOT, timeoutMs: 15000 });
+      const stagedList = stagedRes.stdout ? stagedRes.stdout.split(/\r?\n/).filter(Boolean) : [];
+      const badStaged = stagedList.filter((f) => isForbiddenReleasePath(f) !== null);
+      if (badStaged.length > 0) {
+        await runCommand('git', ['reset'], { cwd: DESKTOP_ROOT });
+        emit({ type: 'log', stream: 'stderr', line: `ABORTADO: arquivos proibidos no stage: ${badStaged.join(', ')}` });
+        emit({ type: 'done', ok: false, exitCode: 1, error: 'Arquivos proibidos detectados no stage.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      const author = await resolveGitAuthor(DESKTOP_ROOT);
+      const commitArgs = author.fromConfig
+        ? ['commit', '-m', plan.commitMessage]
+        : ['-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`, 'commit', '-m', plan.commitMessage];
+
+      emit({ type: 'log', stream: 'stdout', line: `==> git commit -m "${plan.commitMessage}"` });
+      const commitRes = await runCommand('git', commitArgs, {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 30000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (commitRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: commitRes.exitCode, error: 'git commit falhou.', durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> git tag ${plan.tag}` });
+      const tagRes = await runCommand('git', ['tag', plan.tag], {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 15000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (tagRes.exitCode !== 0) {
+        emit({ type: 'done', ok: false, exitCode: tagRes.exitCode, error: `git tag ${plan.tag} falhou.`, durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> git push origin ${plan.branch}` });
+      const pushBranch = await runCommand('git', ['push', 'origin', plan.branch], {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (pushBranch.exitCode !== 0) {
+        await runCommand('git', ['tag', '-d', plan.tag], { cwd: DESKTOP_ROOT });
+        emit({ type: 'done', ok: false, exitCode: pushBranch.exitCode, error: `git push ${plan.branch} falhou (tag local removida).`, durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> git push origin ${plan.tag}` });
+      const pushTag = await runCommand('git', ['push', 'origin', plan.tag], {
+        cwd: DESKTOP_ROOT,
+        timeoutMs: 60000,
+        onLine: (stream, line) => emit({ type: 'log', stream, line }),
+      });
+      if (pushTag.exitCode !== 0) {
+        await runCommand('git', ['tag', '-d', plan.tag], { cwd: DESKTOP_ROOT });
+        emit({ type: 'done', ok: false, exitCode: pushTag.exitCode, error: `git push ${plan.tag} falhou (tag local removida).`, durationMs: Date.now() - startedAt });
+        res.end();
+        return;
+      }
+
+      emit({ type: 'log', stream: 'stdout', line: `==> Release ${plan.tag} enviada para origin!` });
+      emit({ type: 'done', ok: true, exitCode: 0, tag: plan.tag, durationMs: Date.now() - startedAt });
+      res.end();
+    } catch (err) {
+      emit({ type: 'done', ok: false, exitCode: -1, error: String(err?.message || err), durationMs: Date.now() - startedAt });
+      res.end();
+    } finally {
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: 'Endpoint API nao encontrado.' });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (req.headers.host !== EXPECTED_HOST_HEADER) {
+      sendText(res, 403, 'text/plain; charset=utf-8', 'Forbidden: invalid Host header.');
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', EXPECTED_ORIGIN);
+
+    if (urlObj.pathname.startsWith('/api/')) {
+      await handleApi(req, res, urlObj);
+      return;
+    }
+
+    // Strict static allowlist — NEVER serve data/, ledger.jsonl or anything outside these 3 files
+    if (req.method === 'GET' && (urlObj.pathname === '/' || urlObj.pathname === '/index.html')) {
+      const htmlTemplate = fs.readFileSync(path.join(ADMIN_DIR, 'index.html'), 'utf8');
+      const rendered = htmlTemplate.replaceAll('{{SESSION_TOKEN}}', SESSION_TOKEN);
+      sendText(res, 200, 'text/html; charset=utf-8', rendered, {
+        'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && urlObj.pathname === '/styles.css') {
+      const css = fs.readFileSync(path.join(ADMIN_DIR, 'styles.css'), 'utf8');
+      sendText(res, 200, 'text/css; charset=utf-8', css);
+      return;
+    }
+
+    if (req.method === 'GET' && urlObj.pathname === '/app.js') {
+      const js = fs.readFileSync(path.join(ADMIN_DIR, 'app.js'), 'utf8');
+      sendText(res, 200, 'application/javascript; charset=utf-8', js);
+      return;
+    }
+
+    sendText(res, 404, 'text/plain; charset=utf-8', 'Not Found');
+  } catch (err) {
+    const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+    if (!res.headersSent) {
+      sendJson(res, status, { ok: false, error: String(err?.message || 'Erro interno no servidor local.') });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+server.on('error', (err) => {
+  console.error(`[ERRO] Falha ao iniciar servidor em http://${HOST}:${PORT}: ${err.message}`);
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
+  const url = `http://${HOST}:${PORT}/`;
+  console.log('============================================================');
+  console.log('  SOULFORGE LOCAL ADMIN  |  VERSOES & LICENCAS (FLUXO B)');
+  console.log('============================================================');
+  console.log(`  URL local:     ${url}`);
+  console.log(`  Bind estrito:  ${HOST}:${PORT} (CSRF token ativo)`);
+  console.log(`  Emissor:       ${fs.existsSync(ISSUER_ROOT) ? ISSUER_ROOT : 'NAO ENCONTRADO'}`);
+  console.log(`  Chave privada: ${fs.existsSync(PRIVATE_KEY_PATH) ? 'OK (fora do navegador)' : 'NAO ENCONTRADA'}`);
+  console.log(`  Dados locais:  ${DATA_DIR} (gitignored)`);
+  console.log('');
+  console.log('  Pressione Ctrl+C ou feche esta janela para encerrar.');
+  console.log('============================================================');
+
+  if (OPEN_BROWSER) {
+    openInDefaultBrowser(url);
+  }
+});
+
+function shutdown() {
+  console.log('\nEncerrando Soulforge Local Admin...');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

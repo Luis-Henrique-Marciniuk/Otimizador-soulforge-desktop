@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.5
+// @version      1.5.6
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.5'; // app/optimizer release version
+  const VERSION = '1.5.6'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4795,11 +4795,28 @@
       await sleep(3000);
     }
   }
-  const atTownOrCamp = () => { try { return !!store().getState().atCamp || inTown(); } catch (_) { return false; } };
-  const townDue = () => atTownOrCamp() || Date.now() - lsGet('sfOtim.lastTrip', 0) >= CFG.townGapSec * 1000;  async function ensureCamp() {
+  const atTownOrCamp = () => {
+    try {
+      const st = store() && store().getState();
+      if (!st) return false;
+      const sv = st.save || {};
+      return !!st.atCamp || !!sv.atCamp || inTown();
+    } catch (_) { return false; }
+  };
+  const canUseBlacksmithNow = () => {
+    try {
+      const st = store() && store().getState();
+      if (!st) return false;
+      const sv = st.save || {};
+      return !!st.atCamp || !!sv.atCamp || inTown() || !!(st.dungeon && st.dungeon.kind === 'dummy') || !!(sv.dungeon && sv.dungeon.kind === 'dummy');
+    } catch (_) { return false; }
+  };
+  const townDue = () => canUseBlacksmithNow() || Date.now() - lsGet('sfOtim.lastTrip', 0) >= CFG.townGapSec * 1000;
+  async function ensureCamp() {
     const S = store();
-    if (S.getState().atCamp) return true;
-    if ((S.getState().save || {}).dungeon || cmdBlocked({ type: 'goGuild' })) return false; // the Camp or town would forfeit the dungeon (or the fight just started)
+    if (canUseBlacksmithNow()) return true;
+    const dg = (S.getState().save || {}).dungeon;
+    if ((dg && dg.kind !== 'dummy') || cmdBlocked({ type: 'goGuild' })) return false; // the Camp or town would forfeit the dungeon (or the fight just started)
     TOWN_WHY = NOW.text || 'errands';
     if (!inTown()) { await waitBossClear(); lsSet('sfOtim.lastTrip', Date.now()); }
     if (!useCamp()) return ensureTown();
@@ -4807,16 +4824,23 @@
     { const sv = S.getState().save; CAMP_STAGE = { map: sv.lastHuntMap, stage: sv.stage }; }
     // the game's own command (what its Camp button and G shortcut send); the button, then the shortcut, only as a backup
     let gr = null; try { gr = await gameSend({ type: 'goGuild' }); } catch (_) { /* backup below */ }
-    for (let t = 0; t < 30 && !S.getState().atCamp; t++) await sleep(100);
-    if (S.getState().atCamp) return true;
-    // the button and shortcut are only a backup for a command that got lost: never for one refused (a fight is on or
-    // starting: the Camp would end it), and never past the same check
-    if ((gr && gr.error && !gr.timeout) || cmdBlocked({ type: 'goGuild' })) return false;
-    const b = findBtn(RX_CAMP, ariaOf);
-    if (b) b.click();
-    else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', code: 'KeyG', bubbles: true })); // game shortcut
-    for (let t = 0; t < 30 && !S.getState().atCamp; t++) await sleep(100);
-    return !!S.getState().atCamp;
+    for (let t = 0; t < 30 && !canUseBlacksmithNow(); t++) await sleep(100);
+    if (canUseBlacksmithNow()) return true;
+    // try UI button / shortcut only if the command timed out (never if refused due to active fight/dungeon)
+    const hardBlocked = !!cmdBlocked({ type: 'goGuild' });
+    if (!hardBlocked && (!gr || !gr.error || gr.timeout)) {
+      const b = findBtn(RX_CAMP, ariaOf);
+      if (b) b.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', code: 'KeyG', bubbles: true })); // game shortcut
+      for (let t = 0; t < 30 && !canUseBlacksmithNow(); t++) await sleep(100);
+      if (canUseBlacksmithNow()) return true;
+    }
+    // VIP expired, Camp command refused, or Camp UI unavailable: fall back gracefully to Soulforge town
+    if (!hardBlocked) {
+      try { if (await ensureTown()) return true; } catch (_) { /* ignore */ }
+    }
+    CAMP_BY_US = false;
+    return canUseBlacksmithNow();
   }
 
   /** Without VIP there's no Camp: the party walks to town (Soulforge) like a player would, and the town's NPCs
@@ -4824,11 +4848,12 @@
   // the test switch lives in sessionStorage: it ends with the app, so a VIP account can't be left walking to town
   const useCamp = () => { try { localStorage.removeItem('sfOtim.forceTown'); } catch (_) { /* old switch */ }
     return !!(store().getState().save || {}).vip && sessionStorage.getItem('sfOtim.forceTown') !== '1'; };
-  const inTown = () => { const st = store().getState(); const m = GAME && GAME.MAPS[st.mapId]; return st.mapId === 'soulforge' || !!(m && m.town); };
+  const inTown = () => { const st = store().getState(); const m = GAME && GAME.MAPS[st.mapId]; return st.mapId === 'soulforge' || st.mapId === 'acampamento_guilda' || !!(m && m.town); };
   async function ensureTown() {
     const S = store();
-    if (inTown()) return true;
-    if ((S.getState().save || {}).dungeon) return false;
+    if (canUseBlacksmithNow()) return true;
+    const dg = (S.getState().save || {}).dungeon;
+    if (dg && dg.kind !== 'dummy') return false;
     TOWN_WHY = TOWN_WHY || NOW.text || 'errands';
     await waitBossClear(); lsSet('sfOtim.lastTrip', Date.now());
     const sv = S.getState().save;
@@ -5024,7 +5049,14 @@
       for (const a of list) {
         // batched, unless it's big: a plan worth CFG.townNowGain+ goes now
         if (kind !== 'elevate' && status !== setStatus && !townDue() && Math.exp(fp.gain || 0) - 1 < CFG.townNowGain) { done.later = (done.later || 0) + 1; continue; }
-        if (kind !== 'elevate' && !S.getState().atCamp && !inTown() && !(await ensureCamp())) { errs.push("couldn't open the Camp"); return { done, errs }; }
+        if (kind !== 'elevate' && !canUseBlacksmithNow() && !(await ensureCamp())) {
+          const curDg = (liveSave() || {}).dungeon;
+          const why = (curDg && curDg.kind !== 'dummy')
+            ? L('em masmorra/incursão (aguarde sair para usar o Ferreiro)', 'in a dungeon/incursion (wait to exit before using Blacksmith)')
+            : L("couldn't open Camp or Town (Soulforge)", "couldn't open Camp or Town (Soulforge)");
+          errs.push(why);
+          return { done, errs };
+        }
         const it = itemOf(a.uid);
         if (!it) { errs.push(`${a.name}: not equipped`); continue; }
         status(`${kind === 'ascend' ? 'Ascending' : kind === 'refine' ? 'Refining' : 'Elevating'} ${a.name}…`);
@@ -17255,18 +17287,29 @@
       gainTxt: qGainTxt,
       execute: async () => {
         const out = [];
-        if (sp.tr && typeof runTransfer === 'function') {
-          const trRes = await runTransfer(setStatus);
-          if (trRes && trRes.done && trRes.done.length) out.push(`${L('Transferir', 'Transfer')}: ${trRes.done.join(' · ')}`);
+        try {
+          if (sp.tr && !canUseBlacksmithNow()) {
+            await ensureCamp();
+          }
+          if (sp.tr && typeof runTransfer === 'function') {
+            const trRes = await runTransfer(setStatus);
+            if (trRes && trRes.done && trRes.done.length) out.push(`${L('Transferir', 'Transfer')}: ${trRes.done.join(' · ')}`);
+            if (trRes && trRes.errs && trRes.errs.length) out.push(`${L('Transferir', 'Transfer')} (${L('erro', 'err')}): ${trRes.errs.join(' · ')}`);
+          }
+          if (sp.fp && (sp.fp.swaps.length || sp.fp.acts.length)) {
+            const r = await runForge(sp.fp, setStatus);
+            out.push(`${L('Forja', 'Forge')}: ${forgeDone(r.done)}${r.errs && r.errs.length ? ` · ${r.errs.join(' · ')}` : ''}`);
+          }
+          if (sp.rf) {
+            out.push(reforgeMsg(await runReforge(setStatus, fc, sp.reforgePriority)));
+          }
+          return out.join(' · ') || L('Ferreiro concluído.', 'Blacksmith finished.');
+        } finally {
+          if (CAMP_BY_US) {
+            try { await leaveCamp(); } catch (_) { /* townWatch restores hunt */ }
+            CAMP_BY_US = false;
+          }
         }
-        if (sp.fp && (sp.fp.swaps.length || sp.fp.acts.length)) {
-          const r = await runForge(sp.fp, setStatus);
-          out.push(`${L('Forja', 'Forge')}: ${forgeDone(r.done)}`);
-        }
-        if (sp.rf) {
-          out.push(reforgeMsg(await runReforge(setStatus, fc, sp.reforgePriority)));
-        }
-        return out.join(' · ') || L('Ferreiro concluído.', 'Blacksmith finished.');
       },
     };
   }

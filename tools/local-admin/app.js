@@ -1,0 +1,863 @@
+(() => {
+  'use strict';
+
+  const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+  const tokenMeta = document.querySelector('meta[name="panel-session-token"]');
+  const SESSION_TOKEN = tokenMeta ? tokenMeta.getAttribute('content') || '' : '';
+
+  const state = {
+    currentVersion: '',
+    licenses: [],
+    licenseFilter: 'all',
+    licensesLoaded: false,
+    pendingConfirmAction: null,
+    expectedConfirmText: '',
+    lastGitPlan: null,
+    busy: false,
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function makePill(text, variant) {
+    const span = document.createElement('span');
+    span.className = variant ? `pill pill-${variant}` : 'pill';
+    span.textContent = text;
+    return span;
+  }
+
+  function bumpSemVer(ver, part) {
+    if (!SEMVER_RE.test(ver)) return '';
+    const [maj, min, pat] = ver.split('.').map((n) => Number.parseInt(n, 10));
+    if (part === 'minor') return `${maj}.${min + 1}.0`;
+    return `${maj}.${min}.${pat + 1}`;
+  }
+
+  function formatDatePtBr(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleDateString('pt-BR', { timeZone: 'UTC' });
+  }
+
+  async function copyText(text, btnEl, defaultLabel) {
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {}
+    if (!ok) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand('copy'); } catch {}
+      document.body.removeChild(ta);
+    }
+    if (btnEl) {
+      btnEl.textContent = ok ? 'Copiado!' : 'Falhou';
+      setTimeout(() => { btnEl.textContent = defaultLabel; }, 1600);
+    }
+  }
+
+  async function apiRequest(url, options = {}) {
+    const headers = {
+      'X-Session-Token': SESSION_TOKEN,
+      ...(options.headers || {}),
+    };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(url, {
+      ...options,
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      cache: 'no-store',
+    });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = { ok: false, error: `Resposta inválida (HTTP ${resp.status}).` };
+    }
+    return { httpStatus: resp.status, data };
+  }
+
+  async function streamNdjson(url, body, { onLog, onMeta, onDone }) {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'X-Session-Token': SESSION_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body || {}),
+      cache: 'no-store',
+    });
+
+    const ct = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ct.includes('ndjson')) {
+      let errData = null;
+      try { errData = await resp.json(); } catch {}
+      const msg = errData && errData.error ? errData.error : `Erro HTTP ${resp.status}`;
+      if (onLog) onLog('stderr', msg);
+      if (onDone) onDone({ ok: false, exitCode: -1, error: msg });
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        let evt;
+        try { evt = JSON.parse(line); } catch { continue; }
+        if (evt.type === 'log' && onLog) onLog(evt.stream, evt.line);
+        else if (evt.type === 'meta' && onMeta) onMeta(evt);
+        else if (evt.type === 'done' && onDone) onDone(evt);
+      }
+    }
+    if (buffer.trim()) {
+      try {
+        const evt = JSON.parse(buffer.trim());
+        if (evt.type === 'done' && onDone) onDone(evt);
+      } catch {}
+    }
+  }
+
+  function appendLog(preEl, line, stream) {
+    const prefix = stream === 'stderr' ? '[ERR] ' : '';
+    preEl.textContent += `${preEl.textContent ? '\n' : ''}${prefix}${line}`;
+    preEl.scrollTop = preEl.scrollHeight;
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll('.tab').forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.panel').forEach((panel) => {
+      panel.classList.toggle('is-active', panel.id === `tab-${tabName}`);
+    });
+    if (tabName === 'licenses' && !state.licensesLoaded) {
+      loadLicenses();
+    } else if (tabName === 'release') {
+      loadStatus();
+    }
+  }
+
+  function openConfirmModal({ title, description, rows, commands, confirmLabel, danger, requireExactText, requireLabel, onConfirm }) {
+    el('confirm-title').textContent = title;
+    el('confirm-desc').textContent = description || '';
+
+    const summary = el('confirm-summary');
+    clearChildren(summary);
+    for (const [k, v] of rows || []) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      summary.appendChild(dt);
+      summary.appendChild(dd);
+    }
+
+    const cmdsWrap = el('confirm-commands-wrap');
+    if (Array.isArray(commands) && commands.length > 0) {
+      cmdsWrap.classList.remove('is-hidden');
+      el('confirm-commands').textContent = commands.join('\n');
+    } else {
+      cmdsWrap.classList.add('is-hidden');
+      el('confirm-commands').textContent = '';
+    }
+
+    const typeWrap = el('confirm-type-wrap');
+    const typeInput = el('confirm-type-input');
+    const okBtn = el('confirm-ok');
+    state.expectedConfirmText = requireExactText || '';
+    typeInput.value = '';
+    if (state.expectedConfirmText) {
+      typeWrap.classList.remove('is-hidden');
+      el('confirm-type-label').textContent = requireLabel || `Digite exatamente "${state.expectedConfirmText}" para confirmar:`;
+      okBtn.disabled = true;
+    } else {
+      typeWrap.classList.add('is-hidden');
+      okBtn.disabled = false;
+    }
+
+    okBtn.textContent = confirmLabel || 'Confirmar';
+    okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+    state.pendingConfirmAction = onConfirm;
+    el('confirm-modal').classList.remove('is-hidden');
+  }
+
+  function closeConfirmModal() {
+    el('confirm-modal').classList.add('is-hidden');
+    state.pendingConfirmAction = null;
+    state.expectedConfirmText = '';
+    el('confirm-ok').disabled = false;
+  }
+
+  function renderDistHashes(dist) {
+    const container = el('rel-dist-hashes');
+    clearChildren(container);
+    const items = [
+      { label: 'OtimizadorSoulForge.exe', sha: dist?.exe?.sha256 || '(ausente)', extra: dist?.exe?.exists ? `${dist.exe.sizeBytes} bytes` : '' },
+      { label: 'dist/optimizer.user.js', sha: dist?.script?.sha256 || '(ausente)', extra: dist?.script?.exists ? `${dist.script.sizeBytes} bytes` : '' },
+      { label: dist?.zip?.name || 'pacote .zip', sha: dist?.zip?.sha256 || '(ausente)', extra: dist?.zip?.exists ? `${dist.zip.sizeKb} KB (${dist.zip.sizeBytes} bytes)` : '' },
+    ];
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'hash-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'hash-label';
+      lbl.textContent = item.extra ? `${item.label} · ${item.extra}` : item.label;
+      const val = document.createElement('span');
+      val.textContent = item.sha;
+      row.appendChild(lbl);
+      row.appendChild(val);
+      container.appendChild(row);
+    }
+  }
+
+  async function loadStatus() {
+    const { httpStatus, data } = await apiRequest('/api/status');
+    if (httpStatus !== 200 || !data.ok) {
+      el('pill-key').textContent = 'Erro ao ler status';
+      el('pill-key').className = 'pill pill-err';
+      return;
+    }
+
+    state.currentVersion = data.version || '';
+    el('pill-bind').textContent = `${data.host}:${data.port}`;
+    el('pill-version').textContent = `v${data.version || '?'}`;
+    el('pill-version').className = data.versionDrift ? 'pill pill-warn' : 'pill pill-gold';
+
+    if (data.issuer && data.issuer.privateKeyConfigured) {
+      el('pill-key').textContent = 'Chave privada: OK (local)';
+      el('pill-key').className = 'pill pill-ok';
+    } else {
+      el('pill-key').textContent = 'Chave privada: AUSENTE';
+      el('pill-key').className = 'pill pill-err';
+    }
+
+    const pending = data.issuer ? Number(data.issuer.pendingPublishCount || 0) : 0;
+    el('btn-publish-dist').textContent = pending > 0 ? `Publicar dist-public (${pending})` : 'Publicar dist-public';
+
+    // Tab 2 metrics
+    el('rel-version').textContent = data.version || '-';
+    el('rel-version-sub').textContent = data.versionDrift
+      ? `Divergência: opt=${data.optimizerVersion || '?'} gen=${data.generatedVersion || '?'}`
+      : 'VERSION / optimizer / GeneratedVersion OK';
+    el('rel-branch').textContent = data.branch || '-';
+    el('rel-last-tag').textContent = data.lastTag ? `Última tag: ${data.lastTag}` : 'Sem tag v*';
+
+    const shaOk = Boolean(data.dist && data.dist.sha256Match);
+    el('rel-sha-match').textContent = shaOk ? 'MATCH' : 'DIVERGENTE';
+    el('rel-sha-match').className = `kpi-value ${shaOk ? 'kpi-ok' : 'kpi-err'}`;
+    el('rel-zip-size').textContent = data.dist && data.dist.zip && data.dist.zip.exists
+      ? `zip: ${data.dist.zip.sizeKb} KB (${data.dist.zip.sizeBytes} B)`
+      : 'zip: ausente';
+
+    const lines = Array.isArray(data.gitStatusLines) ? data.gitStatusLines : [];
+    el('rel-git-count').textContent = String(lines.length);
+    el('rel-git-status').textContent = lines.length > 0 ? lines.join('\n') : '(working tree limpo)';
+    renderDistHashes(data.dist);
+
+    if (!el('rel-target-version').value.trim() && SEMVER_RE.test(state.currentVersion)) {
+      el('rel-target-version').value = bumpSemVer(state.currentVersion, 'patch');
+    }
+  }
+
+  async function loadLicenses() {
+    const tbody = el('licenses-tbody');
+    clearChildren(tbody);
+    const trLoad = document.createElement('tr');
+    const tdLoad = document.createElement('td');
+    tdLoad.colSpan = 8;
+    tdLoad.className = 'empty-cell';
+    tdLoad.textContent = 'Carregando licenças...';
+    trLoad.appendChild(tdLoad);
+    tbody.appendChild(trLoad);
+
+    const { httpStatus, data } = await apiRequest('/api/licenses');
+    if (httpStatus !== 200 || !data.ok) {
+      clearChildren(tbody);
+      const trErr = document.createElement('tr');
+      const tdErr = document.createElement('td');
+      tdErr.colSpan = 8;
+      tdErr.className = 'empty-cell';
+      tdErr.textContent = data.error || 'Falha ao carregar licenças.';
+      trErr.appendChild(tdErr);
+      tbody.appendChild(trErr);
+      return;
+    }
+
+    state.licensesLoaded = true;
+    state.licenses = Array.isArray(data.licenses) ? data.licenses : [];
+    el('kpi-active').textContent = String(data.totalActive ?? 0);
+    el('kpi-expiring').textContent = String(data.totalExpiring ?? 0);
+    el('kpi-expired').textContent = String(data.totalExpired ?? 0);
+    el('kpi-revoked').textContent = String(data.totalRevoked ?? 0);
+
+    const pending = Number(data.pendingPublishCount || 0);
+    el('btn-publish-dist').textContent = pending > 0 ? `Publicar dist-public (${pending})` : 'Publicar dist-public';
+    el('licenses-footnote').textContent = `Atualizado em ${data.generatedAt || '-'} · Pendentes para publicação: ${pending}.`;
+    renderLicensesTable();
+  }
+
+  function renderLicensesTable() {
+    const tbody = el('licenses-tbody');
+    clearChildren(tbody);
+    const query = el('licenses-search').value.trim().toLowerCase();
+
+    const rows = state.licenses.filter((r) => {
+      if (state.licenseFilter === 'active' && r.status !== 'active') return false;
+      if (state.licenseFilter === 'expiring' && !(r.status === 'active' && r.daysLeft !== null && r.daysLeft <= 7)) return false;
+      if (state.licenseFilter === 'expired' && r.status !== 'expired') return false;
+      if (state.licenseFilter === 'revoked' && r.status !== 'revoked') return false;
+      if (query) {
+        const hay = `${r.customerRef} ${r.note || ''} ${r.plan} ${r.licenseId} ${r.hashPrefix} ${r.reason}`.toLowerCase();
+        return hay.includes(query);
+      }
+      return true;
+    });
+
+    if (rows.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 8;
+      td.className = 'empty-cell';
+      td.textContent = 'Nenhuma licença encontrada.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+
+      const tdStatus = document.createElement('td');
+      if (r.status === 'revoked') tdStatus.appendChild(makePill('Revogada', 'err'));
+      else if (r.status === 'expired') tdStatus.appendChild(makePill('Expirada', 'warn'));
+      else if (r.daysLeft !== null && r.daysLeft <= 7) tdStatus.appendChild(makePill('Vencendo ≤7d', 'warn'));
+      else tdStatus.appendChild(makePill('Ativa', 'ok'));
+      tr.appendChild(tdStatus);
+
+      const tdUser = document.createElement('td');
+      const userStrong = document.createElement('strong');
+      userStrong.textContent = r.customerRef || '-';
+      tdUser.appendChild(userStrong);
+      if (r.note) {
+        const noteSpan = document.createElement('span');
+        noteSpan.className = 'cell-note';
+        noteSpan.textContent = r.note;
+        tdUser.appendChild(noteSpan);
+      }
+      tr.appendChild(tdUser);
+
+      const tdPlan = document.createElement('td');
+      tdPlan.textContent = r.plan || '-';
+      tr.appendChild(tdPlan);
+
+      const tdId = document.createElement('td');
+      tdId.className = 'mono';
+      tdId.textContent = r.licenseId || r.hashPrefix || '-';
+      tr.appendChild(tdId);
+
+      const tdExp = document.createElement('td');
+      tdExp.className = 'mono';
+      tdExp.textContent = r.status === 'revoked'
+        ? `${formatDatePtBr(r.revokedAt)} (${r.reason || 'revogada'})`
+        : formatDatePtBr(r.expiresAt);
+      tr.appendChild(tdExp);
+
+      const tdDays = document.createElement('td');
+      tdDays.textContent = r.status === 'revoked' || r.daysLeft === null ? '-' : String(r.daysLeft);
+      tr.appendChild(tdDays);
+
+      const tdPub = document.createElement('td');
+      if (r.publishedInLocalClone === true) tdPub.appendChild(makePill('Sync', 'ok'));
+      else if (r.publishedInLocalClone === false) tdPub.appendChild(makePill('Pendente', 'warn'));
+      else tdPub.appendChild(makePill(r.inDistPublic ? 'Local' : '-', ''));
+      tr.appendChild(tdPub);
+
+      const tdAct = document.createElement('td');
+      if (r.status !== 'revoked' && r.licenseKeyHash && r.licenseKeyHash.length === 64) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'btn btn-danger-outline btn-sm';
+        revBtn.textContent = 'Revogar';
+        revBtn.addEventListener('click', () => promptRevoke(r));
+        tdAct.appendChild(revBtn);
+      } else {
+        tdAct.textContent = '-';
+      }
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }
+  }
+
+  function promptRevoke(row) {
+    openConfirmModal({
+      title: 'Confirmar revogação local',
+      description: 'A licença será adicionada ao revoked.json em dist-public e removida do staging local. Depois clique em "Publicar dist-public" para enviar ao GitHub.',
+      rows: [
+        ['Usuário (local)', row.customerRef || '-'],
+        ['LicenseId', row.licenseId || '-'],
+        ['Plano', row.plan || '-'],
+        ['Hash (prefixo)', row.hashPrefix || '-'],
+        ['Motivo', 'revoked-by-owner'],
+      ],
+      confirmLabel: 'Revogar licença',
+      danger: true,
+      onConfirm: async () => {
+        const logBox = el('licenses-log-box');
+        const logEl = el('licenses-log');
+        const badges = el('licenses-log-badges');
+        logBox.classList.remove('is-hidden');
+        clearChildren(badges);
+        badges.appendChild(makePill('Revogando...', 'gold'));
+        logEl.textContent = '';
+
+        const { data } = await apiRequest('/api/licenses/revoke', {
+          method: 'POST',
+          body: {
+            confirm: true,
+            licenseKeyHash: row.licenseKeyHash,
+            licenseId: row.licenseId || '',
+            customerRef: row.customerRef || '',
+            reason: 'revoked-by-owner',
+          },
+        });
+        clearChildren(badges);
+        badges.appendChild(makePill(`exit ${data.exitCode ?? '?'}`, data.ok ? 'ok' : 'err'));
+        logEl.textContent = [data.stdout, data.stderr, data.error].filter(Boolean).join('\n') || '(sem saída)';
+        await loadLicenses();
+      },
+    });
+  }
+
+  async function promptPublishDistPublic() {
+    const { httpStatus, data } = await apiRequest('/api/licenses/publish-preview');
+    if (httpStatus !== 200 || !data.ok) {
+      el('licenses-log-box').classList.remove('is-hidden');
+      el('licenses-log').textContent = data.error || 'Falha ao gerar prévia de publicação.';
+      return;
+    }
+
+    openConfirmModal({
+      title: 'Publicar dist-public em soulforge-licenses-public',
+      description: 'Revise os comandos git exatos abaixo antes de executar o push para o repositório público.',
+      rows: [
+        ['Destino', `${data.repoUrl} (${data.branch})`],
+        ['Arquivos em dist-public', String((data.distFiles || []).length)],
+        ['Adicionados', data.changes.added.length ? data.changes.added.join(', ') : '(nenhum)'],
+        ['Modificados', data.changes.modified.length ? data.changes.modified.join(', ') : '(nenhum)'],
+        ['Removidos', data.changes.removed.length ? data.changes.removed.join(', ') : '(nenhum)'],
+      ],
+      commands: data.commands,
+      confirmLabel: 'Confirmar e publicar dist-public',
+      danger: false,
+      onConfirm: async () => {
+        const logBox = el('licenses-log-box');
+        const logEl = el('licenses-log');
+        const badges = el('licenses-log-badges');
+        logBox.classList.remove('is-hidden');
+        clearChildren(badges);
+        badges.appendChild(makePill('Publicando...', 'gold'));
+        logEl.textContent = '';
+
+        await streamNdjson(
+          '/api/licenses/publish',
+          { confirm: true },
+          {
+            onLog: (stream, line) => appendLog(logEl, line, stream),
+            onDone: (evt) => {
+              clearChildren(badges);
+              badges.appendChild(makePill(evt.ok ? 'Publicado' : 'Falhou', evt.ok ? 'ok' : 'err'));
+              if (evt.pushStatus) badges.appendChild(makePill(evt.pushStatus, evt.pushStatus === 'published' ? 'ok' : 'warn'));
+              if (evt.durationMs !== undefined) badges.appendChild(makePill(`${evt.durationMs} ms`, 'gold'));
+              if (evt.error) appendLog(logEl, evt.error, 'stderr');
+            },
+          }
+        );
+        await loadLicenses();
+      },
+    });
+  }
+
+  function wireIssueForm() {
+    el('preset-trial').addEventListener('click', () => {
+      el('issue-plan').value = 'trial';
+      el('issue-days').value = '3';
+    });
+    el('preset-monthly').addEventListener('click', () => {
+      el('issue-plan').value = 'monthly';
+      el('issue-days').value = '30';
+    });
+    el('preset-owner').addEventListener('click', () => {
+      el('issue-plan').value = 'owner';
+      el('issue-days').value = '365';
+    });
+
+    el('btn-issue-clear').addEventListener('click', () => {
+      el('form-issue').reset();
+      el('issue-plan').value = 'monthly';
+      el('generated-key-box').classList.add('is-hidden');
+    });
+
+    el('btn-copy-key').addEventListener('click', () => {
+      const k = el('generated-key-value').textContent.trim();
+      if (k) copyText(k, el('btn-copy-key'), 'Copiar');
+    });
+
+    el('form-issue').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const customerRef = el('issue-ref').value.trim();
+      const plan = el('issue-plan').value;
+      const daysRaw = el('issue-days').value.trim();
+      const note = el('issue-note').value.trim();
+
+      if (!customerRef) {
+        el('issue-ref').focus();
+        return;
+      }
+      const days = daysRaw ? Number.parseInt(daysRaw, 10) : 0;
+      if (daysRaw && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+        el('issue-days').focus();
+        return;
+      }
+
+      const defaultDays = plan === 'trial' ? 3 : plan === 'monthly' ? 30 : 365;
+      openConfirmModal({
+        title: 'Confirmar emissão local de licença',
+        description: 'A chave será assinada localmente com RSA-2048 (RS256) e salva em dist-public. Nenhum push será feito automaticamente.',
+        rows: [
+          ['Usuário (local)', customerRef],
+          ['Plano', plan],
+          ['Validade', `${days > 0 ? days : defaultDays} dia(s)`],
+          ['Observação (local)', note || '(nenhuma)'],
+        ],
+        confirmLabel: 'Emitir agora',
+        danger: false,
+        onConfirm: async () => {
+          const btn = el('btn-issue-submit');
+          btn.disabled = true;
+          btn.textContent = 'Emitindo...';
+          try {
+            const payload = { confirm: true, customerRef, plan, note };
+            if (days > 0) payload.days = days;
+            const { data } = await apiRequest('/api/licenses/issue', { method: 'POST', body: payload });
+
+            const logBox = el('licenses-log-box');
+            const logEl = el('licenses-log');
+            const badges = el('licenses-log-badges');
+            logBox.classList.remove('is-hidden');
+            clearChildren(badges);
+            badges.appendChild(makePill(`exit ${data.exitCode ?? '?'}`, data.ok ? 'ok' : 'err'));
+            if (data.durationMs !== undefined) badges.appendChild(makePill(`${data.durationMs} ms`, 'gold'));
+            logEl.textContent = [data.stdout, data.stderr, data.error].filter(Boolean).join('\n') || '(sem saída)';
+
+            if (data.ok && data.licenseKey) {
+              el('generated-key-box').classList.remove('is-hidden');
+              el('generated-key-value').textContent = data.licenseKey;
+              el('generated-key-meta').textContent = `${data.licenseId || ''} · expira em ${formatDatePtBr(data.expiresAt)}`;
+              await loadLicenses();
+            }
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'Emitir licença';
+          }
+        },
+      });
+    });
+  }
+
+  function wireReleaseTab() {
+    el('btn-refresh-status').addEventListener('click', loadStatus);
+    el('btn-bump-patch').addEventListener('click', () => {
+      const next = bumpSemVer(state.currentVersion, 'patch');
+      if (next) el('rel-target-version').value = next;
+    });
+    el('btn-bump-minor').addEventListener('click', () => {
+      const next = bumpSemVer(state.currentVersion, 'minor');
+      if (next) el('rel-target-version').value = next;
+    });
+
+    el('btn-rel-log-clear').addEventListener('click', () => {
+      el('rel-log').textContent = '';
+      el('rel-log-box').classList.add('is-hidden');
+    });
+
+    el('btn-rel-validate').addEventListener('click', async () => {
+      const logBox = el('rel-log-box');
+      const logEl = el('rel-log');
+      const badges = el('rel-log-badges');
+      logBox.classList.remove('is-hidden');
+      clearChildren(badges);
+      badges.appendChild(makePill('Validando...', 'gold'));
+      logEl.textContent = '';
+
+      el('btn-rel-validate').disabled = true;
+      try {
+        await streamNdjson('/api/release/validate', {}, {
+          onLog: (s, l) => appendLog(logEl, l, s),
+          onDone: (evt) => {
+            clearChildren(badges);
+            badges.appendChild(makePill(evt.ok ? 'Validação OK' : 'Falhou', evt.ok ? 'ok' : 'err'));
+            if (evt.durationMs !== undefined) badges.appendChild(makePill(`${evt.durationMs} ms`, 'gold'));
+          },
+        });
+      } finally {
+        el('btn-rel-validate').disabled = false;
+      }
+    });
+
+    el('btn-rel-build').addEventListener('click', () => {
+      const targetVersion = el('rel-target-version').value.trim().replace(/^v/i, '');
+      const forceExe = el('rel-force-exe').checked;
+      if (!SEMVER_RE.test(targetVersion)) {
+        el('rel-target-version').focus();
+        return;
+      }
+
+      openConfirmModal({
+        title: `Atualizar VERSION e rodar build.ps1 (${targetVersion})`,
+        description: 'Atualiza VERSION e @version/const VERSION em optimizer.user.js, valida sintaxe e executa build.ps1 localmente (sem commit/push/tag).',
+        rows: [
+          ['Versão atual', state.currentVersion || '-'],
+          ['Nova versão', targetVersion],
+          ['Flag -ForceExe', forceExe ? 'SIM (recompilar .exe)' : 'NÃO (preservar .exe / SmartScreen)'],
+        ],
+        confirmLabel: 'Atualizar e compilar',
+        danger: false,
+        onConfirm: async () => {
+          const logBox = el('rel-log-box');
+          const logEl = el('rel-log');
+          const badges = el('rel-log-badges');
+          logBox.classList.remove('is-hidden');
+          clearChildren(badges);
+          badges.appendChild(makePill('Executando build.ps1...', 'gold'));
+          logEl.textContent = '';
+
+          el('btn-rel-build').disabled = true;
+          let metaInfo = null;
+          try {
+            await streamNdjson(
+              '/api/release/build',
+              { confirm: true, targetVersion, forceExe },
+              {
+                onLog: (s, l) => appendLog(logEl, l, s),
+                onMeta: (m) => { metaInfo = m; },
+                onDone: (evt) => {
+                  clearChildren(badges);
+                  badges.appendChild(makePill(evt.ok ? 'Build OK' : 'Build falhou', evt.ok ? 'ok' : 'err'));
+                  if (metaInfo) {
+                    badges.appendChild(makePill(
+                      `SHA256_MATCH=${metaInfo.sha256Match ? 'True' : 'False'}`,
+                      metaInfo.sha256Match ? 'ok' : 'err'
+                    ));
+                    if (metaInfo.zipSizeKb > 0) {
+                      badges.appendChild(makePill(`.zip: ${metaInfo.zipSizeKb} KB`, 'gold'));
+                    }
+                  }
+                  if (evt.durationMs !== undefined) badges.appendChild(makePill(`${evt.durationMs} ms`, 'gold'));
+                  if (evt.error) appendLog(logEl, evt.error, 'stderr');
+                },
+              }
+            );
+            await loadStatus();
+          } finally {
+            el('btn-rel-build').disabled = false;
+          }
+        },
+      });
+    });
+
+    el('btn-rel-git-plan').addEventListener('click', async () => {
+      const targetVersion = el('rel-target-version').value.trim().replace(/^v/i, '');
+      const commitMessage = el('rel-commit-msg').value.trim();
+      const { httpStatus, data } = await apiRequest('/api/release/git-plan', {
+        method: 'POST',
+        body: { targetVersion, commitMessage },
+      });
+
+      const box = el('rel-git-plan-box');
+      const badges = el('rel-git-plan-badges');
+      const note = el('rel-git-plan-note');
+      box.classList.remove('is-hidden');
+      clearChildren(badges);
+      clearChildren(note);
+
+      if (httpStatus !== 200 || !data.ok) {
+        badges.appendChild(makePill('Plano inválido', 'err'));
+        el('rel-git-cmds').textContent = data.error || 'Erro ao gerar comandos.';
+        el('btn-exec-git-plan').disabled = true;
+        return;
+      }
+
+      state.lastGitPlan = data;
+      badges.appendChild(makePill(`branch: ${data.branch}`, 'gold'));
+      badges.appendChild(makePill(`tag: ${data.tag}`, data.tagExists ? 'err' : 'ok'));
+      badges.appendChild(makePill(`${data.stagePaths.length} arquivo(s)`, data.stagePaths.length > 0 ? 'ok' : 'warn'));
+      el('rel-git-cmds').textContent = data.commands.join('\n');
+      el('btn-exec-git-plan').disabled = !data.canExecute;
+
+      if (data.tagExists) {
+        const w = document.createElement('div');
+        w.className = 'warning-inline';
+        w.textContent = `A tag ${data.tag} já existe localmente. Escolha outra versão SemVer.`;
+        note.appendChild(w);
+      } else if (data.protectedModified && data.protectedModified.length > 0) {
+        const w = document.createElement('div');
+        w.className = 'warning-inline';
+        w.textContent = `Arquivos protegidos modificados: ${data.protectedModified.map((p) => p.path).join(', ')}. Reverter antes de executar.`;
+        note.appendChild(w);
+      } else if (data.blockedPaths && data.blockedPaths.length > 0) {
+        const w = document.createElement('div');
+        w.className = 'ok-inline';
+        w.textContent = `Ignorados com segurança no stage: ${data.blockedPaths.map((p) => p.path).join(', ')}.`;
+        note.appendChild(w);
+      }
+    });
+
+    el('btn-copy-git-cmds').addEventListener('click', () => {
+      const text = el('rel-git-cmds').textContent.trim();
+      if (text) copyText(text, el('btn-copy-git-cmds'), 'Copiar comandos');
+    });
+
+    el('btn-exec-git-plan').addEventListener('click', () => {
+      const plan = state.lastGitPlan;
+      if (!plan || !plan.canExecute) return;
+
+      openConfirmModal({
+        title: `Confirmar Commit, Tag e Push (${plan.tag})`,
+        description: 'Esta ação executará commit, criará a tag e fará push para origin. Revise os comandos exatos abaixo.',
+        rows: [
+          ['Branch', plan.branch],
+          ['Tag', plan.tag],
+          ['Commit', plan.commitMessage],
+          ['Arquivos no stage', plan.stagePaths.join(', ')],
+        ],
+        commands: plan.commands,
+        requireExactText: plan.tag,
+        requireLabel: `Para confirmar o push da release, digite exatamente "${plan.tag}":`,
+        confirmLabel: `Executar ${plan.tag}`,
+        danger: true,
+        onConfirm: async () => {
+          const logBox = el('rel-log-box');
+          const logEl = el('rel-log');
+          const badges = el('rel-log-badges');
+          logBox.classList.remove('is-hidden');
+          clearChildren(badges);
+          badges.appendChild(makePill(`Enviando ${plan.tag}...`, 'gold'));
+          logEl.textContent = '';
+
+          await streamNdjson(
+            '/api/release/git-execute',
+            {
+              confirm: true,
+              targetVersion: plan.targetVersion,
+              commitMessage: plan.commitMessage,
+              confirmTag: plan.tag,
+            },
+            {
+              onLog: (s, l) => appendLog(logEl, l, s),
+              onDone: (evt) => {
+                clearChildren(badges);
+                badges.appendChild(makePill(evt.ok ? `Release ${plan.tag} enviada` : 'Falhou', evt.ok ? 'ok' : 'err'));
+                if (evt.durationMs !== undefined) badges.appendChild(makePill(`${evt.durationMs} ms`, 'gold'));
+                if (evt.error) appendLog(logEl, evt.error, 'stderr');
+              },
+            }
+          );
+          await loadStatus();
+        },
+      });
+    });
+  }
+
+  async function runCryptoSuite() {
+    const modal = el('crypto-modal');
+    const out = el('crypto-stdout');
+    const badges = el('crypto-badges');
+    clearChildren(badges);
+    badges.appendChild(makePill('Executando...', 'gold'));
+    out.textContent = '';
+    modal.classList.remove('is-hidden');
+
+    await streamNdjson('/api/licenses/test-crypto', {}, {
+      onLog: (s, l) => appendLog(out, l, s),
+      onDone: (evt) => {
+        clearChildren(badges);
+        badges.appendChild(makePill(evt.ok ? 'PASS' : 'FAIL', evt.ok ? 'ok' : 'err'));
+        if (evt.durationMs !== undefined) badges.appendChild(makePill(`${evt.durationMs} ms`, 'gold'));
+      },
+    });
+  }
+
+  function wireGlobal() {
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    el('btn-refresh-licenses').addEventListener('click', loadLicenses);
+    el('btn-publish-dist').addEventListener('click', promptPublishDistPublic);
+    el('btn-licenses-log-clear').addEventListener('click', () => {
+      el('licenses-log').textContent = '';
+      el('licenses-log-box').classList.add('is-hidden');
+    });
+
+    el('licenses-search').addEventListener('input', renderLicensesTable);
+    document.querySelectorAll('[data-filter]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        state.licenseFilter = chip.dataset.filter;
+        document.querySelectorAll('[data-filter]').forEach((c) => c.classList.toggle('is-selected', c === chip));
+        renderLicensesTable();
+      });
+    });
+
+    el('confirm-type-input').addEventListener('input', () => {
+      if (state.expectedConfirmText) {
+        el('confirm-ok').disabled = el('confirm-type-input').value.trim() !== state.expectedConfirmText;
+      }
+    });
+    el('confirm-close').addEventListener('click', closeConfirmModal);
+    el('confirm-cancel').addEventListener('click', closeConfirmModal);
+    el('confirm-ok').addEventListener('click', () => {
+      if (el('confirm-ok').disabled) return;
+      const fn = state.pendingConfirmAction;
+      closeConfirmModal();
+      if (typeof fn === 'function') fn();
+    });
+
+    el('btn-run-crypto').addEventListener('click', runCryptoSuite);
+    el('crypto-close').addEventListener('click', () => el('crypto-modal').classList.add('is-hidden'));
+    el('crypto-ok').addEventListener('click', () => el('crypto-modal').classList.add('is-hidden'));
+  }
+
+  wireGlobal();
+  wireIssueForm();
+  wireReleaseTab();
+  loadStatus();
+  loadLicenses();
+})();

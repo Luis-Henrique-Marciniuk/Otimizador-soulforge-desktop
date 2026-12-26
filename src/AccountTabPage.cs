@@ -24,11 +24,20 @@ namespace SoulForgeDesktop
         private readonly bool _isPrimary;
         private readonly WebView2 _webView;
         private readonly JavaScriptSerializer _json;
+        private readonly Panel _licenseOverlay;
+        private readonly Label _licTitleLabel;
+        private readonly Label _licReasonLabel;
+        private readonly Label _licPromptLabel;
+        private readonly TextBox _licKeyBox;
+        private readonly Button _licActivateBtn;
 
         private Mutex _secondaryMutex;
         private bool _ownsSecondaryMutex;
         private string _registeredScriptId;
         private string _lastLoadedScriptSha;
+        private string _lastAppDir;
+        private LicenseCheckResult _licenseResult;
+        private bool _licenseChecking;
         private string _lang;
         private bool _initialized;
         private bool _assistantModeOn;
@@ -60,12 +69,168 @@ namespace SoulForgeDesktop
 
             _pendingSummary = string.Empty;
             Dock = DockStyle.Fill;
-            BackColor = Color.FromArgb(18, 14, 28);
+            BackColor = Color.FromArgb(20, 18, 28);
             Padding = Padding.Empty;
 
             _webView = new WebView2();
             _webView.Dock = DockStyle.Fill;
             Controls.Add(_webView);
+
+            _licenseOverlay = new Panel();
+            _licenseOverlay.Dock = DockStyle.Fill;
+            _licenseOverlay.BackColor = Color.FromArgb(20, 18, 28);
+            _licenseOverlay.Visible = false;
+
+            Panel card = new Panel();
+            card.Width = 480;
+            card.Height = 250;
+            card.BackColor = Color.FromArgb(29, 26, 40);
+            card.BorderStyle = BorderStyle.FixedSingle;
+
+            _licTitleLabel = new Label();
+            _licTitleLabel.Left = 20;
+            _licTitleLabel.Top = 18;
+            _licTitleLabel.Width = 440;
+            _licTitleLabel.Height = 28;
+            _licTitleLabel.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
+            _licTitleLabel.ForeColor = Color.FromArgb(245, 183, 59);
+
+            _licReasonLabel = new Label();
+            _licReasonLabel.Left = 20;
+            _licReasonLabel.Top = 52;
+            _licReasonLabel.Width = 440;
+            _licReasonLabel.Height = 42;
+            _licReasonLabel.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+            _licReasonLabel.ForeColor = Color.FromArgb(224, 82, 96);
+
+            _licPromptLabel = new Label();
+            _licPromptLabel.Left = 20;
+            _licPromptLabel.Top = 104;
+            _licPromptLabel.Width = 440;
+            _licPromptLabel.Height = 20;
+            _licPromptLabel.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+            _licPromptLabel.ForeColor = Color.FromArgb(242, 240, 247);
+
+            _licKeyBox = new TextBox();
+            _licKeyBox.Left = 20;
+            _licKeyBox.Top = 130;
+            _licKeyBox.Width = 440;
+            _licKeyBox.Font = new Font("Consolas", 10f, FontStyle.Regular);
+            _licKeyBox.BackColor = Color.FromArgb(20, 18, 28);
+            _licKeyBox.ForeColor = Color.FromArgb(242, 240, 247);
+            _licKeyBox.Text = LicenseVerifier.LoadProfileLicenseKey(_profileName);
+
+            _licActivateBtn = new Button();
+            _licActivateBtn.Left = 20;
+            _licActivateBtn.Top = 172;
+            _licActivateBtn.Width = 220;
+            _licActivateBtn.Height = 36;
+            _licActivateBtn.FlatStyle = FlatStyle.Flat;
+            _licActivateBtn.FlatAppearance.BorderColor = Color.FromArgb(255, 208, 102);
+            _licActivateBtn.BackColor = Color.FromArgb(245, 183, 59);
+            _licActivateBtn.ForeColor = Color.FromArgb(20, 18, 28);
+            _licActivateBtn.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            _licActivateBtn.Cursor = Cursors.Hand;
+            _licActivateBtn.Click += async delegate
+            {
+                await ApplyLicenseKeyAndVerifyAsync(_licKeyBox.Text, _lastAppDir);
+            };
+
+            card.Controls.Add(_licTitleLabel);
+            card.Controls.Add(_licReasonLabel);
+            card.Controls.Add(_licPromptLabel);
+            card.Controls.Add(_licKeyBox);
+            card.Controls.Add(_licActivateBtn);
+            _licenseOverlay.Controls.Add(card);
+            _licenseOverlay.Resize += delegate
+            {
+                card.Left = Math.Max(12, (_licenseOverlay.Width - card.Width) / 2);
+                card.Top = Math.Max(12, (_licenseOverlay.Height - card.Height) / 2);
+            };
+            Controls.Add(_licenseOverlay);
+            _licenseOverlay.BringToFront();
+            UpdateLicenseOverlayText();
+        }
+
+        public LicenseCheckResult LicenseResult { get { return _licenseResult; } }
+        public bool IsLicenseValid { get { return _licenseResult != null && _licenseResult.IsValid; } }
+        public bool IsLicenseChecking { get { return _licenseChecking; } }
+
+        private void UpdateLicenseOverlayText()
+        {
+            _licTitleLabel.Text = I18n.T(_lang, "lic.overlay.title") + " · [" + _profileName + "]";
+            _licPromptLabel.Text = I18n.T(_lang, "lic.overlay.prompt");
+            _licActivateBtn.Text = _licenseChecking ? I18n.T(_lang, "lic.overlay.checking") : I18n.T(_lang, "lic.overlay.activate");
+            _licActivateBtn.Enabled = !_licenseChecking;
+            _licReasonLabel.Text = _licenseChecking
+                ? I18n.T(_lang, "lic.overlay.checking")
+                : LicenseVerifier.DescribeFailure(_licenseResult, _lang);
+        }
+
+        private void RemoveRegisteredScript()
+        {
+            if (_webView == null || _webView.CoreWebView2 == null || string.IsNullOrEmpty(_registeredScriptId))
+            {
+                return;
+            }
+            try
+            {
+                _webView.CoreWebView2.RemoveScriptToExecuteOnDocumentCreated(_registeredScriptId);
+            }
+            catch { }
+            _registeredScriptId = null;
+        }
+
+        public async Task<LicenseCheckResult> ApplyLicenseKeyAndVerifyAsync(string rawKey, string appDir)
+        {
+            if (IsDisposed) return null;
+            if (!string.IsNullOrEmpty(appDir)) _lastAppDir = appDir;
+            LicenseVerifier.SaveProfileLicenseKey(_profileName, rawKey);
+            _licKeyBox.Text = LicenseVerifier.LoadProfileLicenseKey(_profileName);
+            LicenseCheckResult res = await VerifyLicenseAndGateAsync(_lastAppDir);
+            if (res != null && res.IsValid && _webView != null && _webView.CoreWebView2 != null)
+            {
+                await RegisterOptimizerScriptAsync(_lastAppDir);
+                _webView.CoreWebView2.Navigate(GameUrl);
+            }
+            return res;
+        }
+
+        private async Task<LicenseCheckResult> VerifyLicenseAndGateAsync(string appDir)
+        {
+            if (!string.IsNullOrEmpty(appDir)) _lastAppDir = appDir;
+            _licenseChecking = true;
+            UpdateLicenseOverlayText();
+            RaiseStateChanged();
+
+            LicenseCheckResult res;
+            try
+            {
+                res = await LicenseVerifier.VerifyProfileLicenseAsync(_profileName);
+            }
+            catch
+            {
+                res = new LicenseCheckResult { IsValid = false, StatusCode = "offline_no_cache" };
+            }
+
+            _licenseResult = res;
+            _licenseChecking = false;
+            if (res != null && res.IsValid)
+            {
+                _licenseOverlay.Visible = false;
+                _baseTrayState = TrayState.Running;
+            }
+            else
+            {
+                // Fail-closed: bloqueia injecao e exibe aviso de licenca
+                RemoveRegisteredScript();
+                _licenseOverlay.Visible = true;
+                _licenseOverlay.BringToFront();
+                _baseTrayState = TrayState.Paused;
+            }
+            UpdateLicenseOverlayText();
+            RaiseStateChanged();
+            return res;
         }
 
         public string ProfileName { get { return _profileName; } }
@@ -121,6 +286,7 @@ namespace SoulForgeDesktop
 
             try
             {
+                _lastAppDir = appDir;
                 ProfileManager.EnsureProfileSaved(_profileName);
                 if (!Directory.Exists(_webViewDir))
                 {
@@ -133,11 +299,14 @@ namespace SoulForgeDesktop
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
-                await RegisterOptimizerScriptAsync(appDir);
-                _webView.CoreWebView2.Navigate(GameUrl);
+                LicenseCheckResult lic = await VerifyLicenseAndGateAsync(appDir);
+                if (lic != null && lic.IsValid)
+                {
+                    await RegisterOptimizerScriptAsync(appDir);
+                    _webView.CoreWebView2.Navigate(GameUrl);
+                }
 
                 _initialized = true;
-                _baseTrayState = TrayState.Running;
                 RaiseStateChanged();
             }
             catch (Exception ex)
@@ -159,6 +328,11 @@ namespace SoulForgeDesktop
                 return;
             }
 
+            LicenseCheckResult lic = await VerifyLicenseAndGateAsync(appDir);
+            if (lic == null || !lic.IsValid)
+            {
+                return;
+            }
             await RegisterOptimizerScriptAsync(appDir);
             _webView.CoreWebView2.Reload();
         }
@@ -167,6 +341,7 @@ namespace SoulForgeDesktop
         {
             string normalized = I18n.SaveProfileLang(_profileName, lang);
             _lang = normalized;
+            UpdateLicenseOverlayText();
             if (pushToPage)
             {
                 PushLanguageToPage(normalized);

@@ -15,3 +15,7 @@ assets/
 bug-report-*.md
 tabs-*.txt
 *.log
+tools/local-admin/data/
+private-key.xml
+*.key
+*.pem

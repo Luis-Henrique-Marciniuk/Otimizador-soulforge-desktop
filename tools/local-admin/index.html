@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="panel-session-token" content="{{SESSION_TOKEN}}">
+  <title>Soulforge Local Admin</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SF</div>
+        <div>
+          <h1>Soulforge Local Admin</h1>
+          <p class="subtitle">Licenças (Fluxo B / fail-closed) &middot; Versões &amp; Release (SemVer) &middot; 100% Local</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="status-pills">
+          <span class="pill pill-gold" id="pill-bind">127.0.0.1:8787</span>
+          <span class="pill" id="pill-version">v...</span>
+          <span class="pill" id="pill-key">Chave privada: ...</span>
+          <span class="pill pill-ok" id="pill-csrf">CSRF Token Ativo</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-run-crypto">Rodar test-crypto.ps1</button>
+      </div>
+    </header>
+
+    <div class="privacy-banner" role="note">
+      <strong>Isolamento local:</strong>
+      Bind estrito em <code>127.0.0.1</code>, sem telemetria e sem expor chaves privadas ao navegador.
+      <code>CustomerRef</code> e observações ficam apenas no ledger local e em <code>tools/local-admin/data/</code> (no <code>.gitignore</code>), nunca em JSONs públicos nem em commits.
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Abas do Soulforge Local Admin">
+      <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="licenses">Licenças (Fluxo B)</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="release">Versões &amp; Release (SemVer)</button>
+    </nav>
+
+    <main class="content">
+      <!-- ==================== ABA 1: LICENÇAS ==================== -->
+      <section class="panel is-active" id="tab-licenses" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Emitir licença do Soulforge</h2>
+              <p class="card-desc">Executa <code>soulforge-license-issuer/scripts/issue-and-publish.ps1</code> localmente (sem publicar automaticamente até você clicar em <strong>Publicar dist-public</strong>).</p>
+            </div>
+          </div>
+
+          <div class="preset-bar">
+            <span class="preset-label">Presets rápidos:</span>
+            <button type="button" class="chip" id="preset-trial">Trial (3 dias)</button>
+            <button type="button" class="chip" id="preset-monthly">Monthly (30 dias)</button>
+            <button type="button" class="chip chip-gold" id="preset-owner">Owner (365 dias)</button>
+          </div>
+
+          <form id="form-issue" novalidate>
+            <div class="form-grid">
+              <div class="field">
+                <label for="issue-ref">Identificador do usuário <span class="badge-local">local</span></label>
+                <input id="issue-ref" type="text" maxlength="120" autocomplete="off" placeholder="Ex.: charas, luisao" required>
+              </div>
+
+              <div class="field">
+                <label for="issue-plan">Plano</label>
+                <select id="issue-plan">
+                  <option value="trial">trial (3 dias padrão)</option>
+                  <option value="monthly" selected>monthly (30 dias padrão)</option>
+                  <option value="owner">owner (365 dias padrão)</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="issue-days">Dias customizados (opcional)</label>
+                <input id="issue-days" type="number" min="1" max="3650" placeholder="Vazio = padrão do plano">
+              </div>
+
+              <div class="field field-full">
+                <label for="issue-note">Observação opcional <span class="badge-local">tools/local-admin/data/</span></label>
+                <input id="issue-note" type="text" maxlength="300" autocomplete="off" placeholder="Ex.: Pix confirmado, amigo beta, renovação manual...">
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="btn-issue-submit">Emitir licença</button>
+              <button type="button" class="btn btn-ghost" id="btn-issue-clear">Limpar</button>
+            </div>
+          </form>
+
+          <div class="generated-key-box is-hidden" id="generated-key-box">
+            <div class="generated-key-header">
+              <span class="pill pill-ok">Licença emitida localmente (RS256)</span>
+              <span class="mono" id="generated-key-meta"></span>
+            </div>
+            <div class="key-display-row">
+              <div class="key-value" id="generated-key-value"></div>
+              <button type="button" class="btn btn-primary" id="btn-copy-key">Copiar</button>
+            </div>
+            <p class="help-text" style="margin:8px 0 0;">Envie esta chave ao usuário para colar em <code>license.key</code>. Clique em <strong>Publicar dist-public</strong> abaixo para subir o manifesto assinado no repositório público.</p>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Ativas</span>
+            <strong class="kpi-value kpi-ok" id="kpi-active">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Vencendo &le; 7 dias</span>
+            <strong class="kpi-value kpi-warn" id="kpi-expiring">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Expiradas</span>
+            <strong class="kpi-value kpi-muted" id="kpi-expired">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Revogadas</span>
+            <strong class="kpi-value kpi-err" id="kpi-revoked">0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Licenças emitidas</h2>
+              <p class="card-desc">Reconcilia <code>ledger.jsonl</code>, <code>dist-public/revoked.json</code> e notas locais. Revogações e emissões só vão ao GitHub ao confirmar em <strong>Publicar dist-public</strong>.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-licenses">Atualizar</button>
+              <button type="button" class="btn btn-primary" id="btn-publish-dist">Publicar dist-public</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="filter-group" role="group" aria-label="Filtrar status">
+              <button type="button" class="chip is-selected" data-filter="all">Todas</button>
+              <button type="button" class="chip" data-filter="active">Ativas</button>
+              <button type="button" class="chip" data-filter="expiring">Vencendo 7d</button>
+              <button type="button" class="chip" data-filter="expired">Expiradas</button>
+              <button type="button" class="chip" data-filter="revoked">Revogadas</button>
+            </div>
+            <input type="search" id="licenses-search" class="search-input" placeholder="Buscar usuário, observação ou ID...">
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Usuário / Obs (local)</th>
+                  <th>Plano</th>
+                  <th>LicenseId</th>
+                  <th>Expiração</th>
+                  <th>Dias</th>
+                  <th>Publicado</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="licenses-tbody">
+                <tr><td colspan="8" class="empty-cell">Carregando licenças...</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="table-footnote" id="licenses-footnote"></p>
+
+          <div class="result-box is-hidden" id="licenses-log-box">
+            <div class="result-header">
+              <div class="result-badges" id="licenses-log-badges"></div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-licenses-log-clear">Limpar log</button>
+            </div>
+            <pre class="console console-compact" id="licenses-log"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== ABA 2: VERSÕES & RELEASE ==================== -->
+      <section class="panel" id="tab-release" role="tabpanel">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Versão atual (VERSION)</span>
+            <strong class="kpi-value kpi-gold" id="rel-version">-</strong>
+            <span class="kpi-sub" id="rel-version-sub">Conferindo consistência...</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Branch / Última Tag</span>
+            <strong class="kpi-value" id="rel-branch" style="font-size:20px;">-</strong>
+            <span class="kpi-sub" id="rel-last-tag">-</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">SHA256_MATCH (script)</span>
+            <strong class="kpi-value" id="rel-sha-match" style="font-size:20px;">-</strong>
+            <span class="kpi-sub" id="rel-zip-size">zip: -</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Alterações Git</span>
+            <strong class="kpi-value" id="rel-git-count">0</strong>
+            <span class="kpi-sub">em git status --short</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Estado atual do repositório &amp; <code>dist/</code></h2>
+              <p class="card-desc"><code>.github/workflows/release.yml</code> e <code>update-source.txt</code> são protegidos e nunca alterados pelo painel.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-status">Atualizar status</button>
+          </div>
+
+          <div class="status-grid-2">
+            <div class="mini-box">
+              <div class="mini-box-title">git status --short</div>
+              <pre class="console console-compact" id="rel-git-status">(carregando...)</pre>
+            </div>
+            <div class="mini-box">
+              <div class="mini-box-title">Hashes SHA-256 em dist/</div>
+              <div class="hash-list" id="rel-dist-hashes"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Nova versão SemVer &amp; Pipeline local</h2>
+              <p class="card-desc">Escolha o incremento, valide a sintaxe, atualize <code>VERSION</code> + <code>build.ps1</code> e só então gere/confirme os comandos Git.</p>
+            </div>
+          </div>
+
+          <div class="form-grid form-grid-2">
+            <div class="field">
+              <label for="rel-target-version">Nova versão SemVer</label>
+              <div class="semver-input-row">
+                <input id="rel-target-version" type="text" placeholder="Ex.: 1.5.6" spellcheck="false" autocomplete="off">
+                <button type="button" class="chip chip-gold" id="btn-bump-patch">PATCH</button>
+                <button type="button" class="chip" id="btn-bump-minor">MINOR</button>
+              </div>
+              <small class="help-text" id="rel-semver-hint">Use PATCH para correções, MINOR para novas features ou digite manualmente (X.Y.Z).</small>
+            </div>
+
+            <div class="field">
+              <label for="rel-commit-msg">Mensagem de commit (opcional)</label>
+              <input id="rel-commit-msg" type="text" maxlength="160" placeholder="Padrão: chore(release): vX.Y.Z">
+              <small class="help-text">Usada apenas ao gerar os comandos de Commit/Tag/Push.</small>
+            </div>
+
+            <div class="field field-full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="rel-force-exe">
+                <span>
+                  <strong>Forçar recompilação do <code>.exe</code> (<code>-ForceExe</code>)</strong>
+                  <span class="cell-note">Desmarcado por padrão para preservar o hash do <code>OtimizadorSoulForge.exe</code> quando apenas <code>optimizer.user.js</code> muda — ajuda a manter a reputação no Windows SmartScreen.</span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="release-actions">
+            <button type="button" class="btn btn-secondary" id="btn-rel-validate">1. Validar</button>
+            <button type="button" class="btn btn-primary" id="btn-rel-build">2. Atualizar VERSION + Rodar build.ps1</button>
+            <button type="button" class="btn btn-success" id="btn-rel-git-plan">3. Gerar comandos de Commit/Tag/Push</button>
+          </div>
+
+          <div class="result-box is-hidden" id="rel-git-plan-box">
+            <div class="result-header">
+              <div class="result-badges" id="rel-git-plan-badges"></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-git-cmds">Copiar comandos</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-exec-git-plan">Executar Commit/Tag/Push...</button>
+              </div>
+            </div>
+            <pre class="console console-commands" id="rel-git-cmds"></pre>
+            <div id="rel-git-plan-note"></div>
+          </div>
+
+          <div class="result-box is-hidden" id="rel-log-box">
+            <div class="result-header">
+              <div class="result-badges" id="rel-log-badges"></div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-rel-log-clear">Limpar log</button>
+            </div>
+            <pre class="console" id="rel-log"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL DE CONFIRMAÇÃO -->
+  <div class="modal-backdrop is-hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3 id="confirm-title">Confirmar ação</h3>
+        <button type="button" class="btn-icon" id="confirm-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-desc"></p>
+        <dl class="summary-list" id="confirm-summary"></dl>
+
+        <div class="confirm-commands-wrap is-hidden" id="confirm-commands-wrap">
+          <div class="mini-box-title" style="margin-top:8px;">Comandos exatos que serão executados</div>
+          <pre class="console console-commands console-compact" id="confirm-commands"></pre>
+        </div>
+
+        <div class="confirm-type-wrap is-hidden" id="confirm-type-wrap">
+          <label for="confirm-type-input" id="confirm-type-label">Digite a tag para confirmar:</label>
+          <input type="text" id="confirm-type-input" autocomplete="off" spellcheck="false" style="margin-top:6px;">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="confirm-cancel">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="confirm-ok">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL TEST-CRYPTO -->
+  <div class="modal-backdrop is-hidden" id="crypto-modal" role="dialog" aria-modal="true" aria-labelledby="crypto-title">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3 id="crypto-title">Suíte Criptográfica (<code>test-crypto.ps1</code>)</h3>
+        <button type="button" class="btn-icon" id="crypto-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="result-badges" id="crypto-badges" style="margin-bottom:10px;"></div>
+        <pre class="console" id="crypto-stdout">Executando...</pre>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="crypto-ok">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

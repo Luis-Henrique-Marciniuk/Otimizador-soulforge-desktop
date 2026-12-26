@@ -189,6 +189,35 @@ namespace SoulForgeDesktop
             d["upd.btn.defer"] = "Adiar (5 min)";
             d["upd.btn.updateExe"] = "Atualizar .exe";
             d["upd.exeRestarting"] = "OtimizadorSoulForge.exe atualizado! Reiniciando...";
+
+            d["lic.btn.active"] = "Licença: Ativa · expira em {0}";
+            d["lic.btn.trial"] = "Trial: {0} dia(s)";
+            d["lic.btn.trial1"] = "Trial: 1 dia";
+            d["lic.btn.blocked"] = "Licença: Bloqueada";
+            d["lic.btn.checking"] = "Licença: Validando...";
+            d["lic.tip"] = "Status da licença desta conta. Clique para gerenciar ou ativar uma chave.";
+            d["lic.overlay.title"] = "Licença SoulForge necessária";
+            d["lic.overlay.prompt"] = "Cole sua chave de licença para desbloquear o Otimizador nesta conta:";
+            d["lic.overlay.activate"] = "Ativar / Tentar novamente";
+            d["lic.overlay.checking"] = "Validando licença...";
+            d["lic.dialog.title"] = "Licença SoulForge — Perfil: {0}";
+            d["lic.dialog.status"] = "Status:";
+            d["lic.dialog.plan"] = "Plano:";
+            d["lic.dialog.id"] = "ID:";
+            d["lic.dialog.expires"] = "Expira em:";
+            d["lic.dialog.path"] = "Arquivo local:";
+            d["lic.dialog.keyLabel"] = "Chave de licença (license.key):";
+            d["lic.dialog.saveBtn"] = "Salvar & Validar";
+            d["lic.dialog.closeBtn"] = "Fechar";
+            d["lic.reason.missing"] = "Nenhuma chave encontrada para este perfil (license.key ausente).";
+            d["lic.reason.not_found"] = "Licença não encontrada no repositório público do Soulforge.";
+            d["lic.reason.invalid_signature"] = "Assinatura criptográfica RS256 inválida.";
+            d["lic.reason.key_mismatch"] = "A chave informada não corresponde ao manifesto assinado.";
+            d["lic.reason.expired"] = "Licença expirada.";
+            d["lic.reason.revoked"] = "Licença revogada.";
+            d["lic.reason.wrong_product"] = "Licença de outro produto (esperado: soulforge).";
+            d["lic.reason.offline_no_cache"] = "Sem conexão para validar a licença e sem cache recente válido (máx. 24h).";
+            d["lic.reason.invalid_json"] = "Manifesto de licença inválido ou corrompido.";
             return d;
         }
 
@@ -292,6 +321,35 @@ namespace SoulForgeDesktop
             d["upd.btn.defer"] = "Defer (5 min)";
             d["upd.btn.updateExe"] = "Update .exe";
             d["upd.exeRestarting"] = "OtimizadorSoulForge.exe updated! Restarting...";
+
+            d["lic.btn.active"] = "License: Active · exp. {0}";
+            d["lic.btn.trial"] = "Trial: {0} day(s)";
+            d["lic.btn.trial1"] = "Trial: 1 day";
+            d["lic.btn.blocked"] = "License: Blocked";
+            d["lic.btn.checking"] = "License: Checking...";
+            d["lic.tip"] = "License status for this account. Click to manage or activate a key.";
+            d["lic.overlay.title"] = "SoulForge License Required";
+            d["lic.overlay.prompt"] = "Paste your license key to unlock the Optimizer for this account:";
+            d["lic.overlay.activate"] = "Activate / Retry";
+            d["lic.overlay.checking"] = "Validating license...";
+            d["lic.dialog.title"] = "SoulForge License — Profile: {0}";
+            d["lic.dialog.status"] = "Status:";
+            d["lic.dialog.plan"] = "Plan:";
+            d["lic.dialog.id"] = "ID:";
+            d["lic.dialog.expires"] = "Expires:";
+            d["lic.dialog.path"] = "Local file:";
+            d["lic.dialog.keyLabel"] = "License key (license.key):";
+            d["lic.dialog.saveBtn"] = "Save & Validate";
+            d["lic.dialog.closeBtn"] = "Close";
+            d["lic.reason.missing"] = "No license key found for this profile (license.key missing).";
+            d["lic.reason.not_found"] = "License not found in the Soulforge public repository.";
+            d["lic.reason.invalid_signature"] = "Invalid RS256 cryptographic signature.";
+            d["lic.reason.key_mismatch"] = "The provided key does not match the signed manifest.";
+            d["lic.reason.expired"] = "License expired.";
+            d["lic.reason.revoked"] = "License revoked.";
+            d["lic.reason.wrong_product"] = "License is for a different product (expected: soulforge).";
+            d["lic.reason.offline_no_cache"] = "Offline with no valid recent license cache (max 24h).";
+            d["lic.reason.invalid_json"] = "Invalid or corrupted license manifest.";
             return d;
         }
     }
