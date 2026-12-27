@@ -18,6 +18,10 @@ const PUBLIC_LICENSES_ROOT = path.resolve(
 
 const DATA_DIR = path.join(ADMIN_DIR, 'data');
 const NOTES_PATH = path.join(DATA_DIR, 'notes.json');
+const KEYS_PATH = path.join(DATA_DIR, 'issued-keys.json');
+const RELEASE_NOTES_PATH = path.join(DATA_DIR, 'release-notes-2.0.0.json');
+const CHECKLIST_PATH = path.join(DATA_DIR, 'release-checklist-2.0.0.json');
+const PROFILES_DIR = path.join(os.homedir(), '.soulforge-desktop', 'profiles');
 
 const ISSUER_SCRIPTS_DIR = path.join(ISSUER_ROOT, 'scripts');
 const ISSUER_DIST_DIR = path.join(ISSUER_ROOT, 'dist-public');
@@ -243,6 +247,47 @@ function saveNote(key, noteText) {
     updatedAt: new Date().toISOString(),
   };
   fs.writeFileSync(NOTES_PATH, JSON.stringify(notes, null, 2) + '\n', 'utf8');
+}
+
+function loadIssuedKeys() {
+  try {
+    if (!fs.existsSync(KEYS_PATH)) return {};
+    const parsed = JSON.parse(fs.readFileSync(KEYS_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveIssuedKey(licenseKeyHash, licenseKey, licenseId) {
+  const cleanHash = String(licenseKeyHash || '').trim().toLowerCase();
+  const cleanKey = String(licenseKey || '').trim().toUpperCase();
+  if (!SHA256_HEX_RE.test(cleanHash) || !cleanKey) return;
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const keys = loadIssuedKeys();
+  keys[cleanHash] = {
+    licenseKey: cleanKey,
+    licenseId: String(licenseId || '').trim(),
+    savedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(KEYS_PATH, JSON.stringify(keys, null, 2) + '\n', 'utf8');
+}
+
+function loadProfileLicenseKeysByHash() {
+  const map = new Map();
+  try {
+    if (!fs.existsSync(PROFILES_DIR)) return map;
+    for (const entry of fs.readdirSync(PROFILES_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const keyFile = path.join(PROFILES_DIR, entry.name, 'license.key');
+      if (!fs.existsSync(keyFile)) continue;
+      const normalized = fs.readFileSync(keyFile, 'utf8').replace(/^\uFEFF/, '').trim().toUpperCase();
+      if (!normalized) continue;
+      const hash = crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').toLowerCase();
+      if (!map.has(hash)) map.set(hash, normalized);
+    }
+  } catch {}
+  return map;
 }
 
 function runCommand(bin, args, { cwd = DESKTOP_ROOT, timeoutMs = 120000, onLine = null } = {}) {
@@ -513,6 +558,8 @@ function computePublishPreview() {
 
 function readLicensesState() {
   const notes = loadNotes();
+  const issuedKeys = loadIssuedKeys();
+  const profileKeys = loadProfileLicenseKeysByHash();
   const revPath = path.join(ISSUER_DIST_DIR, 'revoked.json');
   const revokedList = [];
   if (fs.existsSync(revPath)) {
@@ -645,6 +692,10 @@ function readLicensesState() {
   for (const row of byHash.values()) {
     const noteEntry = notes[row.licenseKeyHash] || notes[row.licenseId] || null;
     const noteText = noteEntry && typeof noteEntry.note === 'string' ? noteEntry.note : '';
+    const savedKeyEntry = issuedKeys[row.licenseKeyHash] || null;
+    const licenseKey = (savedKeyEntry && typeof savedKeyEntry.licenseKey === 'string' ? savedKeyEntry.licenseKey : '')
+      || profileKeys.get(row.licenseKeyHash)
+      || '';
     const isFullHash = SHA256_HEX_RE.test(row.licenseKeyHash);
     const distFile = isFullHash ? path.join(ISSUER_DIST_DIR, `${row.licenseKeyHash}.json`) : '';
     const inDistPublic = Boolean(distFile && fs.existsSync(distFile));
@@ -682,6 +733,7 @@ function readLicensesState() {
 
     rows.push({
       ...row,
+      licenseKey,
       note: noteText,
       inDistPublic,
       publishedInLocalClone,
@@ -961,9 +1013,14 @@ async function handleApi(req, res, urlObj) {
     try {
       const result = await runPsScriptInIssuer('scripts/issue-and-publish.ps1', args);
       const parsed = parseIssueOutput(result.stdout);
-      if (result.exitCode === 0 && note) {
-        if (parsed.licenseKeyHash) saveNote(parsed.licenseKeyHash, note);
-        else if (parsed.licenseId) saveNote(parsed.licenseId, note);
+      if (result.exitCode === 0) {
+        if (parsed.licenseKey && parsed.licenseKeyHash) {
+          saveIssuedKey(parsed.licenseKeyHash, parsed.licenseKey, parsed.licenseId);
+        }
+        if (note) {
+          if (parsed.licenseKeyHash) saveNote(parsed.licenseKeyHash, note);
+          else if (parsed.licenseId) saveNote(parsed.licenseId, note);
+        }
       }
       sendJson(res, result.exitCode === 0 ? 200 : 500, {
         ok: result.exitCode === 0,
@@ -1444,6 +1501,155 @@ async function handleApi(req, res, urlObj) {
     } finally {
       mutationInProgress = false;
     }
+    return;
+  }
+
+const DEFAULT_RELEASE_NOTES_200 = {
+  version: '2.0.0',
+  title: 'Notas do Patch (Soulforge) — Base da v2.0.0',
+  updatedAt: new Date().toISOString(),
+  categories: [
+    {
+      id: 'classes_skills',
+      title: 'Classes / Skills',
+      items: [
+        'Todos os 10 tetos de classe sincronizados com o worker-DtdTAyPV.js (e leitura direta de st.caps ao vivo quando disponível): knight (45/2.2/25/75), healer (50/2.2/25/60), rogue (60/3.0/35/60), espadachim (60/2.7/45/60), ninja (75/3.0/60/45), archer (75/2.5/30/45), pistoleiro (75/2.8/30/45), witch/warlock/druid (60/2.2/20/50).',
+        'Removida qualquer penalidade/trava de dano entre os níveis 96 e 150, com rendimentos decrescentes de SOR/AGI perto do teto.',
+        'Ajustes de skills ao vivo: Cometa da Ruína 470%, Execução Glacial 480%, Vendaval Interior (+1% ATQ e +0,6% golpe extra/nível).',
+      ],
+    },
+    {
+      id: 'wb_subclasses',
+      title: 'World Boss / Subclasses / Reações',
+      items: [
+        'Subclasses em alta: Pistoleira da Fronteira (+22,7%), Lâmina Fantasma (+21,7%), Ninja das Sombras (+13,5%), Mestre das Feras (+10,5%), Lâmina do Ocaso (+9,5%) e Mestre das Marés (+7,8%).',
+        'Subclasses ajustadas: Tempestário, Marionetista, Bruxa da Névoa, Ceifador de Almas e Piromante.',
+        'Novas reações adicionadas em analyzeTeamLive: Gravidade (Terra + Sombra), Estilhaçar (Gelo + Terra) e Julgamento (Terra + Luz).',
+        'Janela de interrupção do World Boss: Segurar habilidades +160% por 6s; automático +100%.',
+        'Ranking real de pets de combate em wb/depths/boss avaliando pool completo (Imortais + 24 elementais), sem filtro fixo.',
+      ],
+    },
+    {
+      id: 'blacksmith_compare',
+      title: 'Ferreiro / Comparação',
+      items: [
+        'Proteção padrão do Ferreiro para peças +10 ou mais (sem conflitar com a trava manual por perfil).',
+        'Respeita o novo limite diário de compra de Minério (1.000/dia em buyOre) com retry automático pelo saldo restante.',
+        'Limiar de comparação "Quase igual" definido em < 1% (BALANCE_CONFIG.scoring.nearlyEqualThresholdPct = 1.0).',
+        'Auto-update do executável destravado: qualquer release com SHA-256 diferente no .exe exibe o banner de atualização.',
+      ],
+    },
+    {
+      id: 'guild_vein',
+      title: 'Jazida da Guilda',
+      items: [
+        'Leitura local do schema real save.jazida (left de 7200s / 2h diárias, day, chests [dia, qtd]/2, chestSec, elos [semana, qtd]/2, eloSec) e galeria ativa em dungeon.jaz.gallery.',
+        'Fallback seguro quando os campos da Jazida ainda não estiverem presentes no save.',
+      ],
+    },
+  ],
+};
+
+const DEFAULT_CHECKLIST_200 = {
+  version: '2.0.0',
+  updatedAt: new Date().toISOString(),
+  items: [
+    { id: 'step-1', label: 'Validar sintaxe com node --check optimizer.user.js (e local-admin).', done: false },
+    { id: 'step-2', label: 'Validar cálculo real dos 24 pets elementais / Imortais em wb (Lince Voltaico e Panda de Bambu).', done: false },
+    { id: 'step-3', label: 'Rodar build.ps1 sem -ForceExe e conferir SHA256_MATCH=True.', done: false },
+    { id: 'step-4', label: 'Testar ao vivo no WebView2 (tetos por classe, pós-nível 96, Equipar melhores < 1%, Reforja +10 e fila de aprovação).', done: false },
+    { id: 'step-5', label: 'Subir VERSION para 2.0.0, remover trava de major no auto-update do .exe e rodar build único com -ForceExe.', done: false },
+    { id: 'step-6', label: 'Copiar dist\\OtimizadorSoulForge.exe para fora de Downloads, registrar SHA-256 final e enviar ao portal de falso positivo da Microsoft.', done: false },
+    { id: 'step-7', label: 'Conferir git status --short / git diff --stat e só então executar git commit + git tag v2.0.0 + git push origin main --tags.', done: false },
+  ],
+};
+
+function readOrInitJsonFile(filePath, fallbackObj) {
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(fallbackObj, null, 2) + '\n', 'utf8');
+  } catch {}
+  return fallbackObj;
+}
+
+function writeJsonDataFile(filePath, obj) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+}
+
+  if (req.method === 'GET' && pathname === '/api/release/notes') {
+    const notes = readOrInitJsonFile(RELEASE_NOTES_PATH, DEFAULT_RELEASE_NOTES_200);
+    sendJson(res, 200, { ok: true, notes });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release/notes') {
+    const body = await readJsonBody(req);
+    const categories = Array.isArray(body.categories) ? body.categories : null;
+    if (!categories) {
+      sendJson(res, 400, { ok: false, error: 'Formato invalido: esperado categories[].' });
+      return;
+    }
+    const cleanCats = categories.slice(0, 12).map((c, idx) => ({
+      id: sanitizeCleanString(String(c && c.id || `cat_${idx}`), 40) || `cat_${idx}`,
+      title: sanitizeCleanString(String(c && c.title || 'Categoria'), 80) || 'Categoria',
+      items: (Array.isArray(c && c.items) ? c.items : []).slice(0, 30)
+        .map((it) => sanitizeCleanString(String(it || ''), 400))
+        .filter((s) => s !== null && s.length > 0),
+    }));
+    const saved = {
+      version: '2.0.0',
+      title: sanitizeCleanString(String(body.title || DEFAULT_RELEASE_NOTES_200.title), 140) || DEFAULT_RELEASE_NOTES_200.title,
+      updatedAt: new Date().toISOString(),
+      categories: cleanCats,
+    };
+    writeJsonDataFile(RELEASE_NOTES_PATH, saved);
+    sendJson(res, 200, { ok: true, notes: saved });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/release/checklist') {
+    const checklist = readOrInitJsonFile(CHECKLIST_PATH, DEFAULT_CHECKLIST_200);
+    sendJson(res, 200, { ok: true, checklist });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/release/checklist') {
+    const body = await readJsonBody(req);
+    if (body.reset === true) {
+      const resetObj = {
+        version: '2.0.0',
+        updatedAt: new Date().toISOString(),
+        items: DEFAULT_CHECKLIST_200.items.map((it) => ({ ...it, done: false })),
+      };
+      writeJsonDataFile(CHECKLIST_PATH, resetObj);
+      sendJson(res, 200, { ok: true, checklist: resetObj });
+      return;
+    }
+    const items = Array.isArray(body.items) ? body.items : null;
+    if (!items) {
+      sendJson(res, 400, { ok: false, error: 'Formato invalido: esperado items[].' });
+      return;
+    }
+    const cur = readOrInitJsonFile(CHECKLIST_PATH, DEFAULT_CHECKLIST_200);
+    const doneMap = new Map(items.map((it) => [String(it && it.id || ''), Boolean(it && it.done)]));
+    const updated = {
+      version: '2.0.0',
+      updatedAt: new Date().toISOString(),
+      items: (cur.items || DEFAULT_CHECKLIST_200.items).map((it) => ({
+        id: it.id,
+        label: it.label,
+        done: doneMap.has(it.id) ? doneMap.get(it.id) : Boolean(it.done),
+      })),
+    };
+    writeJsonDataFile(CHECKLIST_PATH, updated);
+    sendJson(res, 200, { ok: true, checklist: updated });
     return;
   }
 

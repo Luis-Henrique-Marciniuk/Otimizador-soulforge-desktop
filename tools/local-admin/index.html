@@ -153,7 +153,7 @@
                   <th>Status</th>
                   <th>Usuário / Obs (local)</th>
                   <th>Plano</th>
-                  <th>LicenseId</th>
+                  <th>Chave da licença (enviar)</th>
                   <th>Expiração</th>
                   <th>Dias</th>
                   <th>Publicado</th>
@@ -284,6 +284,31 @@
             </div>
             <pre class="console" id="rel-log"></pre>
           </div>
+        </div>
+
+        <div class="card" id="card-patch-notes">
+          <div class="card-header">
+            <div>
+              <h2>Notas do Patch (Soulforge) — Base da v2.0.0</h2>
+              <p class="card-desc">Persistidas localmente em <code>tools/local-admin/data/release-notes-2.0.0.json</code> (fora do Git, sem segredos).</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-patch-notes">Copiar Markdown</button>
+          </div>
+          <div class="patch-notes-grid" id="patch-notes-grid"></div>
+        </div>
+
+        <div class="card" id="card-release-checklist">
+          <div class="card-header">
+            <div>
+              <h2>Checklist interativo de publicação da v2.0.0</h2>
+              <p class="card-desc">Persistência local em <code>tools/local-admin/data/release-checklist-2.0.0.json</code> (sincronizado com <code>localStorage</code>).</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="pill pill-gold" id="checklist-progress">0/7</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-checklist">Resetar</button>
+            </div>
+          </div>
+          <div class="checklist-list" id="checklist-list"></div>
         </div>
       </section>
     </main>

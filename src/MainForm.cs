@@ -1521,20 +1521,6 @@ namespace SoulForgeDesktop
             _reloadDebounceTimer.Start();
         }
 
-        private static bool IsMajorShellUpgrade(string remoteVersion, string localVersion)
-        {
-            string r = (remoteVersion ?? string.Empty).Trim().TrimStart('v', 'V');
-            string l = (localVersion ?? string.Empty).Trim().TrimStart('v', 'V');
-            string[] rp = r.Split('.');
-            string[] lp = l.Split('.');
-            int rMaj, lMaj;
-            if (rp.Length >= 1 && lp.Length >= 1 && int.TryParse(rp[0], out rMaj) && int.TryParse(lp[0], out lMaj))
-            {
-                return rMaj > lMaj;
-            }
-            return false;
-        }
-
         private async void OnReloadDebounceTick(object sender, EventArgs e)
         {
             _reloadDebounceTimer.Stop();
@@ -1651,7 +1637,7 @@ namespace SoulForgeDesktop
                         return;
                     }
 
-                    if (result.Success && result.BinaryUpdateAvailable && IsMajorShellUpgrade(result.RemoteVersion, Updater.AppVersion))
+                    if (result.Success && result.BinaryUpdateAvailable)
                     {
                         ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
                     }
@@ -1701,7 +1687,7 @@ namespace SoulForgeDesktop
                     return;
                 }
 
-                if (avail != null && avail.Success && avail.BinaryUpdateAvailable && IsMajorShellUpgrade(avail.RemoteVersion, Updater.AppVersion))
+                if (avail != null && avail.Success && avail.BinaryUpdateAvailable)
                 {
                     ShowBinaryUpdateBanner(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
                 }

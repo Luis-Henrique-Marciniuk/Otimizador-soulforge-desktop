@@ -334,7 +334,7 @@
       if (state.licenseFilter === 'expired' && r.status !== 'expired') return false;
       if (state.licenseFilter === 'revoked' && r.status !== 'revoked') return false;
       if (query) {
-        const hay = `${r.customerRef} ${r.note || ''} ${r.plan} ${r.licenseId} ${r.hashPrefix} ${r.reason}`.toLowerCase();
+        const hay = `${r.customerRef} ${r.note || ''} ${r.plan} ${r.licenseKey || ''} ${r.licenseId} ${r.hashPrefix} ${r.reason}`.toLowerCase();
         return hay.includes(query);
       }
       return true;
@@ -377,10 +377,32 @@
       tdPlan.textContent = r.plan || '-';
       tr.appendChild(tdPlan);
 
-      const tdId = document.createElement('td');
-      tdId.className = 'mono';
-      tdId.textContent = r.licenseId || r.hashPrefix || '-';
-      tr.appendChild(tdId);
+      const tdKey = document.createElement('td');
+      if (r.licenseKey) {
+        const keyRow = document.createElement('div');
+        keyRow.className = 'key-cell';
+        const keySpan = document.createElement('span');
+        keySpan.className = 'mono key-inline';
+        keySpan.textContent = r.licenseKey;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-secondary btn-sm';
+        copyBtn.textContent = 'Copiar';
+        copyBtn.addEventListener('click', () => copyText(r.licenseKey, copyBtn, 'Copiar'));
+        keyRow.appendChild(keySpan);
+        keyRow.appendChild(copyBtn);
+        tdKey.appendChild(keyRow);
+      } else {
+        const missSpan = document.createElement('span');
+        missSpan.className = 'key-missing';
+        missSpan.textContent = 'Não salva (emitida antes) — reemita se precisar';
+        tdKey.appendChild(missSpan);
+      }
+      const idNote = document.createElement('span');
+      idNote.className = 'cell-note mono';
+      idNote.textContent = `ID: ${r.licenseId || r.hashPrefix || '-'}`;
+      tdKey.appendChild(idNote);
+      tr.appendChild(tdKey);
 
       const tdExp = document.createElement('td');
       tdExp.className = 'mono';
@@ -855,9 +877,145 @@
     el('crypto-ok').addEventListener('click', () => el('crypto-modal').classList.add('is-hidden'));
   }
 
+  const CHECKLIST_LS_KEY = 'sfAdmin.checklist.2.0.0';
+  const FALLBACK_PATCH_NOTES = {
+    version: '2.0.0',
+    title: 'Notas do Patch (Soulforge) — Base da v2.0.0',
+    categories: [
+      { id: 'classes_skills', title: 'Classes / Skills', items: ['Todos os 10 tetos de classe sincronizados + leitura direta de st.caps ao vivo.', 'Removida penalidade pós-nível 96 (96–150) + rendimentos decrescentes de SOR/AGI.', 'Skills ao vivo: Cometa da Ruína 470%, Execução Glacial 480%, Vendaval Interior (+1% ATQ / +0,6% duplo).'] },
+      { id: 'wb_subclasses', title: 'World Boss / Subclasses / Reações', items: ['Em alta: Pistoleira, Lâmina Fantasma, Ninja das Sombras, Mestre das Feras, Lâmina do Ocaso e Mestre das Marés.', 'Ajustadas: Tempestário, Marionetista, Bruxa da Névoa, Ceifador e Piromante.', 'Novas reações: Gravidade (Terra+Sombra), Estilhaçar (Gelo+Terra), Julgamento (Terra+Luz).', 'Janela WB: Segurar +160% (6s) · Auto +100%.', 'Ranking real de pets de combate em wb/depths/boss (Imortais + 24 elementais).'] },
+      { id: 'blacksmith_compare', title: 'Ferreiro / Comparação', items: ['Proteção padrão +10 no Ferreiro (sem conflitar com trava manual).', 'Limite diário buyOre (1.000/dia) com retry automático pelo restante.', 'Limiar "Quase igual" < 1%.', 'Auto-update do .exe destravado para qualquer mudança de SHA-256.'] },
+      { id: 'guild_vein', title: 'Jazida da Guilda', items: ['Schema real save.jazida (left/7200s, chests/2, elos/2, galeria ativa) com fallback seguro.'] },
+    ],
+  };
+  let lastPatchNotes = FALLBACK_PATCH_NOTES;
+  let lastChecklist = [];
+
+  function renderPatchNotes(notes) {
+    lastPatchNotes = (notes && Array.isArray(notes.categories)) ? notes : FALLBACK_PATCH_NOTES;
+    const grid = el('patch-notes-grid');
+    if (!grid) return;
+    clearChildren(grid);
+    for (const cat of lastPatchNotes.categories) {
+      const box = document.createElement('div');
+      box.className = 'patch-note-cat';
+      const h3 = document.createElement('h3');
+      h3.textContent = cat.title || cat.id;
+      const ul = document.createElement('ul');
+      for (const it of (cat.items || [])) {
+        const li = document.createElement('li');
+        li.textContent = it;
+        ul.appendChild(li);
+      }
+      box.appendChild(h3);
+      box.appendChild(ul);
+      grid.appendChild(box);
+    }
+  }
+
+  function formatPatchNotesMarkdown(notes) {
+    const src = (notes && Array.isArray(notes.categories)) ? notes : FALLBACK_PATCH_NOTES;
+    const lines = [`## ${src.title || 'Notas do Patch — v2.0.0'}`, ''];
+    for (const cat of src.categories) {
+      lines.push(`### ${cat.title || cat.id}`);
+      for (const it of (cat.items || [])) lines.push(`- ${it}`);
+      lines.push('');
+    }
+    return lines.join('\n').trim();
+  }
+
+  function renderChecklist(items) {
+    lastChecklist = Array.isArray(items) ? items : [];
+    const list = el('checklist-list');
+    const prog = el('checklist-progress');
+    if (!list) return;
+    clearChildren(list);
+    let doneCount = 0;
+    for (const item of lastChecklist) {
+      if (item.done) doneCount += 1;
+      const lbl = document.createElement('label');
+      lbl.className = `checklist-item${item.done ? ' is-done' : ''}`;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = Boolean(item.done);
+      cb.addEventListener('change', async () => {
+        item.done = cb.checked;
+        lbl.classList.toggle('is-done', item.done);
+        try { localStorage.setItem(CHECKLIST_LS_KEY, JSON.stringify(lastChecklist)); } catch {}
+        updateChecklistProgress();
+        await apiRequest('/api/release/checklist', { method: 'POST', body: { items: lastChecklist } });
+      });
+      const txt = document.createElement('span');
+      txt.textContent = item.label;
+      lbl.appendChild(cb);
+      lbl.appendChild(txt);
+      list.appendChild(lbl);
+    }
+    if (prog) {
+      prog.textContent = `${doneCount}/${lastChecklist.length}`;
+      prog.className = doneCount === lastChecklist.length && lastChecklist.length > 0 ? 'pill pill-ok' : 'pill pill-gold';
+    }
+  }
+
+  function updateChecklistProgress() {
+    const prog = el('checklist-progress');
+    if (!prog) return;
+    const doneCount = lastChecklist.filter((i) => i.done).length;
+    prog.textContent = `${doneCount}/${lastChecklist.length}`;
+    prog.className = doneCount === lastChecklist.length && lastChecklist.length > 0 ? 'pill pill-ok' : 'pill pill-gold';
+  }
+
+  async function loadReleaseMeta() {
+    try {
+      const { httpStatus, data } = await apiRequest('/api/release/notes');
+      if (httpStatus === 200 && data && data.ok && data.notes) renderPatchNotes(data.notes);
+      else renderPatchNotes(FALLBACK_PATCH_NOTES);
+    } catch {
+      renderPatchNotes(FALLBACK_PATCH_NOTES);
+    }
+    try {
+      const { httpStatus, data } = await apiRequest('/api/release/checklist');
+      if (httpStatus === 200 && data && data.ok && data.checklist && Array.isArray(data.checklist.items)) {
+        renderChecklist(data.checklist.items);
+        try { localStorage.setItem(CHECKLIST_LS_KEY, JSON.stringify(data.checklist.items)); } catch {}
+      } else {
+        const cached = JSON.parse(localStorage.getItem(CHECKLIST_LS_KEY) || '[]');
+        renderChecklist(Array.isArray(cached) ? cached : []);
+      }
+    } catch {
+      try {
+        const cached = JSON.parse(localStorage.getItem(CHECKLIST_LS_KEY) || '[]');
+        renderChecklist(Array.isArray(cached) ? cached : []);
+      } catch {
+        renderChecklist([]);
+      }
+    }
+  }
+
+  function wireReleaseMeta() {
+    const copyNotesBtn = el('btn-copy-patch-notes');
+    if (copyNotesBtn) {
+      copyNotesBtn.addEventListener('click', () => {
+        copyText(formatPatchNotesMarkdown(lastPatchNotes), copyNotesBtn, 'Copiar Markdown');
+      });
+    }
+    const resetBtn = el('btn-reset-checklist');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async () => {
+        const { httpStatus, data } = await apiRequest('/api/release/checklist', { method: 'POST', body: { reset: true } });
+        if (httpStatus === 200 && data && data.ok && data.checklist) {
+          renderChecklist(data.checklist.items);
+          try { localStorage.setItem(CHECKLIST_LS_KEY, JSON.stringify(data.checklist.items)); } catch {}
+        }
+      });
+    }
+  }
+
   wireGlobal();
   wireIssueForm();
   wireReleaseTab();
+  wireReleaseMeta();
   loadStatus();
   loadLicenses();
+  loadReleaseMeta();
 })();

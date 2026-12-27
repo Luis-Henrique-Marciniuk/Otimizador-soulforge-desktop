@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      1.5.6
+// @version      2.0.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '1.5.6'; // app/optimizer release version
+  const VERSION = '2.0.0'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -115,7 +115,36 @@
     },
     allowPassiveCapOverflow: true,
     overflowableStats: ['crit', 'critDmg', 'aspd', 'cdr', 'evade', 'dmgRed'],
-    classCapOverrides: {},
+    classCapOverrides: {
+      knight: { crit: 0.45, aspd: 2.2, evade: 0.25, elemRes: 0.75, dmgRed: 0.75 },
+      guardiao_real: { crit: 0.45, aspd: 2.2, evade: 0.25, elemRes: 0.75, dmgRed: 0.75 },
+      cavaleiro_solar: { crit: 0.45, aspd: 2.2, evade: 0.25, elemRes: 0.75, dmgRed: 0.75 },
+      healer: { crit: 0.50, aspd: 2.2, evade: 0.25, elemRes: 0.60, dmgRed: 0.60 },
+      curandeiro_da_floresta: { crit: 0.50, aspd: 2.2, evade: 0.25, elemRes: 0.60, dmgRed: 0.60 },
+      sacerdotisa_da_aurora: { crit: 0.50, aspd: 2.2, evade: 0.25, elemRes: 0.60, dmgRed: 0.60 },
+      rogue: { crit: 0.60, aspd: 3.0, evade: 0.35, elemRes: 0.60, dmgRed: 0.60 },
+      monge_do_dragao: { crit: 0.60, aspd: 3.0, evade: 0.35, elemRes: 0.60, dmgRed: 0.60 },
+      mestre_das_mares: { crit: 0.60, aspd: 3.0, evade: 0.35, elemRes: 0.60, dmgRed: 0.60 },
+      espadachim: { crit: 0.60, aspd: 2.7, evade: 0.45, elemRes: 0.60, dmgRed: 0.60 },
+      lamina_do_ocaso: { crit: 0.60, aspd: 2.7, evade: 0.45, elemRes: 0.60, dmgRed: 0.60 },
+      ninja: { crit: 0.75, aspd: 3.0, evade: 0.60, elemRes: 0.45, dmgRed: 0.45 },
+      lamina_fantasma: { crit: 0.75, aspd: 3.0, evade: 0.60, elemRes: 0.45, dmgRed: 0.45 },
+      ninja_das_sombras: { crit: 0.75, aspd: 3.0, evade: 0.60, elemRes: 0.45, dmgRed: 0.45 },
+      archer: { crit: 0.75, aspd: 2.5, evade: 0.30, elemRes: 0.45, dmgRed: 0.45 },
+      atirador_veloz: { crit: 0.75, aspd: 2.5, evade: 0.30, elemRes: 0.45, dmgRed: 0.45 },
+      cacador_glacial: { crit: 0.75, aspd: 2.5, evade: 0.30, elemRes: 0.45, dmgRed: 0.45 },
+      pistoleiro: { crit: 0.75, aspd: 2.8, evade: 0.30, elemRes: 0.45, dmgRed: 0.45 },
+      pistoleira_da_fronteira: { crit: 0.75, aspd: 2.8, evade: 0.30, elemRes: 0.45, dmgRed: 0.45 },
+      witch: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      piromante: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      tempestario: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      warlock: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      bruxa_da_nevoa: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      ceifador_de_almas: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      druid: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      mestre_das_feras: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+      marionetista: { crit: 0.60, aspd: 2.2, evade: 0.20, elemRes: 0.50, dmgRed: 0.50 },
+    },
     roleWeights: {
       dps: { dmg: 1.0, surv: 0.04, survHealed: 0.02, survCap: 1.5, survCapHealed: 1.0, tough: 0.05, heal: 0.0, wastedStatPenalty: 0.25 },
       tank: { dmg: 0.75, surv: 0.55, survHealed: 0.35, survCap: 0, survCapHealed: 0, tough: 0.14, heal: 0.0, wastedStatPenalty: 0.10 },
@@ -142,6 +171,9 @@
       eletrocutar: 1.08,
       congelar: 1.06,
       eclipse: 1.10,
+      gravidade: 1.09,
+      estilhacar: 1.08,
+      julgamento: 1.07,
       cristalizar: 1.04,
     },
     scoring: {
@@ -149,8 +181,51 @@
       scoreWeight: 0.25,
       reforgeDpsWeight: 0.80,
       autoMinDpsGainPct: 0.3,
+      nearlyEqualThresholdPct: 1.0,
       craftWorthDpsPct: 1.0,
       fusionWorthDpsPct: 1.5,
+    },
+    patchRefs: {
+      postLevel96PenaltyRemoved: true,
+      aspdInCombat: true,
+      dailyOreCap: 1000,
+      skills: {
+        cometa_da_ruina: { powerPct: 470, label: 'Cometa da Ruína' },
+        execucao_glacial: { powerPct: 480, label: 'Execução Glacial' },
+        vendaval_interior: { scalesWithAtk: true, atkPctPerLv: 0.01, extraHitPerLv: 0.006, label: 'Vendaval Interior' },
+        palma_da_mare: { subclass: 'mestre_das_mares', kind: 'damage', label: 'Palma da Maré' },
+        onda_quebrante: { subclass: 'mestre_das_mares', kind: 'damage', label: 'Onda Quebrante' },
+        maremoto: { subclass: 'mestre_das_mares', kind: 'exclusive', label: 'Maremoto' },
+        abraco_do_abismo: { subclass: 'mestre_das_mares', kind: 'evolved', label: 'Abraço do Abismo' },
+        pressao_abissal: { subclass: 'mestre_das_mares', kind: 'evolved', label: 'Pressão Abissal' },
+        punho_do_dragao: { subclass: 'monge_do_dragao', kind: 'damage', label: 'Punho do Dragão' },
+        furia_do_dragao: { subclass: 'monge_do_dragao', kind: 'exclusive', label: 'Fúria do Dragão' },
+        dragao_ascendente: { subclass: 'monge_do_dragao', kind: 'evolved', label: 'Dragão Ascendente' },
+        rasteira_da_ressaca: { subclass: 'mestre_das_mares', kind: 'damage', label: 'Rasteira da Ressaca' },
+        quebra_mar: { subclass: 'mestre_das_mares', kind: 'damage', label: 'Quebra-Mar' },
+        punhos_do_abismo: { subclass: 'mestre_das_mares', kind: 'damage', label: 'Punhos do Abismo' },
+        investida_do_dragao: { subclass: 'monge_do_dragao', kind: 'damage', label: 'Investida do Dragão' },
+      },
+      subclassBalance: {
+        up: ['pistoleira_da_fronteira', 'lamina_fantasma', 'ninja_das_sombras', 'mestre_das_feras', 'lamina_do_ocaso', 'mestre_das_mares'],
+        adjusted: ['tempestario', 'marionetista', 'bruxa_da_nevoa', 'ceifador_de_almas', 'piromante'],
+        upWeight: 1.04,
+        adjustedWeight: 0.98,
+      },
+      wbInterruptWindow: {
+        holdSkillsBonus: 1.60,
+        autoBonus: 1.00,
+        durationSec: 6,
+      },
+      guildVein: {
+        maxGalleries: 20,
+        dailyWindowMinutes: 120,
+        dailyWindowSec: 7200,
+        maxDailyChests: 2,
+        chestIntervalSec: 3600,
+        maxWeeklyElos: 2,
+        eloIntervalSec: 18000,
+      },
     },
     reforgePriorityWeights: {
       dps: {
@@ -186,9 +261,10 @@
       softExcessDecay: 0.15,
     },
     modeSimWeights: {
-      farm:   { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06 },
-      wb:     { dps: 1.00, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.08 },
-      depths: { dps: 0.78, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.34 },
+      farm:   { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06, move: 0.08 },
+      wb:     { dps: 1.00, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.08, move: 0.00 },
+      boss:   { dps: 1.00, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.08, move: 0.00 },
+      depths: { dps: 0.78, drop: 0.00, gold: 0.00, xp: 0.00, surv: 0.34, move: 0.00 },
     },
     refineProtection: {
       defaultMinLevel: 10,
@@ -412,8 +488,11 @@
     const aspdOv = Number(ov.aspd ?? fx.passiveAspdOverflow ?? st.passiveAspdOverflow ?? 0);
     const critOv = Number(ov.crit ?? fx.passiveCritOverflow ?? st.passiveCritOverflow ?? 0);
     const critDmgOv = Number(ov.critDmg ?? fx.passiveCritDmgOverflow ?? st.passiveCritDmgOverflow ?? 0);
-    const aspdEff = effectiveStatCap('aspd', hero, Math.max(0.1, Number(st.aspd || 1)), aspdOv);
-    const critEff = effectiveStatCap('crit', hero, Number(st.crit || 0), critOv);
+    const liveCaps = (st.caps && typeof st.caps === 'object') ? st.caps : null;
+    const aspdBaseEff = effectiveStatCap('aspd', hero, Math.max(0.1, Number(st.aspd || 1)), aspdOv);
+    const aspdEff = (liveCaps && Number.isFinite(Number(liveCaps.aspd)) && aspdOv <= 0) ? Math.min(aspdBaseEff, Number(liveCaps.aspd)) : aspdBaseEff;
+    const critBaseEff = effectiveStatCap('crit', hero, Number(st.crit || 0), critOv);
+    const critEff = (liveCaps && Number.isFinite(Number(liveCaps.crit)) && critOv <= 0) ? Math.min(critBaseEff, Number(liveCaps.crit)) : critBaseEff;
     const critMulEff = effectiveStatCap('critDmg', hero, 1.5 + Number(fx.critDmg || 0), critDmgOv);
     const extraHitCap = getClassCap('extraHit', hero);
     const extraHitEff = Math.min(Number.isFinite(extraHitCap) ? extraHitCap : 0.6, Math.max(0, Number(fx.extraHit || 0)));
@@ -437,11 +516,41 @@
     const s = Number.isFinite(Number(scoreDeltaPct)) ? Number(scoreDeltaPct) : 0;
     return n * Number(sc.netDpsWeight ?? 0.75) + s * Number(sc.scoreWeight ?? 0.25);
   }
+  function classifyComparisonDelta(deltaPct) {
+    const thr = Number((BALANCE_CONFIG && BALANCE_CONFIG.scoring && BALANCE_CONFIG.scoring.nearlyEqualThresholdPct) ?? 1.0);
+    const n = Number.isFinite(Number(deltaPct)) ? Number(deltaPct) : 0;
+    if (Math.abs(n) < thr) {
+      return {
+        kind: 'nearly_equal',
+        thresholdPct: thr,
+        deltaPct: +n.toFixed(2),
+        label: (typeof L === 'function') ? L('Quase igual', 'Nearly equal') : 'Quase igual',
+      };
+    }
+    if (n > 0) {
+      return {
+        kind: 'better',
+        thresholdPct: thr,
+        deltaPct: +n.toFixed(2),
+        label: (typeof L === 'function') ? L('Melhor', 'Better') : 'Melhor',
+      };
+    }
+    return {
+      kind: 'worse',
+      thresholdPct: thr,
+      deltaPct: +n.toFixed(2),
+      label: (typeof L === 'function') ? L('Pior', 'Worse') : 'Pior',
+    };
+  }
   function formatDpsDelta(netPct, scorePct = null, opts = null) {
     const n = Number.isFinite(Number(netPct)) ? Number(netPct) : 0;
     const sTxt = (x) => `${x >= 0 ? '+' : ''}${x.toFixed(1)}%`;
     const unit = (typeof L === 'function') ? L('DPS líq.', 'net DPS') : 'DPS líq.';
     let out = `${sTxt(n)} ${unit}`;
+    if (opts && opts.classifyNearEqual) {
+      const cls = classifyComparisonDelta(n);
+      if (cls.kind === 'nearly_equal') out += ` (${cls.label})`;
+    }
     if (opts && opts.withScore && scorePct != null && Number.isFinite(Number(scorePct))) {
       out += ` · ${sTxt(Number(scorePct))} score`;
     }
@@ -2227,7 +2336,7 @@
     ['refine cost (above +9)', /=e=>1\+\.5\*Math\.max\(0,e-9\)/],
     ['refine cost (curve)', /=e=>1\+(?:\.04|[\w$]+)\*Math\.max\(0,e-3\)(?:\*\*2|\*Math\.max\(0,e-3\))/], // since 12/15 written a*a with .04 in its own constant
     ['ascension cost', /Math\.round\(400\*n\*n\*[\w$]+\(t\.reqLevel\)\)/],
-    ['ore price', /let r=60\*t;return n\.gold<r/],
+    ['ore price', /let ([\w$]+)=60\*t;(?:return n\.gold<\1|if\(n\.gold<\1\)return`Ouro insuficiente`)/],
     // since 12/14 the ★ part is divided for every rarity step up (XFER_DIV), ascension effects stay where they are (refine unchanged)
     ['transfer rule', /=\[1,2\.5,2\.5,4,2\.5,3,3\];function [\w$]+\(e,t\)\{let n=1;for\(let r=e\.rarity\+1;r<=t\.rarity;r\+\+\)n\/=[\w$]+\[r\]\?\?3;return n\}[\s\S]{0,300}?\{let r=n\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\);return\{\.\.\.t,stars:i,refine:a,effects:\[\.\.\.t\.effects\?\?\[\]\]\}/],
     // …and only from an item of the same map as the new one or later (itemMap), never a Unique one (xferOk)
@@ -2271,15 +2380,31 @@
   async function checkGameVersion(raw, src) {
     const wm = raw.match(/worker-[\w-]+\.js/);
     const ver = src.split('/').pop() + ' + ' + (wm ? wm[0] : '?');
+    const checksSig = WORKER_CHECKS.map(([l, r]) => l + ':' + r.source).join('|') + '||' + GAME_CMDS.join(',');
     const prev = lsGet('sfOtim.gameCheck', null);
-    if (prev && prev.ver === ver && prev.script === VERSION) { GAME_RISK = prev.ok ? null : prev.fails.join(', '); return; }
+    if (prev && prev.ver === ver && prev.script === VERSION && prev.ok && prev.checksSig === checksSig) {
+      GAME_RISK = null;
+      SELF_FAIL = SELF_FAIL.filter((f) => !/^game rules and commands(?::|$)/.test(f));
+      const stPrev = lsGet('sfo.selfTest', null);
+      if (stPrev && Array.isArray(stPrev.fails) && stPrev.fails.some((f) => /^game rules and commands(?::|$)/.test(f))) {
+        try { localStorage.removeItem('sfo.selfTest'); } catch (_) { /* ignore */ }
+      }
+      return;
+    }
     let w = null;
     try { if (wm) { const r = await fetch(new URL('/assets/' + wm[0], location.href), { cache: 'no-cache' }); const t = await r.text(); if (r.ok && !/^\s*</.test(t)) w = t; } } catch (_) { /* network */ }
     if (!w) return; // couldn't download it (game switching versions right now?): check on the next load
     const fails = WORKER_CHECKS.filter(([, re]) => !re.test(w)).map(([label]) => label)
       .concat(GAME_CMDS.filter((c) => !w.includes('case`' + c + '`:')).map((c) => 'command ' + c));
-    lsSet('sfOtim.gameCheck', { ver, script: VERSION, ok: !fails.length, fails, at: Date.now() });
+    lsSet('sfOtim.gameCheck', { ver, script: VERSION, checksSig, ok: !fails.length, fails, at: Date.now() });
     GAME_RISK = fails.length ? fails.join(', ') : null;
+    if (!GAME_RISK) {
+      SELF_FAIL = SELF_FAIL.filter((f) => !/^game rules and commands(?::|$)/.test(f));
+      const stPrev = lsGet('sfo.selfTest', null);
+      if (stPrev && Array.isArray(stPrev.fails) && stPrev.fails.some((f) => /^game rules and commands(?::|$)/.test(f))) {
+        try { localStorage.removeItem('sfo.selfTest'); } catch (_) { /* ignore */ }
+      }
+    }
     if (prev && prev.ver !== ver) {
       const msg = fails.length
         ? `The game updated and changed: ${GAME_RISK}. Automatic forge, transfer, reforge and cleanup are stopped until the script is updated.`
@@ -2313,9 +2438,9 @@
     return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
   }
   async function selfTest(force) {
-    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st2';
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st3';
     const prev = lsGet('sfo.selfTest', null);
-    if (!force && prev && prev.key === key && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = prev.fails || []; return prev; }
+    if (!force && prev && prev.key === key && !(prev.fails && prev.fails.length) && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = []; return prev; }
     const s = liveSave(); if (!s || !GAME) return null;
     const roles = loadRoles(), focus = lsGet(LS.focus, 'caca'), fails = [], ok = [];
     const t = async (name, fn) => { try { const r = await fn(); if (r) fails.push(`${name}: ${r}`); else ok.push(name); } catch (e) { fails.push(`${name}: ${e.message}`); } };
@@ -2618,9 +2743,11 @@
     // (Dec 16 update: the owned-pet set is built once first, `let n=X(e);return e.pets.filter(e=>…&&!n.has(…`)
     opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(e\);)?return e\.pets\.filter\(([\w$])=>\2\.uid!==t\.uid&&\2\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
     opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
+    if (!names.SPECIES) opt(/([\w$]+)=\{salamandra_de_brasa:\{id:`salamandra_de_brasa`/g, 'pet species fallback', (m) => { names.SPECIES = m[1]; });
     // what a pet gives at a rarity (farm bonuses; combat from Legendary)
     // (the Dec 2026 update put an elemental-pet branch before the loop: elemental species give elemental damage only)
     opt(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[e\],r=\{\};if\(!n\)return r;(?:if\(n\.element\)\{[\s\S]{0,240}?,r\})?for\(let\[e,i\]of Object\.entries\(n\.util\)\)/g, 'pet bonuses', (m) => { names.petStats = m[1]; });
+    opt(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\);if\(!t\)return [\w$]+\(e\.speciesId,e\.rarity\);let n=\{elemDmgPct:t\.dmg\}/g, 'pet instance bonuses', (m) => { names.petStatsOf = m[1]; });
     // Expeditions (Dec 18): the game's own preview (power vs the recommended power, odds, rewards), slots, open
     // missions, and the Outpost's unspent points and upgrade tracks
     opt(/function ([\w$]+)\(e,t\)\{if\(![\w$]+\(e\)\)return`Vença o Boss do mapa 5 para abrir as expedições`;/g, 'expedition preview', (m) => { names.expPrev = m[1]; });
@@ -2693,7 +2820,7 @@
       }
     } catch (_) { /* optional known material scan */ }
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
-    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
+    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'petStatsOf', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
     }
     log('formulas loaded', src, names);
@@ -3645,16 +3772,17 @@
     const primary = (clsDef && clsDef.primary) || null;
     const magic = isHeroMagic(hero, s);
 
-    const critBaseCap = getClassCap('crit', hero);
+    const liveCaps = (s.caps && typeof s.caps === 'object') ? s.caps : null;
+    const critBaseCap = (liveCaps && Number.isFinite(Number(liveCaps.crit))) ? Number(liveCaps.crit) : getClassCap('crit', hero);
     const critCap = effectiveStatCap('crit', hero, Number.isFinite(critBaseCap) ? critBaseCap : 0.75, fx.passiveCritOverflow || s.passiveCritOverflow || 0) || 0.75;
-    const aspdBaseCap = getClassCap('aspd', hero);
+    const aspdBaseCap = (liveCaps && Number.isFinite(Number(liveCaps.aspd))) ? Number(liveCaps.aspd) : getClassCap('aspd', hero);
     const aspdCap = effectiveStatCap('aspd', hero, Number.isFinite(aspdBaseCap) ? aspdBaseCap : 3.0, fx.passiveAspdOverflow || 0) || 3.0;
-    const evadeBaseCap = Math.min(getClassCap('evade', hero), 0.50);
+    const evadeBaseCap = (liveCaps && Number.isFinite(Number(liveCaps.evade))) ? Number(liveCaps.evade) : getClassCap('evade', hero);
     const evadeCap = effectiveStatCap('evade', hero, Number.isFinite(evadeBaseCap) ? evadeBaseCap : 0.50, fx.passiveEvadeOverflow || 0) || 0.50;
     const cdrItemCap = Math.min(getClassCap('cdr', hero), 0.50);
     const cdrTotalCap = effectiveStatCap('cdr', hero, 0.625, fx.passiveCdrOverflow || 0) || 0.625;
     const lifestealCap = Math.min(getClassCap('lifesteal', hero), 0.30);
-    const elemResCap = Math.min(getClassCap('elemRes', hero), 0.75);
+    const elemResCap = (liveCaps && Number.isFinite(Number(liveCaps.res))) ? Number(liveCaps.res) : Math.min(getClassCap('elemRes', hero), 0.75);
 
     const curCrit = Math.max(0, Number(s.crit || 0));
     const curAspd = Math.max(0, Number(s.aspd || 0));
@@ -3673,14 +3801,19 @@
     const evadeAtCap = curEvade >= evadeCap - 1e-4;
     const cdrAtCap = curCdrTotal >= cdrTotalCap - 0.005;
 
+    const critRatio = Math.max(0, Math.min(1, curCrit / Math.max(0.01, critCap)));
+    const aspdRatio = Math.max(0, Math.min(1, curAspd / Math.max(0.1, aspdCap)));
+    const evadeRatio = Math.max(0, Math.min(1, curEvade / Math.max(0.01, evadeCap)));
+    // Smooth diminishing returns near class cap for SOR (crit) and AGI (aspd/evade)
+    const sorDR = critAtCap ? 1.0 : (critRatio > 0.75 ? 0.35 + ((critRatio - 0.75) / 0.25) * 0.60 : critRatio * 0.45);
+    const agiDR = (aspdAtCap && evadeAtCap) ? 0.95 : (aspdAtCap ? (prio === 'dps' ? 0.90 : 0.45 + evadeRatio * 0.40) : (aspdRatio > 0.80 ? ((aspdRatio - 0.80) / 0.20) * 0.45 : 0.0));
+
     // 0.0 = uncapped / useful, 1.0 = completely saturated / zero marginal gain
     const saturation = {
-      sor: critAtCap ? 1.0 : +Math.max(0, Math.min(0.95, curCrit / Math.max(0.01, critCap))).toFixed(3),
+      sor: +sorDR.toFixed(3),
       agi: primary === 'agi'
-        ? (aspdAtCap ? 0.25 : 0.0)
-        : (prio === 'dps'
-          ? (aspdAtCap ? 0.90 : 0.0)
-          : ((aspdAtCap && evadeAtCap) ? 0.95 : (aspdAtCap ? 0.45 : (evadeAtCap ? 0.35 : 0.0)))),
+        ? (aspdAtCap ? 0.25 : +(agiDR * 0.45).toFixed(3))
+        : +agiDR.toFixed(3),
       des: primary === 'des'
         ? 0.0
         : (cdrAtCap ? 0.85 : +Math.max(0, Math.min(0.60, (curCdrTotal / Math.max(0.01, cdrTotalCap)) * 0.40)).toFixed(3)),
@@ -5018,12 +5151,29 @@
         if (!(r && r.error)) { await waitFor(() => (S.getState().save.materials.minerio_de_refino || 0) >= 1); done.oreDust = (done.oreDust || 0) + byDust; return true; }
       }
       if (!CFG.buyOre) return false;
+      const dailyOreCap = Number((BALANCE_CONFIG && BALANCE_CONFIG.patchRefs && BALANCE_CONFIG.patchRefs.dailyOreCap) || 1000);
+      const dayNum = Math.floor((Date.now() - 108e5) / 86400e3);
+      const dailyUsed = (sv.daily && sv.daily.day === dayNum && sv.daily.used && Number(sv.daily.used.minerio)) || 0;
+      const dailyLeft = Math.max(0, dailyOreCap - dailyUsed);
       const afford = Math.floor((sv.gold - CFG.forgeReserve) / CFG.orePrice);
-      const n = Math.min(Math.max(1, Math.ceil(need - have)), afford);
+      const n = Math.min(Math.max(1, Math.ceil(need - have)), afford, dailyLeft);
       if (n < 1) return false;
       status(`Buying ${n} ore…`);
-      const r = await send({ type: 'buyOre', n });
-      if (r && r.error) { errs.push(`buy ore: ${r.error}`); return false; }
+      let r = await send({ type: 'buyOre', n });
+      if (r && r.error) {
+        const mRem = String(r.error).match(/comprar mais (\d+)/i);
+        const retryN = mRem ? Math.min(n - 1, Number(mRem[1]), afford) : 0;
+        if (retryN >= 1) {
+          r = await send({ type: 'buyOre', n: retryN });
+          if (!(r && r.error)) {
+            await waitFor(() => (S.getState().save.materials.minerio_de_refino || 0) >= 1);
+            done.oreBought += retryN;
+            return (S.getState().save.materials.minerio_de_refino || 0) >= 1;
+          }
+        }
+        errs.push(`buy ore: ${r.error}`);
+        return false;
+      }
       await waitFor(() => (S.getState().save.materials.minerio_de_refino || 0) >= 1);
       done.oreBought += n;
       return (S.getState().save.materials.minerio_de_refino || 0) >= 1;
@@ -13860,7 +14010,7 @@
       const dupCls = Object.entries(clsCounts).find(([, n]) => n >= 2);
       if (dupCls) { groupBonus = `${dupCls[1]}× ${dupCls[0]}`; groupMul = gbCfg.class2; }
     }
-    const rxCfg = BALANCE_CONFIG.reactions || { derreter: 1.12, vaporizar: 1.10, sobrecarga: 1.09, eletrocutar: 1.08, congelar: 1.06, eclipse: 1.10, cristalizar: 1.04 };
+    const rxCfg = BALANCE_CONFIG.reactions || { derreter: 1.12, vaporizar: 1.10, sobrecarga: 1.09, eletrocutar: 1.08, congelar: 1.06, eclipse: 1.10, gravidade: 1.09, estilhacar: 1.08, julgamento: 1.07, cristalizar: 1.04 };
     const reactions = [];
     let reactMul = 1;
     const hasPair = (a, b) => elSet.has(a) && elSet.has(b);
@@ -13870,6 +14020,9 @@
     if (hasPair('agua', 'raio')) { reactions.push('Eletrocutar (Água+Raio)'); reactMul *= rxCfg.eletrocutar; }
     if (hasPair('agua', 'gelo')) { reactions.push('Congelar (Água+Gelo)'); reactMul *= rxCfg.congelar; }
     if (hasPair('luz', 'sombra')) { reactions.push('Eclipse / Brecha (Luz+Sombra)'); reactMul *= rxCfg.eclipse; }
+    if (hasPair('terra', 'sombra')) { reactions.push('Gravidade (Terra+Sombra)'); reactMul *= (rxCfg.gravidade ?? 1.09); }
+    if (hasPair('gelo', 'terra')) { reactions.push('Estilhaçar (Gelo+Terra)'); reactMul *= (rxCfg.estilhacar ?? 1.08); }
+    if (hasPair('terra', 'luz')) { reactions.push('Julgamento (Terra+Luz)'); reactMul *= (rxCfg.julgamento ?? 1.07); }
     if (elSet.has('terra') && els.some((e) => e !== 'terra')) { reactions.push('Cristalizar (Terra)'); reactMul *= rxCfg.cristalizar; }
 
     // Brecha: +60% de vulnerabilidade por 6 s em Alfa/Boss/WB, respeitando o teto de 4% no dano próprio da reação
@@ -13886,9 +14039,15 @@
 
     const sv = save || liveSave();
     const rl = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
+    const prCfg = (BALANCE_CONFIG && BALANCE_CONFIG.patchRefs) || {};
+    const sbCfg = prCfg.subclassBalance || {};
+    const sbUp = new Set(Array.isArray(sbCfg.up) ? sbCfg.up : []);
+    const sbAdj = new Set(Array.isArray(sbCfg.adjusted) ? sbCfg.adjusted : []);
+    const wbWinCfg = prCfg.wbInterruptWindow || { holdSkillsBonus: 1.60, autoBonus: 1.00, durationSec: 6 };
     let grossTotal = 0, netTotal = 0, wastedSum = 0, wastedCount = 0;
     const resistBadges = [];
     const wastedWarnings = [];
+    const patchNotes = [];
     for (const h of hs) {
       let baseDps = 1000 * Math.pow(1 + (h.baseLevel || 1) / 20, 1.35) * (1 + (h.rarity || 0) * 0.35);
       let rawEff = baseDps;
@@ -13910,10 +14069,20 @@
           }
         }
       } catch (_) { /* usa heurística */ }
+      const subId = String(h.subclassId || '').toLowerCase();
+      let subMul = 1.0;
+      if (subId && sbUp.has(subId)) subMul = Number(sbCfg.upWeight || 1.04);
+      else if (subId && sbAdj.has(subId)) subMul = Number(sbCfg.adjustedWeight || 0.98);
       const { mul, tag } = heroElemMult(h, target);
-      grossTotal += rawEff;
-      netTotal += baseDps * mul;
+      grossTotal += rawEff * subMul;
+      netTotal += baseDps * subMul * mul;
       if (tag) resistBadges.push(tag);
+    }
+    if (mode === 'wb') {
+      patchNotes.push(L(
+        `Janela WB: Segurar skills +${Math.round(wbWinCfg.holdSkillsBonus * 100)}% (${wbWinCfg.durationSec}s) · Auto +${Math.round(wbWinCfg.autoBonus * 100)}%`,
+        `WB window: Hold skills +${Math.round(wbWinCfg.holdSkillsBonus * 100)}% (${wbWinCfg.durationSec}s) · Auto +${Math.round(wbWinCfg.autoBonus * 100)}%`
+      ));
     }
     grossTotal *= groupMul * reactMul;
     netTotal *= groupMul * reactMul * brechaMul;
@@ -13926,6 +14095,8 @@
       groupBonus,
       reactions,
       brechaNote,
+      patchNotes,
+      wbInterruptWindow: mode === 'wb' ? wbWinCfg : null,
       resistBadges,
     };
   }
@@ -17891,42 +18062,307 @@
   };
   let DEPTHS_WALL_STATE = null;
 
-  function getPetStatsSafe(pet) {
-    const out = { dropPct: 0, goldPct: 0, xpPct: 0, atkPct: 0, critPct: 0, hpPct: 0, defPct: 0, elemPct: 0, element: '', name: (pet && (pet.name || pet.speciesId)) || 'Pet' };
-    if (!pet) return out;
-    const sp = (GAME && GAME.SPECIES && GAME.SPECIES[pet.speciesId]) || null;
-    if (sp && sp.name) out.name = sp.name;
-    if (sp && sp.element) out.element = normEl(sp.element);
-    let raw = null;
-    try {
-      if (GAME && typeof GAME.petStats === 'function') raw = GAME.petStats(pet.speciesId, pet.rarity || 0);
-    } catch (_) { raw = null; }
-    const mergeObj = (o, scale = 1) => {
-      if (!o || typeof o !== 'object') return;
-      if (Number.isFinite(Number(o.dropPct))) out.dropPct += Number(o.dropPct) * scale;
-      if (Number.isFinite(Number(o.drop))) out.dropPct += Number(o.drop) * scale;
-      if (Number.isFinite(Number(o.goldPct))) out.goldPct += Number(o.goldPct) * scale;
-      if (Number.isFinite(Number(o.gold))) out.goldPct += Number(o.gold) * scale;
-      if (Number.isFinite(Number(o.xpPct))) out.xpPct += Number(o.xpPct) * scale;
-      if (Number.isFinite(Number(o.xp))) out.xpPct += Number(o.xp) * scale;
-      if (Number.isFinite(Number(o.atkPct))) out.atkPct += Number(o.atkPct) * scale;
-      if (Number.isFinite(Number(o.matkPct))) out.atkPct += Number(o.matkPct) * scale;
-      if (Number.isFinite(Number(o.critPct))) out.critPct += Number(o.critPct) * scale;
-      if (Number.isFinite(Number(o.crit))) out.critPct += Number(o.crit) * scale;
-      if (Number.isFinite(Number(o.hpPct))) out.hpPct += Number(o.hpPct) * scale;
-      if (Number.isFinite(Number(o.defPct))) out.defPct += Number(o.defPct) * scale;
-      if (Number.isFinite(Number(o.elemPct))) out.elemPct += Number(o.elemPct) * scale;
-      if (Number.isFinite(Number(o.elemDmg))) out.elemPct += Number(o.elemDmg) * scale;
-      if (Number.isFinite(Number(o.dmgPct))) out.elemPct += Number(o.dmgPct) * scale;
+  // ----------------------------------------- Complete Pet Catalog Fallback (24 Elemental + Immortal / Special)
+  // Mirrors worker.js formulas so getPetStatsSafe resolves accurately even offline or before iframe init.
+  const PET_ELEM_EXTRA_RANGES = {
+    critico: [0.12, 0.18],
+    duplo: [0.04, 0.06],
+    ritmo: [0.04, 0.06],
+    folego: [0.08, 0.12],
+    perfurar: [0.06, 0.09],
+    vantagem: [0.08, 0.12],
+    cacador: [0.08, 0.12],
+    executor: [0.12, 0.18],
+  };
+  const PET_ELEM_EXTRA_KEY = {
+    critico: 'critDmg',
+    duplo: 'extraHit',
+    ritmo: 'cdr',
+    folego: 'spRegen',
+    perfurar: 'pen',
+    vantagem: 'adv',
+    cacador: 'hunt',
+    executor: 'exec',
+  };
+  const PET_ELEM_DMG_RANGES = [[0.017, 0.023], [0.025, 0.035], [0.042, 0.058], [0.066, 0.092], [0.094, 0.13], [0.133, 0.187], [0.2, 0.28]];
+  const PET_ELEM_EXTRA_SCALE = [0, 0, 0, 1 / 3, 0.467, 2 / 3, 1];
+  const PET_UTIL_SCALE = [1, 1.5, 2.2, 3, 4, 5.5, 7];
+  const PET_COMBAT_SCALE = [0, 0, 0, 1, 1.4, 2, 3];
+  const PET_UTIL_ADJ = { dropPct: 0.7 / 3 / 0.28, xpPct: 0.7 / 3 / 0.28 };
+  const PET_COMBAT_ADJ = { atkPct: 0.75 };
+  const PET_COMBAT_UNSCALED = new Set(['raposa_lunar', 'lebre_de_geada']);
+  const PET_LEGACY_ALIAS = {
+    salamandra: 'salamandra_de_brasa',
+    tartaruga: 'tatu_de_musgo',
+    coruja: 'corvo_da_nevoa',
+    raposa: 'raposa_lunar',
+    sapo: 'sapo_esporo',
+    fada: 'mariposa_da_aurora',
+  };
+  const PET_ELEM_LIST = [
+    ['gato_da_caldeira', 'Gato da Caldeira', 'fogo', 'critico'],
+    ['tucano_de_lava', 'Tucano de Lava', 'fogo', 'duplo'],
+    ['golem_de_magma', 'Golem de Magma', 'fogo', 'perfurar'],
+    ['medusa_de_espuma', 'Medusa de Espuma', 'agua', 'executor'],
+    ['axolote_de_coral', 'Axolote de Coral', 'agua', 'ritmo'],
+    ['baleia_da_garoa', 'Baleia da Garoa', 'agua', 'cacador'],
+    ['lobo_das_neves', 'Lobo das Neves', 'gelo', 'cacador'],
+    ['pinguim_polar', 'Pinguim Polar', 'gelo', 'executor'],
+    ['quelonio_de_cristal', 'Quelônio de Cristal', 'gelo', 'perfurar'],
+    ['rino_de_jaspe', 'Rino de Jaspe', 'terra', 'perfurar'],
+    ['panda_de_bambu', 'Panda de Bambu', 'terra', 'cacador'],
+    ['brotinho_de_pedra', 'Brotinho de Pedra', 'terra', 'folego'],
+    ['beija_flor_do_sul', 'Beija-flor do Sul', 'vento', 'folego'],
+    ['esquilo_da_brisa', 'Esquilo da Brisa', 'vento', 'duplo'],
+    ['silfo_do_dente_de_leao', 'Silfo do Dente-de-leão', 'vento', 'ritmo'],
+    ['lince_voltaico', 'Lince Voltaico', 'raio', 'duplo'],
+    ['abelha_de_ambar', 'Abelha de Âmbar', 'raio', 'critico'],
+    ['cumulo_trovejante', 'Cúmulo Trovejante', 'raio', 'vantagem'],
+    ['estrela_peregrina', 'Estrela Peregrina', 'luz', 'vantagem'],
+    ['coruja_do_alvorecer', 'Coruja do Alvorecer', 'luz', 'critico'],
+    ['ponei_do_sol', 'Pônei do Sol', 'luz', 'folego'],
+    ['morcego_do_eclipse', 'Morcego do Eclipse', 'sombra', 'ritmo'],
+    ['aranha_do_veu', 'Aranha do Véu', 'sombra', 'executor'],
+    ['fantasma_do_breu', 'Fantasma do Breu', 'sombra', 'vantagem'],
+  ];
+  const PET_CATALOG_FALLBACK = {
+    salamandra_de_brasa: { id: 'salamandra_de_brasa', name: 'Salamandra de Brasa', util: { movePct: 0.03 }, combat: { atkPct: 0.08 } },
+    tatu_de_musgo: { id: 'tatu_de_musgo', name: 'Tatu de Musgo', util: { goldPct: 0.03 }, combat: { defPct: 0.07, hpPct: 0.07 } },
+    corvo_da_nevoa: { id: 'corvo_da_nevoa', name: 'Corvo da Névoa', util: { xpPct: 0.03 }, combat: { critPct: 0.03 } },
+    raposa_lunar: { id: 'raposa_lunar', name: 'Raposa Lunar', util: { dropPct: 0.03 }, combat: { atkPct: 0.05 } },
+    sapo_esporo: { id: 'sapo_esporo', name: 'Sapo Esporo', util: { goldPct: 0.04 }, combat: { hpPct: 0.10 } },
+    mariposa_da_aurora: { id: 'mariposa_da_aurora', name: 'Mariposa da Aurora', util: { movePct: 0.03 }, combat: { regen: 0.006 } },
+    pompom: { id: 'pompom', name: 'Pompom', util: { xpPct: 0.04 }, combat: { hpPct: 0.08 } },
+    gargula_de_onix: { id: 'gargula_de_onix', name: 'Gárgula de Ônix', util: { goldPct: 0.03 }, combat: { defPct: 0.10 } },
+    caracol_do_breu: { id: 'caracol_do_breu', name: 'Caracol do Breu', util: { dropPct: 0.03 }, combat: { defPct: 0.05, hpPct: 0.05 } },
+    raia_espectral: { id: 'raia_espectral', name: 'Raia Espectral', util: { movePct: 0.04 }, combat: { critPct: 0.025 } },
+    lontra_da_mare: { id: 'lontra_da_mare', name: 'Lontra da Maré', util: { xpPct: 0.03 }, combat: { regen: 0.005 } },
+    lebre_de_geada: { id: 'lebre_de_geada', name: 'Lebre de Geada', util: { movePct: 0.04 }, combat: { atkPct: 0.05 } },
+    furao_centelha: { id: 'furao_centelha', name: 'Furão Centelha', util: { dropPct: 0.03 }, combat: { critPct: 0.03 } },
+    besouro_de_cobre: { id: 'besouro_de_cobre', name: 'Besouro de Cobre', util: { goldPct: 0.03 }, combat: { defPct: 0.06, atkPct: 0.04 } },
+    caranguejo_de_ambar: { id: 'caranguejo_de_ambar', name: 'Caranguejo de Âmbar', util: { goldPct: 0.04 }, combat: { defPct: 0.08 } },
+    ourico_de_amora: { id: 'ourico_de_amora', name: 'Ouriço de Amora', util: { xpPct: 0.03 }, combat: { defPct: 0.05, regen: 0.003 } },
+    lagartixa_de_ametista: { id: 'lagartixa_de_ametista', name: 'Lagartixa de Ametista', util: { dropPct: 0.04 }, combat: { critPct: 0.02, atkPct: 0.03 } },
+    bode_das_dunas: { id: 'bode_das_dunas', name: 'Bode das Dunas', util: { movePct: 0.03 }, combat: { hpPct: 0.08, atkPct: 0.03 } },
+    brasa_da_primeira_forja: { id: 'brasa_da_primeira_forja', name: 'Brasa, Grifo da Primeira Forja', util: { dropPct: 0.1 / 3, xpPct: 0.03, goldPct: 0.03, movePct: 0.02 }, combat: {} },
+    novebrasas: { id: 'novebrasas', name: 'Novebrasas', util: { dropPct: 0.02, goldPct: 0.02 }, combat: {} },
+    fenix_de_brasas: { id: 'fenix_de_brasas', name: 'Fênix de Brasas', util: { xpPct: 0.025, movePct: 0.015 }, combat: {} },
+    carneiro_da_aurora: { id: 'carneiro_da_aurora', name: 'Carneiro da Aurora', util: { xpPct: 0.02, goldPct: 0.02 }, combat: {} },
+    dragonete_do_zenite: { id: 'dragonete_do_zenite', name: 'Dragonete do Zênite', util: { dropPct: 0.025, xpPct: 0.02 }, combat: {} },
+    rebite_do_marco_zero: { id: 'rebite_do_marco_zero', name: 'Rebite, Javali do Marco Zero', util: { goldPct: 0.04, dropPct: 0.02 }, combat: { defPct: 0.06, critDmg: 0.05 } },
+    biscoito_de_gengibre: { id: 'biscoito_de_gengibre', name: 'Biscoito de Gengibre', util: { goldPct: 0.15 / 2.2 }, combat: {} },
+    rena_de_natal: { id: 'rena_de_natal', name: 'Rena de Natal', util: { xpPct: 0.1 / 3 / (0.7 / 3 / 0.28) }, combat: {} },
+  };
+  for (const [id, name, element, mark] of PET_ELEM_LIST) {
+    PET_CATALOG_FALLBACK[id] = { id, name, element, mark, util: {}, combat: {} };
+  }
+  const normPetLookup = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const resolvePetSpeciesDef = (speciesIdOrName) => {
+    const rawKey = String(speciesIdOrName || '').trim();
+    if (!rawKey) return null;
+    const aliased = PET_LEGACY_ALIAS[rawKey.toLowerCase()] || rawKey;
+    const liveSp = (typeof GAME !== 'undefined' && GAME && GAME.SPECIES) || null;
+    if (liveSp && liveSp[aliased]) return liveSp[aliased];
+    if (PET_CATALOG_FALLBACK[aliased]) return PET_CATALOG_FALLBACK[aliased];
+    const target = normPetLookup(rawKey);
+    if (!target) return null;
+    const searchMap = (map) => {
+      if (!map) return null;
+      for (const [k, v] of Object.entries(map)) {
+        if (!v) continue;
+        if (normPetLookup(k) === target || normPetLookup(v.id) === target || normPetLookup(v.name) === target) {
+          return Object.assign({ id: v.id || k }, v);
+        }
+      }
+      return null;
     };
-    if (raw && typeof raw === 'object') {
-      mergeObj(raw, 1);
-    } else if (sp) {
-      const rarScale = 1 + Math.max(0, Number(pet.rarity || 0)) * 0.25;
-      mergeObj(sp.util, rarScale);
-      if ((pet.rarity || 0) >= 3) mergeObj(sp.combat, rarScale);
-      if (sp.element && out.elemPct === 0) out.elemPct = 0.04 * rarScale;
+    return searchMap(liveSp) || searchMap(PET_CATALOG_FALLBACK);
+  };
+
+  function getPetStatsSafe(petOrName, rarityOverride = null) {
+    const out = {
+      speciesId: '',
+      name: 'Pet',
+      rarity: 0,
+      isElemental: false,
+      element: '',
+      mark: '',
+      dropPct: 0,
+      goldPct: 0,
+      xpPct: 0,
+      movePct: 0,
+      atkPct: 0,
+      critPct: 0,
+      critDmg: 0,
+      extraHit: 0,
+      cdr: 0,
+      spRegen: 0,
+      pen: 0,
+      adv: 0,
+      hunt: 0,
+      exec: 0,
+      elemDmgPct: 0,
+      elemPct: 0,
+      hpPct: 0,
+      defPct: 0,
+      regen: 0,
+      extras: [],
+    };
+    if (!petOrName) return out;
+
+    let petObj = null;
+    let sp = null;
+    if (typeof petOrName === 'string') {
+      sp = resolvePetSpeciesDef(petOrName);
+      if (!sp) {
+        out.name = petOrName;
+        return out;
+      }
+      out.speciesId = sp.id;
+      out.name = sp.name || sp.id;
+      // Check owned pets for highest-rarity instance when no explicit rarityOverride is given
+      if (rarityOverride == null) {
+        try {
+          const sv = (typeof liveSave === 'function') ? liveSave() : null;
+          const owned = (sv && Array.isArray(sv.pets)) ? sv.pets.filter((p) => p && (p.speciesId === sp.id || normPetLookup(p.name) === normPetLookup(petOrName))) : [];
+          if (owned.length) {
+            owned.sort((a, b) => (b.rarity || 0) - (a.rarity || 0));
+            petObj = owned[0];
+          }
+        } catch (_) { petObj = null; }
+      }
+      if (!petObj) {
+        const rar = rarityOverride != null ? Math.max(0, Math.min(6, Math.round(Number(rarityOverride)))) : 4; // Immortal default for name inspection
+        petObj = {
+          uid: 0,
+          speciesId: sp.id,
+          rarity: rar,
+          elem: sp.element ? { q: 0.5, x: sp.mark && rar >= 3 ? [{ k: sp.mark, q: 0.5 }] : [] } : undefined,
+        };
+      }
+    } else if (typeof petOrName === 'object') {
+      petObj = petOrName;
+      sp = resolvePetSpeciesDef(petObj.speciesId || petObj.id || petObj.name);
+      out.speciesId = (sp && sp.id) || petObj.speciesId || '';
+      out.name = (sp && sp.name) || petObj.name || out.speciesId || 'Pet';
+    } else {
+      return out;
     }
+
+    const fbSp = PET_CATALOG_FALLBACK[out.speciesId] || null;
+    const rarity = rarityOverride != null
+      ? Math.max(0, Math.min(6, Math.round(Number(rarityOverride))))
+      : Math.max(0, Math.min(6, Math.round(Number(petObj.rarity || 0))));
+    out.rarity = rarity;
+    out.element = normEl((sp && sp.element) || (fbSp && fbSp.element) || '');
+    out.mark = (sp && sp.mark) || (fbSp && fbSp.mark) || '';
+    out.isElemental = !!out.element;
+
+    const addStat = (k, v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n === 0) return;
+      switch (k) {
+        case 'dropPct': case 'drop': out.dropPct += n; break;
+        case 'goldPct': case 'gold': out.goldPct += n; break;
+        case 'xpPct': case 'xp': out.xpPct += n; break;
+        case 'movePct': case 'move': out.movePct += n; break;
+        case 'atkPct': case 'matkPct': out.atkPct += n; break;
+        case 'critPct': case 'crit': out.critPct += n; break;
+        case 'critDmg': out.critDmg += n; break;
+        case 'extraHit': out.extraHit += n; break;
+        case 'cdr': out.cdr += n; break;
+        case 'spRegen': out.spRegen += n; break;
+        case 'pen': out.pen += n; break;
+        case 'adv': out.adv += n; break;
+        case 'hunt': out.hunt += n; break;
+        case 'exec': out.exec += n; break;
+        case 'elemDmgPct': case 'elemPct': case 'elemDmg': case 'dmgPct': out.elemDmgPct += n; break;
+        case 'hpPct': out.hpPct += n; break;
+        case 'defPct': out.defPct += n; break;
+        case 'regen': out.regen += n; break;
+        default: break;
+      }
+    };
+
+    let usedLive = false;
+    try {
+      if (typeof GAME !== 'undefined' && GAME && typeof GAME.petStatsOf === 'function' && petObj.uid > 0) {
+        const rawInst = GAME.petStatsOf(Object.assign({}, petObj, { rarity }));
+        if (rawInst && typeof rawInst === 'object' && Object.keys(rawInst).length > 0) {
+          for (const [k, v] of Object.entries(rawInst)) addStat(k, v);
+          usedLive = true;
+        }
+      }
+    } catch (_) { usedLive = false; }
+
+    if (!usedLive) {
+      if (out.isElemental) {
+        const rRange = PET_ELEM_DMG_RANGES[rarity] || PET_ELEM_DMG_RANGES[0];
+        const qBase = (petObj.elem && Number.isFinite(Number(petObj.elem.q))) ? Math.max(0, Math.min(1, Number(petObj.elem.q))) : 0.5;
+        let baseElem = rRange[0] + (rRange[1] - rRange[0]) * qBase;
+        try {
+          if (typeof GAME !== 'undefined' && GAME && typeof GAME.petStats === 'function') {
+            const rawBase = GAME.petStats(out.speciesId, rarity);
+            if (rawBase && Number.isFinite(Number(rawBase.elemDmgPct)) && Number(rawBase.elemDmgPct) > 0 && !(petObj.elem && Number.isFinite(Number(petObj.elem.q)))) {
+              baseElem = Number(rawBase.elemDmgPct);
+            }
+          }
+        } catch (_) { /* use fallback formula */ }
+        addStat('elemDmgPct', baseElem);
+
+        const extraCount = Math.max(0, rarity - 2);
+        const extraScale = PET_ELEM_EXTRA_SCALE[rarity] || 0;
+        if (extraCount > 0 && extraScale > 0) {
+          const rawExtras = (petObj.elem && Array.isArray(petObj.elem.x) && petObj.elem.x.length > 0)
+            ? petObj.elem.x.slice(0, extraCount)
+            : (out.mark ? [{ k: out.mark, q: 0.5 }] : []);
+          for (const ex of rawExtras) {
+            if (!ex || !ex.k || !PET_ELEM_EXTRA_RANGES[ex.k]) continue;
+            const er = PET_ELEM_EXTRA_RANGES[ex.k];
+            const eq = Number.isFinite(Number(ex.q)) ? Math.max(0, Math.min(1, Number(ex.q))) : 0.5;
+            const val = (er[0] + (er[1] - er[0]) * eq) * extraScale;
+            const key = PET_ELEM_EXTRA_KEY[ex.k];
+            if (key) {
+              addStat(key, val);
+              out.extras.push({ k: ex.k, key, v: +val.toFixed(4) });
+            }
+          }
+        }
+      } else {
+        let gotFromLiveFn = false;
+        try {
+          if (typeof GAME !== 'undefined' && GAME && typeof GAME.petStats === 'function') {
+            const rawNon = GAME.petStats(out.speciesId, rarity);
+            if (rawNon && typeof rawNon === 'object' && Object.keys(rawNon).length > 0) {
+              for (const [k, v] of Object.entries(rawNon)) addStat(k, v);
+              gotFromLiveFn = true;
+            }
+          }
+        } catch (_) { gotFromLiveFn = false; }
+        if (!gotFromLiveFn) {
+          const src = (sp && (sp.util || sp.combat)) ? sp : fbSp;
+          if (src) {
+            const uMul = PET_UTIL_SCALE[rarity] || 1;
+            const cMul = PET_COMBAT_SCALE[rarity] || 0;
+            for (const [k, v] of Object.entries(src.util || {})) {
+              addStat(k, Number(v) * uMul * (PET_UTIL_ADJ[k] ?? 1));
+            }
+            if (rarity >= 3) {
+              for (const [k, v] of Object.entries(src.combat || {})) {
+                const adj = PET_COMBAT_UNSCALED.has(out.speciesId) ? 1 : (PET_COMBAT_ADJ[k] ?? 1);
+                addStat(k, Number(v) * cMul * adj);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Round cleanly for display & debugging while keeping full precision for math
+    for (const k of ['dropPct', 'goldPct', 'xpPct', 'movePct', 'atkPct', 'critPct', 'critDmg', 'extraHit', 'cdr', 'spRegen', 'pen', 'adv', 'hunt', 'exec', 'elemDmgPct', 'hpPct', 'defPct', 'regen']) {
+      out[k] = +Number(out[k] || 0).toFixed(4);
+    }
+    out.elemPct = out.elemDmgPct;
     return out;
   }
 
@@ -17957,10 +18393,12 @@
     const hs = (Array.isArray(heroesOverride) && heroesOverride.length) ? heroesOverride : (sv.heroes || []);
     const allPets = Array.isArray(sv.pets) ? sv.pets : [];
     const petByUid = new Map(allPets.filter((p) => p && p.uid != null).map((p) => [p.uid, p]));
+    const rl = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
 
     let rawDrop = 0, rawGold = 0, rawXp = 0;
     let petDrop = 0, petGold = 0, petXp = 0;
     let hasX5 = false;
+    const heroCaps = [];
     const virtHeroes = hs.map((h) => {
       if (!h) return h;
       const pUid = (petOverrideMap && petOverrideMap.has(h.uid)) ? petOverrideMap.get(h.uid) : h.petUid;
@@ -17972,12 +18410,28 @@
       if (!h) continue;
       let st = null;
       try { if (GAME && typeof GAME.X5 === 'function') st = GAME.X5(vSave, h); } catch (_) { st = null; }
+      const role = (typeof roleOf === 'function') ? roleOf(h, rl) : (h.classId === 'knight' ? 'tank' : h.classId === 'healer' ? 'heal' : 'dps');
       if (st) {
         hasX5 = true;
         rawDrop = Math.max(rawDrop, Number(st.dropBonus || 0));
         rawGold = Math.max(rawGold, Number(st.goldBonus || 0));
         const fxXp = Number((st.fx && st.fx.xp) || 0);
         rawXp = Math.max(rawXp, fxXp);
+        heroCaps.push({
+          uid: h.uid,
+          name: h.name,
+          level: Number(h.baseLevel || 1),
+          post96Penalty: false,
+          classId: h.classId || '',
+          subclassId: h.subclassId || '',
+          critCap: getClassCap('crit', h),
+          evadeCap: getClassCap('evade', h),
+          elemResCap: getClassCap('elemRes', h),
+          curCrit: +Number(st.crit || 0).toFixed(4),
+          curEvade: +Number(st.evade || 0).toFixed(4),
+          curAspd: +Number(st.aspd || 0).toFixed(3),
+          capProfile: detectHeroReforgeCaps(h, st, role),
+        });
       }
       if (h.petUid != null) {
         const pt = petByUid.get(h.petUid);
@@ -17994,7 +18448,6 @@
       rawGold = petGold;
       rawXp = petXp;
     } else {
-      // If GAME.X5 already includes equipped pet bonuses, only add delta when petOverrideMap was given without X5 reflecting petStats
       rawDrop = Math.max(rawDrop, petDrop);
       rawGold = Math.max(rawGold, petGold);
       rawXp = Math.max(rawXp, petXp);
@@ -18020,6 +18473,8 @@
       effectiveXp: +xp.effective.toFixed(4),
       xpOverflow: +xp.overflow.toFixed(4),
       atXpCap: xp.atCap,
+      heroCaps,
+      postLevel96PenaltyRemoved: true,
       petContribution: { dropPct: +petDrop.toFixed(4), goldPct: +petGold.toFixed(4), xpPct: +petXp.toFixed(4) },
       marginalDropValue: (deltaDrop) => {
         const before = applyFarmBonusCap(rawDrop, dropCap, excessDropW).weighted;
@@ -18032,12 +18487,18 @@
   function evaluatePetLoadoutForMode(save, mode = 'farm', heroesOverride = null, opts = null) {
     const sv = save || liveSave();
     const o = opts || {};
-    const m = (mode === 'wb' || mode === 'depths') ? mode : 'farm';
+    const m = (mode === 'wb' || mode === 'depths' || mode === 'boss') ? mode : 'farm';
+    const isBossMode = (m === 'wb' || m === 'boss');
+    const isFarm = m === 'farm';
     const wCfg = (BALANCE_CONFIG && BALANCE_CONFIG.modeSimWeights && BALANCE_CONFIG.modeSimWeights[m])
-      || (m === 'wb' ? { dps: 1.0, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.08 } : m === 'depths' ? { dps: 0.78, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.34 } : { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06 });
+      || (isBossMode
+        ? { dps: 1.0, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.08, move: 0.0 }
+        : m === 'depths'
+          ? { dps: 0.78, drop: 0.0, gold: 0.0, xp: 0.0, surv: 0.34, move: 0.0 }
+          : { dps: 0.65, drop: 0.35, gold: 0.10, xp: 0.12, surv: 0.06, move: 0.08 });
     const capsCfg = (BALANCE_CONFIG && BALANCE_CONFIG.farmBonusCaps) || { dropBonus: 1.0, goldBonus: 2.0, xpBonus: 2.0, excessDropWeight: 0.0, softExcessDecay: 0.15 };
-    if (!sv || !Array.isArray(sv.heroes) && !Array.isArray(heroesOverride)) {
-      return { at: Date.now(), mode: m, weights: wCfg, currentCaps: null, projectedCaps: null, assignments: [], changedCount: 0, estDpsDeltaPct: 0, summary: '' };
+    if (!sv || (!Array.isArray(sv.heroes) && !Array.isArray(heroesOverride))) {
+      return { at: Date.now(), mode: m, weights: wCfg, currentCaps: null, projectedCaps: null, assignments: [], rankings: [], changedCount: 0, estDpsDeltaPct: 0, summary: '' };
     }
     const hs = (Array.isArray(heroesOverride) && heroesOverride.length) ? heroesOverride : (sv.heroes || []);
     const allPets = Array.isArray(sv.pets) ? sv.pets.filter((p) => p && p.uid != null) : [];
@@ -18048,13 +18509,14 @@
         for (const u of ((r && r.petUids) || [])) expBusyPetUids.add(u);
       }
     } catch (_) { /* ignore */ }
+    // Evaluate the ENTIRE eligible pet pool (Immortal, non-elemental & all 24 elemental pets — zero hardcoded filter)
     const pool = allPets.filter((p) => !expBusyPetUids.has(p.uid));
     const currentCaps = computePartyBonusCaps(sv, hs, null);
     const petByUid = new Map(allPets.map((p) => [p.uid, p]));
     const roles = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
     const survBias = o.survBias ? Number(o.survBias) : 1.0;
+    const target = o.target || (typeof liveTargetForMode === 'function' ? liveTargetForMode(sv, isBossMode ? 'wb' : m, null) : null);
 
-    // Non-pet baseline drop/gold/xp approximation for accurate cap clamping
     const baseNonPetDrop = Math.max(0, currentCaps.rawDrop - currentCaps.petContribution.dropPct);
     const baseNonPetGold = Math.max(0, currentCaps.rawGold - currentCaps.petContribution.goldPct);
     const baseNonPetXp = Math.max(0, currentCaps.rawXp - currentCaps.petContribution.xpPct);
@@ -18063,57 +18525,164 @@
     let runningGold = baseNonPetGold;
     let runningXp = baseNonPetXp;
 
-    const scorePetForHero = (hero, pet) => {
+    const scorePetForHero = (hero, pet, runDrop, runGold, runXp) => {
       const ps = getPetStatsSafe(pet);
       const role = (typeof roleOf === 'function') ? roleOf(hero, roles) : 'dps';
+      const heroEl = normEl(hero && hero.element);
+      const tEls = target ? (Array.isArray(target.elements) && target.elements.length ? target.elements : (target.element ? [target.element] : [])) : [];
+      let stH = null;
       let capProf = null;
       try {
         if (GAME && typeof GAME.X5 === 'function') {
-          const stH = GAME.X5(sv, hero);
+          stH = GAME.X5(sv, hero);
           if (stH) capProf = detectHeroReforgeCaps(hero, stH, role, m === 'depths' ? 'balanced' : 'dps');
         }
-      } catch (_) { capProf = null; }
-      const critHeadroom = (capProf && capProf.headroom && Number.isFinite(capProf.headroom.crit)) ? Math.max(0, capProf.headroom.crit) : 1.0;
-      const effCrit = ps.critPct * (critHeadroom <= 0.005 ? 0.0 : Math.min(1, critHeadroom / Math.max(0.01, ps.critPct || 0.01)));
-      const elMatch = (ps.element && hero.element && normEl(ps.element) === normEl(hero.element)) ? 1.35 : 1.0;
-      const dpsVal = (ps.atkPct * 1.15 + effCrit * 1.10 + ps.elemPct * 1.25 * elMatch);
-      const survVal = (ps.hpPct * 0.9 + ps.defPct * 1.0) * (role === 'tank' ? 1.45 : role === 'heal' ? 1.15 : 0.85) * survBias;
+      } catch (_) { stH = null; capProf = null; }
+      const fxH = (stH && stH.fx) || {};
+      const magic = isHeroMagic(hero, stH);
+      const curCrit = stH ? Math.max(0, Number(stH.crit || 0)) : 0.25;
+      const curCritDmgBonus = stH ? Math.max(0, Number(fxH.critDmg || 0)) : 0.0;
+      const curExtraHit = stH ? Math.max(0, Number(fxH.extraHit || 0)) : 0.0;
+      const curCdrTotal = (capProf && capProf.current && Number.isFinite(capProf.current.cdrTotal)) ? capProf.current.cdrTotal : 0.0;
 
-      // Marginal drop/gold/xp clamped strictly by BALANCE_CONFIG.farmBonusCaps!
+      const critHeadroom = (capProf && capProf.headroom && Number.isFinite(capProf.headroom.crit)) ? Math.max(0, capProf.headroom.crit) : Math.max(0, 0.75 - curCrit);
+      const extraHitHeadroom = Math.max(0, (getClassCap('extraHit', hero) || 0.60) - curExtraHit);
+      const cdrHeadroom = (capProf && capProf.headroom && Number.isFinite(capProf.headroom.cdr)) ? Math.max(0, capProf.headroom.cdr) : Math.max(0, 0.625 - curCdrTotal);
+
+      // 1) Crit chance (clamped to class cap headroom) & crit damage
+      const effCrit = Math.min(ps.critPct, critHeadroom);
+      const critRateAfter = Math.min(1.0, Math.max(0.05, curCrit + effCrit));
+      const critMulBefore = 1 + curCrit * (0.5 + curCritDmgBonus);
+      const critMulAfter = 1 + critRateAfter * (0.5 + curCritDmgBonus + ps.critDmg);
+      const critGain = (critMulAfter / Math.max(1, critMulBefore)) - 1;
+
+      // 2) Hero elemental match (worker.js only applies elemental pet dmg to matching hero element)
+      const elemMatch = !!(ps.element && heroEl && ps.element === heroEl);
+      const effElemDmg = elemMatch ? ps.elemDmgPct : 0;
+
+      // 3) Target elemental advantage ('vantagem' / adv)
+      let advUptime = 0.35;
+      if (heroEl && tEls.length && typeof elemVs === 'function') {
+        advUptime = tEls.reduce((acc, te) => acc + (elemVs(heroEl, normEl(te)) > 1.05 ? 1 : 0), 0) / tEls.length;
+      }
+      const effAdv = ps.adv * advUptime;
+
+      // 4) Boss/Alfa hunter bonus ('cacador' / hunt)
+      const huntUptime = isBossMode ? 1.0 : (m === 'depths' ? 0.60 : 0.15);
+      const effHunt = ps.hunt * huntUptime;
+
+      // 5) Extra hit ('duplo' / extraHit), clamped to hero cap
+      const effExtraHitRaw = Math.min(ps.extraHit, extraHitHeadroom);
+      const basicShare = magic ? 0.40 : 0.65;
+      const effExtraHit = effExtraHitRaw * basicShare;
+
+      // 6) DEF pierce ('perfurar'), Execute ('executor'), CDR ('ritmo'), SP regen ('folego'), ATK%
+      const penFactor = isBossMode || m === 'depths' ? 0.55 : 0.35;
+      const effPen = ps.pen * penFactor;
+      const effExec = ps.exec * (isBossMode ? 0.30 : 0.25);
+      const effCdr = Math.min(ps.cdr, cdrHeadroom) * 0.45;
+      const effSp = ps.spRegen * 0.18;
+
+      const dpsMul = (1 + ps.atkPct)
+        * (1 + effElemDmg)
+        * (1 + critGain)
+        * (1 + effAdv)
+        * (1 + effHunt)
+        * (1 + effExtraHit)
+        * (1 + effPen)
+        * (1 + effExec)
+        * (1 + effCdr)
+        * (1 + effSp);
+      const dpsVal = Math.max(0, dpsMul - 1);
+
+      const survVal = (ps.hpPct * 0.90 + ps.defPct * 1.0 + ps.regen * 18.0) * (role === 'tank' ? 1.45 : role === 'heal' ? 1.15 : 0.85) * survBias;
+      const moveVal = ps.movePct * (Number(wCfg.move || 0));
+
       const mDrop = wCfg.drop > 0
-        ? Math.max(0, applyFarmBonusCap(runningDrop + ps.dropPct, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted
-          - applyFarmBonusCap(runningDrop, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted)
+        ? Math.max(0, applyFarmBonusCap(runDrop + ps.dropPct, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted
+          - applyFarmBonusCap(runDrop, capsCfg.dropBonus, capsCfg.excessDropWeight).weighted)
         : 0;
       const mGold = wCfg.gold > 0
-        ? Math.max(0, applyFarmBonusCap(runningGold + ps.goldPct, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted
-          - applyFarmBonusCap(runningGold, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted)
+        ? Math.max(0, applyFarmBonusCap(runGold + ps.goldPct, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted
+          - applyFarmBonusCap(runGold, capsCfg.goldBonus, capsCfg.softExcessDecay).weighted)
         : 0;
       const mXp = wCfg.xp > 0
-        ? Math.max(0, applyFarmBonusCap(runningXp + ps.xpPct, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted
-          - applyFarmBonusCap(runningXp, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted)
+        ? Math.max(0, applyFarmBonusCap(runXp + ps.xpPct, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted
+          - applyFarmBonusCap(runXp, capsCfg.xpBonus, capsCfg.softExcessDecay).weighted)
         : 0;
 
-      const total = dpsVal * wCfg.dps + survVal * wCfg.surv + mDrop * wCfg.drop + mGold * wCfg.gold + mXp * wCfg.xp;
-      return { total, dpsVal, survVal, mDrop, mGold, mXp, ps, critClamped: ps.critPct > 0 && effCrit < ps.critPct };
+      const total = dpsVal * wCfg.dps + survVal * wCfg.surv + mDrop * wCfg.drop + mGold * wCfg.gold + mXp * wCfg.xp + moveVal;
+      return {
+        total,
+        dpsVal,
+        survVal,
+        mDrop,
+        mGold,
+        mXp,
+        ps,
+        elemMatch,
+        critClamped: ps.critPct > 0 && effCrit < ps.critPct - 1e-4,
+        breakdown: {
+          atkPct: +ps.atkPct.toFixed(4),
+          elemDmgPct: +effElemDmg.toFixed(4),
+          critGain: +critGain.toFixed(4),
+          adv: +effAdv.toFixed(4),
+          hunt: +effHunt.toFixed(4),
+          extraHit: +effExtraHit.toFixed(4),
+          pen: +effPen.toFixed(4),
+          exec: +effExec.toFixed(4),
+          cdr: +effCdr.toFixed(4),
+          spRegen: +effSp.toFixed(4),
+        },
+      };
     };
 
     const usedPetUids = new Set();
     const overrideMap = new Map();
     const assignments = [];
+    const rankings = [];
     let curTotalDps = 0, projTotalDps = 0;
 
     for (const h of hs) {
       if (!h) continue;
       const curPet = h.petUid != null ? (petByUid.get(h.petUid) || null) : null;
-      if (curPet) curTotalDps += scorePetForHero(h, curPet).dpsVal;
+      const curSc = curPet ? scorePetForHero(h, curPet, runningDrop, runningGold, runningXp) : null;
+      if (curSc) curTotalDps += curSc.dpsVal;
+
+      const scoredAll = [];
+      for (const pet of pool) {
+        const sc = scorePetForHero(h, pet, runningDrop, runningGold, runningXp);
+        scoredAll.push({ pet, sc, available: !usedPetUids.has(pet.uid) });
+      }
+      scoredAll.sort((a, b) => b.sc.total - a.sc.total);
+      rankings.push({
+        heroUid: h.uid,
+        heroName: h.name,
+        heroElement: normEl(h.element),
+        currentPetName: curPet ? getPetStatsSafe(curPet).name : L('nenhum', 'none'),
+        currentDpsPct: curSc ? +(curSc.dpsVal * 100).toFixed(2) : 0,
+        top: scoredAll.slice(0, 10).map((item, idx) => ({
+          rank: idx + 1,
+          uid: item.pet.uid,
+          speciesId: item.sc.ps.speciesId,
+          name: item.sc.ps.name,
+          rarity: item.sc.ps.rarity,
+          element: item.sc.ps.element || 'neutral',
+          isElemental: item.sc.ps.isElemental,
+          score: +item.sc.total.toFixed(5),
+          dpsDeltaPct: +(item.sc.dpsVal * 100).toFixed(2),
+          deltaVsCurrentPct: +(((item.sc.dpsVal - (curSc ? curSc.dpsVal : 0)) / (1 + (curSc ? curSc.dpsVal : 0))) * 100).toFixed(2),
+          elemMatch: item.sc.elemMatch,
+          breakdown: item.sc.breakdown,
+        })),
+      });
 
       let best = null;
-      for (const pet of pool) {
-        if (usedPetUids.has(pet.uid)) continue;
-        const sc = scorePetForHero(h, pet);
-        const tieBreak = (curPet && curPet.uid === pet.uid) ? 1e-6 : 0;
-        if (!best || (sc.total + tieBreak) > (best.score + best.tieBreak)) {
-          best = { pet, score: sc.total, tieBreak, sc };
+      for (const item of scoredAll) {
+        if (!item.available) continue;
+        const tieBreak = (curPet && curPet.uid === item.pet.uid) ? 1e-6 : 0;
+        if (!best || (item.sc.total + tieBreak) > (best.score + best.tieBreak)) {
+          best = { pet: item.pet, score: item.sc.total, tieBreak, sc: item.sc };
         }
       }
       if (best) {
@@ -18125,9 +18694,11 @@
         projTotalDps += best.sc.dpsVal;
         const changed = !curPet || curPet.uid !== best.pet.uid;
         const reasons = [];
-        if (m === 'farm' && best.sc.mDrop > 0.001) reasons.push(`+${Math.round(best.sc.mDrop * 100)}% drop`);
-        else if (m === 'farm' && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001) reasons.push(L('drop no cap (→ DPS)', 'drop capped (→ DPS)'));
-        if (best.sc.dpsVal > 0.001) reasons.push(L('dano/sinergia', 'DPS/synergy'));
+        if (isFarm && best.sc.mDrop > 0.001) reasons.push(`+${Math.round(best.sc.mDrop * 100)}% drop`);
+        else if (isFarm && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001) reasons.push(L('drop no cap (→ DPS)', 'drop capped (→ DPS)'));
+        if (best.sc.dpsVal > 0.001) reasons.push(`+${(best.sc.dpsVal * 100).toFixed(1)}% DPS`);
+        if (best.sc.breakdown.hunt > 0.001) reasons.push(`+${(best.sc.breakdown.hunt * 100).toFixed(1)}% boss`);
+        if (best.sc.breakdown.extraHit > 0.001) reasons.push(`+${(best.sc.breakdown.extraHit * 100).toFixed(1)}% duplo`);
         if (m === 'depths' && best.sc.survVal > 0.001) reasons.push(L('sobrevivência', 'survivability'));
         if (best.sc.critClamped) reasons.push(L('crit no cap', 'crit capped'));
         assignments.push({
@@ -18138,29 +18709,110 @@
           toPetUid: best.pet.uid,
           toPetName: best.sc.ps.name,
           toPetRarity: best.pet.rarity || 0,
+          isElemental: best.sc.ps.isElemental,
           changed,
           reason: reasons.join(' · ') || L('melhor disponível', 'best available'),
           score: +best.score.toFixed(4),
+          dpsPct: +(best.sc.dpsVal * 100).toFixed(2),
           critClamped: best.sc.critClamped,
-          dropClamped: m === 'farm' && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001,
+          dropClamped: isFarm && best.sc.ps.dropPct > 0.001 && best.sc.mDrop <= 0.001,
         });
       }
     }
 
     const projectedCaps = computePartyBonusCaps(sv, hs, overrideMap);
     const changedCount = assignments.filter((a) => a.changed).length;
-    const estDpsDeltaPct = +(((projTotalDps - curTotalDps) / Math.max(0.25, 1 + curTotalDps)) * 100).toFixed(1);
-    const modeLbl = modeDisplayLabel(m);
-    const summary = m === 'farm'
+    const estDpsDeltaPct = +(((projTotalDps - curTotalDps) / Math.max(0.25, hs.length + curTotalDps)) * 100).toFixed(1);
+    const modeLbl = isBossMode && m === 'boss' ? 'Boss' : modeDisplayLabel(m);
+    const summary = isFarm
       ? L(
         `${modeLbl}: Drop ${Math.round(projectedCaps.rawDrop * 100)}% → ${Math.round(projectedCaps.effectiveDrop * 100)}%/${Math.round(projectedCaps.dropCap * 100)}%${projectedCaps.atDropCap ? ' [CAP → DPS]' : ''} · ${changedCount} troca(s) de pet`,
         `${modeLbl}: Drop ${Math.round(projectedCaps.rawDrop * 100)}% → ${Math.round(projectedCaps.effectiveDrop * 100)}%/${Math.round(projectedCaps.dropCap * 100)}%${projectedCaps.atDropCap ? ' [CAPPED → DPS]' : ''} · ${changedCount} pet swap(s)`
       )
       : L(
-        `${modeLbl}: Drop peso 0% (foco DPS${m === 'depths' ? '/Sobrev.' : ''}) · ${changedCount} troca(s) de pet · ΔDPS est. ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`,
-        `${modeLbl}: Drop weight 0% (DPS${m === 'depths' ? '/Surv.' : ''} focus) · ${changedCount} pet swap(s) · est. ΔDPS ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`
+        `${modeLbl}: Pool completo de combate (Drop 0%) · ${changedCount} troca(s) de pet · ΔDPS est. ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`,
+        `${modeLbl}: Full combat pool (Drop 0%) · ${changedCount} pet swap(s) · est. ΔDPS ${estDpsDeltaPct >= 0 ? '+' : ''}${estDpsDeltaPct}%`
       );
-    return { at: Date.now(), mode: m, weights: wCfg, currentCaps, projectedCaps, assignments, changedCount, estDpsDeltaPct, summary };
+    return { at: Date.now(), mode: m, weights: wCfg, currentCaps, projectedCaps, assignments, rankings, changedCount, estDpsDeltaPct, summary };
+  }
+
+  function inspectCombatPetRanking(mode = REC_MODE, heroIndex = 0, limit = 10, opts = null) {
+    const sv = (opts && opts.save) || liveSave();
+    if (!sv) return null;
+    const m = (mode === 'wb' || mode === 'depths' || mode === 'boss' || mode === 'farm') ? mode : 'wb';
+    const plan = evaluatePetLoadoutForMode(sv, m, (opts && opts.heroes) || sv.heroes, opts);
+    const idx = Math.max(0, Math.min((plan.rankings || []).length - 1, Math.floor(Number(heroIndex) || 0)));
+    const entry = (plan.rankings && plan.rankings[idx]) || null;
+    const maxN = Math.max(1, Math.min(30, Math.floor(Number(limit) || 10)));
+    return {
+      mode: m,
+      hero: entry ? entry.heroName : null,
+      heroElement: entry ? entry.heroElement : null,
+      currentPet: entry ? entry.currentPetName : null,
+      currentDpsPct: entry ? entry.currentDpsPct : 0,
+      totalEvaluated: Array.isArray(sv.pets) ? sv.pets.length : 0,
+      top: entry ? entry.top.slice(0, maxN) : [],
+      summary: plan.summary,
+    };
+  }
+
+  function inspectGuildVeinState(save = null) {
+    const sv = save || liveSave() || {};
+    const cfg = (BALANCE_CONFIG && BALANCE_CONFIG.patchRefs && BALANCE_CONFIG.patchRefs.guildVein)
+      || { maxGalleries: 20, dailyWindowMinutes: 120, dailyWindowSec: 7200, maxDailyChests: 2, chestIntervalSec: 3600, maxWeeklyElos: 2, eloIntervalSec: 18000 };
+    const raw = sv.jazida || sv.guildVein || sv.guildMine || (sv.guild && sv.guild.jazida) || (sv.guilda && sv.guilda.jazida) || null;
+    const activeJaz = (sv.dungeon && sv.dungeon.jaz) || null;
+    if (!raw || typeof raw !== 'object') {
+      return {
+        available: false,
+        maxGalleries: cfg.maxGalleries,
+        dailyWindowMinutes: cfg.dailyWindowMinutes,
+        remainingSeconds: cfg.dailyWindowSec,
+        remainingMinutes: cfg.dailyWindowMinutes,
+        activeGallery: activeJaz ? Number(activeJaz.gallery || 1) : 0,
+        chestsToday: 0,
+        maxDailyChests: cfg.maxDailyChests,
+        chestProgressSec: 0,
+        elosWeek: 0,
+        maxWeeklyElos: cfg.maxWeeklyElos,
+        eloProgressSec: 0,
+        unlockedGalleries: 0,
+        chestsPending: 0,
+        veinActive: !!activeJaz,
+        note: L('Dados da Jazida da Guilda ainda não presentes neste save (fallback seguro).', 'Guild Vein data not present in this save yet (safe fallback).'),
+      };
+    }
+    const maxG = Number(raw.maxGalleries || cfg.maxGalleries || 20);
+    const winMin = Number(raw.dailyWindowMinutes || cfg.dailyWindowMinutes || 120);
+    const remSec = Number.isFinite(Number(raw.left))
+      ? Math.max(0, Number(raw.left))
+      : Math.max(0, Number(raw.remainingSec ?? raw.windowRemainingSec ?? cfg.dailyWindowSec));
+    const chestsArr = Array.isArray(raw.chests) ? raw.chests : null;
+    const elosArr = Array.isArray(raw.elos) ? raw.elos : null;
+    const chestsToday = chestsArr ? Math.max(0, Number(chestsArr[1] || 0)) : Math.max(0, Number(raw.chestsToday || raw.baus || 0));
+    const elosWeek = elosArr ? Math.max(0, Number(elosArr[1] || 0)) : Math.max(0, Number(raw.elosWeek || 0));
+    const unlocked = Math.max(0, Math.min(maxG, Number((activeJaz && activeJaz.gallery) || raw.gallery || raw.unlockedGalleries || raw.galerias || 0)));
+    const chestsPending = Math.max(0, (cfg.maxDailyChests || 2) - chestsToday);
+    const veinActive = !!(activeJaz || raw.veinActive || raw.veioAtivo || raw.active);
+    return {
+      available: true,
+      day: raw.day != null ? Number(raw.day) : null,
+      maxGalleries: maxG,
+      dailyWindowMinutes: winMin,
+      remainingSeconds: Math.round(remSec),
+      remainingMinutes: +(remSec / 60).toFixed(1),
+      activeGallery: activeJaz ? Number(activeJaz.gallery || 1) : 0,
+      unlockedGalleries: unlocked,
+      chestsToday,
+      maxDailyChests: cfg.maxDailyChests || 2,
+      chestProgressSec: Math.max(0, Number(raw.chestSec || 0)),
+      chestsPending,
+      elosWeek,
+      maxWeeklyElos: cfg.maxWeeklyElos || 2,
+      eloProgressSec: Math.max(0, Number(raw.eloSec || 0)),
+      veinActive,
+      rawKeys: Object.keys(raw).slice(0, 20),
+    };
   }
 
   function queueModePetSwaps(mode = REC_MODE, petPlanOverride = null) {
@@ -18368,7 +19020,7 @@
     }
   }, 2500);
 
-  window.__sfoDebug = { VERSION, refineProtectionMinLevel: () => loadRefineProtectionConfig().refineProtectionMinLevel, refineProtectionBlockedCount: () => REFINE_PROT_BLOCKED_COUNT, refineProtectionLastBlocked: () => REFINE_PROT_LAST_BLOCKED.slice(), loadRefineProtectionConfig, saveRefineProtectionConfig, evaluateRefineProtection, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, refineProtectionMinLevel: () => loadRefineProtectionConfig().refineProtectionMinLevel, refineProtectionBlockedCount: () => REFINE_PROT_BLOCKED_COUNT, refineProtectionLastBlocked: () => REFINE_PROT_LAST_BLOCKED.slice(), loadRefineProtectionConfig, saveRefineProtectionConfig, evaluateRefineProtection, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, inspectCombatPetRanking, inspectGuildVeinState, classifyComparisonDelta, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
