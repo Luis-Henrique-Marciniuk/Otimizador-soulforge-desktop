@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$ForceExe,
     [switch]$SkipZip
 )
@@ -136,6 +136,11 @@ if (Test-Path -LiteralPath $AppIconPath) {
     $icoHash = (Get-FileHash -LiteralPath $AppIconPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $SrcHashItems += "app.ico:$icoHash"
 }
+$AppManifestPath = Join-Path $SrcDir 'app.manifest'
+if (Test-Path -LiteralPath $AppManifestPath) {
+    $manHash = (Get-FileHash -LiteralPath $AppManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $SrcHashItems += "app.manifest:$manHash"
+}
 $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
 try {
     $hashBytes = $sha256Alg.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($SrcHashItems -join "`n")))
@@ -186,12 +191,17 @@ if ($NeedCompileExe) {
         '/target:winexe',
         '/platform:x64',
         '/optimize+',
+        '/debug-',
+        '/highentropyva+',
         '/warn:4',
         '/utf8output',
         "/out:$OutExe"
     )
     if (Test-Path -LiteralPath $AppIconPath) {
         $CscArgs += "/win32icon:$AppIconPath"
+    }
+    if (Test-Path -LiteralPath $AppManifestPath) {
+        $CscArgs += "/win32manifest:$AppManifestPath"
     }
     foreach ($r in $Refs) {
         $CscArgs += "/reference:$r"

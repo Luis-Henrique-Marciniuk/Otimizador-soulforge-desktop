@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -69,52 +68,10 @@ namespace SoulForgeDesktop
             return string.IsNullOrEmpty(clean) ? "default" : clean;
         }
 
-        public static int ParseWaitPidArg(string[] args)
-        {
-            if (args == null || args.Length == 0)
-            {
-                return 0;
-            }
-            for (int i = 0; i < args.Length; i++)
-            {
-                string a = args[i] ?? string.Empty;
-                if (string.Equals(a, "--wait-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
-                {
-                    int pid;
-                    if (int.TryParse(args[i + 1], out pid) && pid > 0) return pid;
-                }
-                if (a.StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase))
-                {
-                    int pid;
-                    if (int.TryParse(a.Substring("--wait-pid=".Length), out pid) && pid > 0) return pid;
-                }
-            }
-            return 0;
-        }
-
         [STAThread]
         private static void Main(string[] args)
         {
             string profile = ParseProfileArg(args);
-            int waitPid = ParseWaitPidArg(args);
-            if (waitPid > 0)
-            {
-                try
-                {
-                    if (waitPid != Process.GetCurrentProcess().Id)
-                    {
-                        using (Process oldProc = Process.GetProcessById(waitPid))
-                        {
-                            oldProc.WaitForExit(15000);
-                        }
-                    }
-                }
-                catch
-                {
-                    // Processo anterior ja encerrou
-                }
-            }
-
             string mutexName = ProfileManager.GetMutexName(profile);
             bool createdNew;
             Mutex profileMutex = null;
@@ -122,17 +79,6 @@ namespace SoulForgeDesktop
             try
             {
                 profileMutex = new Mutex(true, mutexName, out createdNew);
-                if (!createdNew && waitPid > 0)
-                {
-                    try
-                    {
-                        createdNew = profileMutex.WaitOne(5000);
-                    }
-                    catch (AbandonedMutexException)
-                    {
-                        createdNew = true;
-                    }
-                }
                 if (!createdNew)
                 {
                     ProfileManager.SignalActivateProfile(profile);

@@ -181,15 +181,13 @@ namespace SoulForgeDesktop
             d["msg.assistTitle"] = "Sugestão do Assistente";
             d["msg.error"] = "Erro";
             d["msg.warning"] = "Aviso";
-            d["upd.banner.ready"] = "Novo optimizer.user.js ({0}) pronto. Recarregue quando quiser (seu perfil será preservado).";
+            d["upd.banner.ready"] = "Nova versão do script ({0}) pronta. Clique em 'Recarregar agora' para atualizar.";
             d["upd.banner.deferred"] = "Update ({0}) adiado — recarregando automaticamente em {1} min.";
             d["upd.banner.waitingQueue"] = "Aguardando fim da Fila de Aprovação para recarregar {0}...";
-            d["upd.banner.exeReady"] = "Nova versão do app ({0}) disponível.";
-            d["upd.banner.exeUpdating"] = "Atualizando OtimizadorSoulForge.exe para {0} (reiniciará automaticamente)...";
+            d["upd.banner.exeReady"] = "Nova versão do app ({0}) disponível no GitHub.";
             d["upd.btn.reloadNow"] = "Recarregar agora";
             d["upd.btn.defer"] = "Adiar (5 min)";
-            d["upd.btn.updateExe"] = "Atualizar .exe";
-            d["upd.exeRestarting"] = "OtimizadorSoulForge.exe atualizado! Reiniciando...";
+            d["upd.btn.updateExe"] = "Abrir Release";
 
             d["lic.btn.active"] = "Licença: Ativa · expira em {0}";
             d["lic.btn.trial"] = "Trial: {0} dia(s)";
@@ -331,15 +329,13 @@ namespace SoulForgeDesktop
             d["msg.assistTitle"] = "Assistant suggestion";
             d["msg.error"] = "Error";
             d["msg.warning"] = "Warning";
-            d["upd.banner.ready"] = "New optimizer.user.js ({0}) ready. Reload when convenient (your profile is preserved).";
+            d["upd.banner.ready"] = "New script version ({0}) ready. Click 'Reload now' to update.";
             d["upd.banner.deferred"] = "Update ({0}) deferred — auto-reloading in {1} min.";
             d["upd.banner.waitingQueue"] = "Waiting for Approval Queue to finish before reloading {0}...";
-            d["upd.banner.exeReady"] = "New desktop app version ({0}) available.";
-            d["upd.banner.exeUpdating"] = "Updating OtimizadorSoulForge.exe to {0} (will restart automatically)...";
+            d["upd.banner.exeReady"] = "New app version ({0}) available on GitHub.";
             d["upd.btn.reloadNow"] = "Reload now";
             d["upd.btn.defer"] = "Defer (5 min)";
-            d["upd.btn.updateExe"] = "Update .exe";
-            d["upd.exeRestarting"] = "OtimizadorSoulForge.exe updated! Restarting...";
+            d["upd.btn.updateExe"] = "Open Release";
 
             d["lic.btn.active"] = "License: Active · exp. {0}";
             d["lic.btn.trial"] = "Trial: {0} day(s)";

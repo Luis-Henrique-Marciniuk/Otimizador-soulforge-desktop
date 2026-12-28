@@ -19,7 +19,7 @@ namespace SoulForgeDesktop
         public bool UpdateAvailable { get; set; }
         public bool HashDiffersSameVersion { get; set; }
         public bool BinaryUpdateAvailable { get; set; }
-        public bool BinaryUpdated { get; set; }
+        public string ReleasePageUrl { get; set; }
         public string Message { get; set; }
         public string LocalVersion { get; set; }
         public string RemoteVersion { get; set; }
@@ -245,6 +245,7 @@ namespace SoulForgeDesktop
                 && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
                 && CompareVersions(fetch.RemoteVersion, AppVersion) > 0
                 && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
+            string releasePageUrl = BuildReleasePageUrl(fetch.Repo, fetch.RemoteVersion);
 
             string message;
             if (available)
@@ -285,6 +286,7 @@ namespace SoulForgeDesktop
                 UpdateAvailable = available,
                 HashDiffersSameVersion = hashDiffersSameVersion,
                 BinaryUpdateAvailable = binaryAvailable,
+                ReleasePageUrl = releasePageUrl,
                 LocalVersion = effectiveLocalVersion,
                 RemoteVersion = fetch.RemoteVersion,
                 RemoteOptimizerVersion = fetch.RemoteOptimizerVersion,
@@ -325,6 +327,7 @@ namespace SoulForgeDesktop
                 && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
                 && CompareVersions(remoteVersion, AppVersion) > 0
                 && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
+            string releasePageUrl = BuildReleasePageUrl(fetch.Repo, remoteVersion);
 
             string localVersion = ExtractLocalScriptVersion(localPath);
             string effectiveLocalVersion = !string.IsNullOrEmpty(localVersion)
@@ -341,6 +344,7 @@ namespace SoulForgeDesktop
                     UpdateAvailable = false,
                     HashDiffersSameVersion = false,
                     BinaryUpdateAvailable = binaryAvailable,
+                    ReleasePageUrl = releasePageUrl,
                     LocalVersion = effectiveLocalVersion,
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
@@ -371,6 +375,7 @@ namespace SoulForgeDesktop
                             UpdateAvailable = false,
                             HashDiffersSameVersion = sameVersionDiffHash,
                             BinaryUpdateAvailable = binaryAvailable,
+                            ReleasePageUrl = releasePageUrl,
                             LocalVersion = effectiveLocalVersion,
                             RemoteVersion = remoteVersion,
                             RemoteOptimizerVersion = remoteOptVersion,
@@ -476,6 +481,7 @@ namespace SoulForgeDesktop
                     Success = true,
                     Updated = true,
                     BinaryUpdateAvailable = binaryAvailable,
+                    ReleasePageUrl = releasePageUrl,
                     LocalVersion = ExtractLocalScriptVersion(localPath),
                     RemoteVersion = remoteVersion,
                     RemoteOptimizerVersion = remoteOptVersion,
@@ -585,109 +591,15 @@ namespace SoulForgeDesktop
             }
         }
 
-        public static async Task<UpdateResult> DownloadAndStageExeUpdateAsync(string appDir, string exeUrl, string expectedSha, string remoteVersion)
+        private static string BuildReleasePageUrl(string repo, string remoteVersion)
         {
-            if (string.IsNullOrEmpty(appDir) || !Directory.Exists(appDir))
+            string cleanRepo = (repo ?? DefaultUpdateRepo).Trim();
+            string cleanVer = (remoteVersion ?? string.Empty).Trim().TrimStart('v', 'V');
+            if (!string.IsNullOrEmpty(cleanVer))
             {
-                return Fail("Diretório do aplicativo inválido.");
+                return string.Format("https://github.com/{0}/releases/tag/v{1}", cleanRepo, cleanVer);
             }
-            if (string.IsNullOrEmpty(exeUrl) || !Sha256Regex.IsMatch(expectedSha ?? string.Empty))
-            {
-                return Fail("URL ou SHA-256 do executável inválidos.");
-            }
-
-            string exePath = Path.Combine(appDir, ExeFileName);
-            string localSha = File.Exists(exePath) ? ComputeSha256(exePath) : string.Empty;
-            if (!string.IsNullOrEmpty(localSha) && string.Equals(localSha, expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                return new UpdateResult
-                {
-                    Success = true,
-                    BinaryUpdated = false,
-                    RemoteVersion = remoteVersion,
-                    LocalExeSha256 = localSha,
-                    RemoteExeSha256 = expectedSha,
-                    Message = "O executável já está atualizado (mesmo SHA-256)."
-                };
-            }
-
-            string mutexKey;
-            using (SHA256 h = SHA256.Create())
-            {
-                byte[] b = h.ComputeHash(Encoding.UTF8.GetBytes(appDir.ToLowerInvariant()));
-                mutexKey = "Local\\SoulForgeDesktop_ExeUpd_" + BitConverter.ToString(b, 0, 6).Replace("-", string.Empty);
-            }
-
-            Mutex mutex = null;
-            bool acquired = false;
-            string tempPath = exePath + ".update.tmp";
-            string pidOldPath = exePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".old";
-
-            try
-            {
-                mutex = new Mutex(false, mutexKey);
-                try { acquired = mutex.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
-                if (!acquired)
-                {
-                    return Fail("Outra janela já está atualizando o executável. Aguarde alguns segundos.");
-                }
-
-                byte[] payload = await GetBytesNoCacheAsync(exeUrl).ConfigureAwait(false);
-                if (File.Exists(tempPath)) File.Delete(tempPath);
-                File.WriteAllBytes(tempPath, payload);
-
-                string gotSha = ComputeSha256(tempPath);
-                if (!string.Equals(gotSha, expectedSha, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDeleteFile(tempPath);
-                    return Fail("Atualização do .exe abortada: SHA-256 não confere.");
-                }
-
-                bool hadExe = File.Exists(exePath);
-                if (hadExe)
-                {
-                    if (File.Exists(pidOldPath)) TryDeleteFile(pidOldPath);
-                    File.Move(exePath, pidOldPath);
-                }
-
-                try
-                {
-                    File.Move(tempPath, exePath);
-                }
-                catch (Exception moveEx)
-                {
-                    if (hadExe && File.Exists(pidOldPath) && !File.Exists(exePath))
-                    {
-                        try { File.Move(pidOldPath, exePath); } catch { }
-                    }
-                    TryDeleteFile(tempPath);
-                    return Fail("Falha ao substituir OtimizadorSoulForge.exe: " + moveEx.Message);
-                }
-
-                return new UpdateResult
-                {
-                    Success = true,
-                    BinaryUpdated = true,
-                    RemoteVersion = remoteVersion,
-                    LocalExeSha256 = gotSha,
-                    RemoteExeSha256 = expectedSha,
-                    RemoteExeUrl = exeUrl,
-                    Message = string.Format("OtimizadorSoulForge.exe atualizado para v{0} (SHA-256 validado).", (remoteVersion ?? string.Empty).TrimStart('v', 'V'))
-                };
-            }
-            catch (Exception ex)
-            {
-                TryDeleteFile(tempPath);
-                return Fail("Erro ao atualizar OtimizadorSoulForge.exe: " + ex.Message);
-            }
-            finally
-            {
-                if (mutex != null)
-                {
-                    if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
-                    try { mutex.Dispose(); } catch { }
-                }
-            }
+            return string.Format("https://github.com/{0}/releases/latest", cleanRepo);
         }
 
         private static bool TryParseManifest(
