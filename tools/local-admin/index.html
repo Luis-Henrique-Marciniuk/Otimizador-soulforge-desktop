@@ -81,6 +81,10 @@
               </div>
 
               <div class="field field-full">
+                <p class="help-text" style="margin:0;"><strong>Uso único automático:</strong> não é necessário pedir o ID do PC do usuário. Assim que a pessoa ativar a chave no Otimizador, ela trava automaticamente no 1º computador via Worker (e você pode clicar em <strong>Resetar PC</strong> na tabela se ela trocar de máquina).</p>
+              </div>
+
+              <div class="field field-full">
                 <label for="issue-note">Observação opcional <span class="badge-local">tools/local-admin/data/</span></label>
                 <input id="issue-note" type="text" maxlength="300" autocomplete="off" placeholder="Ex.: Pix confirmado, amigo beta, renovação manual...">
               </div>
@@ -154,6 +158,7 @@
                   <th>Status</th>
                   <th>Usuário / Obs (local)</th>
                   <th>Plano</th>
+                  <th>Ativação (Uso Único)</th>
                   <th>Chave da licença (enviar)</th>
                   <th>Expiração</th>
                   <th>Dias</th>
@@ -162,7 +167,7 @@
                 </tr>
               </thead>
               <tbody id="licenses-tbody">
-                <tr><td colspan="8" class="empty-cell">Carregando licenças...</td></tr>
+                <tr><td colspan="9" class="empty-cell">Carregando licenças...</td></tr>
               </tbody>
             </table>
           </div>

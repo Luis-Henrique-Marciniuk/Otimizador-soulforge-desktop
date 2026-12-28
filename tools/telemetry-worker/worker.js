@@ -6,7 +6,14 @@ const CORS_HEADERS = {
 };
 
 const KV_KEY = 'telemetry:v1:summary';
+const BIND_PREFIX = 'licbind:v1:';
+const BIND_INDEX_KEY = 'licbind:v1:index';
+const BIND_PAYLOAD_PREFIX = 'SOULFORGE-BIND-V1';
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const RECEIPT_TTL_MS = 48 * 3600 * 1000;
+const TOUCH_INTERVAL_MS = 6 * 3600 * 1000;
 const MAX_BODY_BYTES = 32 * 1024;
+const MAX_ACTIVATE_BODY_BYTES = 4 * 1024;
 const MAX_BATCH_EVENTS = 50;
 const MAX_ACCOUNTS = 500;
 const MAX_RECENT = 150;
@@ -59,6 +66,103 @@ function timingSafeEqual(a, b) {
     diff |= ab[i] ^ bb[i];
   }
   return diff === 0;
+}
+
+function requireAdmin(request, env) {
+  const expected = String(env.ADMIN_TOKEN || '').trim();
+  if (!expected) {
+    return jsonResponse(503, { ok: false, error: 'ADMIN_TOKEN secret not configured.' });
+  }
+  const auth = String(request.headers.get('Authorization') || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token || !timingSafeEqual(token, expected)) {
+    return jsonResponse(401, { ok: false, error: 'Unauthorized.' });
+  }
+  return null;
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function buildCanonicalBindPayload(product, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt) {
+  return [
+    BIND_PAYLOAD_PREFIX,
+    String(product || '').trim().toLowerCase(),
+    String(licenseKeyHash || '').trim().toLowerCase(),
+    String(hwidHash || '').trim().toLowerCase(),
+    String(boundAt || '').trim(),
+    String(receiptExpiresAt || '').trim(),
+  ].join('|');
+}
+
+async function signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt) {
+  const jwkRaw = String(env.BIND_PRIVATE_KEY_JWK || '').trim();
+  if (!jwkRaw) {
+    throw new Error('BIND_PRIVATE_KEY_JWK secret not configured.');
+  }
+  const jwk = JSON.parse(jwkRaw);
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const canonical = buildCanonicalBindPayload('soulforge', licenseKeyHash, hwidHash, boundAt, receiptExpiresAt);
+  const sigBuf = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    new TextEncoder().encode(canonical)
+  );
+  return bytesToBase64(new Uint8Array(sigBuf));
+}
+
+async function verifyManifestExists(env, licenseKeyHash) {
+  if (env.SKIP_MANIFEST_FETCH === '1') {
+    return { ok: true };
+  }
+  const baseUrl = String(
+    env.LICENSES_BASE_URL || 'https://raw.githubusercontent.com/Luis-Henrique-Marciniuk/soulforge-licenses-public/main'
+  ).trim().replace(/\/+$/, '');
+  const resp = await fetch(`${baseUrl}/${licenseKeyHash}.json`, {
+    headers: { 'Cache-Control': 'no-cache' },
+  });
+  if (resp.status === 404) {
+    return { ok: false, status: 'not_found' };
+  }
+  if (!resp.ok) {
+    return { ok: false, status: 'manifest_unreachable', httpStatus: resp.status };
+  }
+  let manifest;
+  try {
+    manifest = await resp.json();
+  } catch {
+    return { ok: false, status: 'invalid_manifest' };
+  }
+  if (!manifest || String(manifest.product || '').toLowerCase() !== 'soulforge') {
+    return { ok: false, status: 'wrong_product' };
+  }
+  if (String(manifest.status || '').toLowerCase() !== 'active') {
+    return { ok: false, status: 'revoked' };
+  }
+  return { ok: true };
+}
+
+async function loadBindIndex(env) {
+  const raw = await env.TELEMETRY_KV.get(BIND_INDEX_KEY, 'json');
+  if (!raw || typeof raw !== 'object') {
+    return { v: 1, updatedAt: null, bindings: {} };
+  }
+  return {
+    v: 1,
+    updatedAt: raw.updatedAt || null,
+    bindings: raw.bindings && typeof raw.bindings === 'object' ? raw.bindings : {},
+  };
 }
 
 function hasForbiddenKey(obj) {
@@ -124,9 +228,171 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === 'GET' && url.pathname === '/health') {
-      return jsonResponse(200, { ok: true, service: 'soulforge-telemetry' });
+      return jsonResponse(200, {
+        ok: true,
+        service: 'soulforge-telemetry-and-activation',
+        activationReady: Boolean(env.TELEMETRY_KV && env.BIND_PRIVATE_KEY_JWK),
+      });
     }
 
+    // ==================== SINGLE-USE LICENSE ACTIVATION ====================
+    if (request.method === 'POST' && url.pathname === '/v1/license/activate') {
+      if (!env.TELEMETRY_KV) {
+        return jsonResponse(503, { ok: false, error: 'TELEMETRY_KV binding missing.' });
+      }
+      if (!env.BIND_PRIVATE_KEY_JWK) {
+        return jsonResponse(503, { ok: false, error: 'BIND_PRIVATE_KEY_JWK secret missing.' });
+      }
+
+      const rawText = await request.text();
+      if (new TextEncoder().encode(rawText).length > MAX_ACTIVATE_BODY_BYTES) {
+        return jsonResponse(413, { ok: false, error: 'Payload too large (max 4 KB).' });
+      }
+      let body;
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        return jsonResponse(400, { ok: false, error: 'Invalid JSON.' });
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return jsonResponse(400, { ok: false, error: 'Expected JSON object.' });
+      }
+      const badKey = hasForbiddenKey(body);
+      if (badKey) {
+        return jsonResponse(400, { ok: false, error: `Forbidden sensitive field: ${badKey}` });
+      }
+
+      const licenseKeyHash = String(body.licenseKeyHash || '').trim().toLowerCase();
+      const hwidHash = String(body.hwidHash || '').trim().toLowerCase();
+      const licenseId = cleanId(body.licenseId, 80);
+      const appVersion = cleanId(body.appVersion, 24);
+
+      if (!SHA256_RE.test(licenseKeyHash) || !SHA256_RE.test(hwidHash)) {
+        return jsonResponse(400, { ok: false, error: 'Invalid licenseKeyHash or hwidHash (expected 64-hex SHA-256).' });
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const receiptExpiresAt = new Date(nowMs + RECEIPT_TTL_MS).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const bindKey = BIND_PREFIX + licenseKeyHash;
+
+      let existing = await env.TELEMETRY_KV.get(bindKey, 'json');
+      let firstActivation = false;
+
+      if (!existing || typeof existing !== 'object' || !SHA256_RE.test(String(existing.hwidHash || ''))) {
+        const manCheck = await verifyManifestExists(env, licenseKeyHash);
+        if (!manCheck.ok) {
+          const code = manCheck.status === 'not_found' ? 404 : (manCheck.status === 'revoked' ? 403 : 502);
+          return jsonResponse(code, { ok: false, status: manCheck.status });
+        }
+
+        existing = {
+          v: 1,
+          licenseKeyHash,
+          hwidHash,
+          licenseId,
+          boundAt: nowIso,
+          lastSeenAt: nowIso,
+          activations: 1,
+          appVersion,
+        };
+        await env.TELEMETRY_KV.put(bindKey, JSON.stringify(existing));
+
+        const idx = await loadBindIndex(env);
+        idx.bindings[licenseKeyHash] = {
+          licenseId,
+          boundAt: nowIso,
+          lastSeenAt: nowIso,
+          activations: 1,
+          appVersion,
+        };
+        idx.updatedAt = nowIso;
+        await env.TELEMETRY_KV.put(BIND_INDEX_KEY, JSON.stringify(idx));
+        firstActivation = true;
+      } else if (existing.hwidHash !== hwidHash) {
+        return jsonResponse(403, {
+          ok: false,
+          status: 'already_used',
+          error: 'License already activated on another computer.',
+        });
+      } else {
+        const lastMs = Date.parse(existing.lastSeenAt || '') || 0;
+        if (nowMs - lastMs >= TOUCH_INTERVAL_MS) {
+          existing.lastSeenAt = nowIso;
+          if (appVersion) existing.appVersion = appVersion;
+          if (licenseId && !existing.licenseId) existing.licenseId = licenseId;
+          await env.TELEMETRY_KV.put(bindKey, JSON.stringify(existing));
+
+          const idx = await loadBindIndex(env);
+          idx.bindings[licenseKeyHash] = {
+            licenseId: existing.licenseId || licenseId,
+            boundAt: existing.boundAt,
+            lastSeenAt: nowIso,
+            activations: Number(existing.activations) || 1,
+            appVersion: existing.appVersion || appVersion,
+          };
+          idx.updatedAt = nowIso;
+          await env.TELEMETRY_KV.put(BIND_INDEX_KEY, JSON.stringify(idx));
+        }
+      }
+
+      const boundAt = String(existing.boundAt || nowIso);
+      const signature = await signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt);
+
+      return jsonResponse(200, {
+        ok: true,
+        status: 'bound',
+        firstActivation,
+        schemaVersion: 1,
+        product: 'soulforge',
+        licenseKeyHash,
+        hwidHash,
+        boundAt,
+        receiptExpiresAt,
+        alg: 'RS256',
+        signature,
+      });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/v1/license/bindings') {
+      const authErr = requireAdmin(request, env);
+      if (authErr) return authErr;
+      if (!env.TELEMETRY_KV) {
+        return jsonResponse(503, { ok: false, error: 'TELEMETRY_KV binding missing.' });
+      }
+      const idx = await loadBindIndex(env);
+      return jsonResponse(200, {
+        ok: true,
+        updatedAt: idx.updatedAt,
+        bindings: idx.bindings,
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/v1/license/reset') {
+      const authErr = requireAdmin(request, env);
+      if (authErr) return authErr;
+      if (!env.TELEMETRY_KV) {
+        return jsonResponse(503, { ok: false, error: 'TELEMETRY_KV binding missing.' });
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse(400, { ok: false, error: 'Invalid JSON.' });
+      }
+      const licenseKeyHash = String(body && body.licenseKeyHash || '').trim().toLowerCase();
+      if (!SHA256_RE.test(licenseKeyHash)) {
+        return jsonResponse(400, { ok: false, error: 'Invalid licenseKeyHash.' });
+      }
+      await env.TELEMETRY_KV.delete(BIND_PREFIX + licenseKeyHash);
+      const idx = await loadBindIndex(env);
+      delete idx.bindings[licenseKeyHash];
+      idx.updatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      await env.TELEMETRY_KV.put(BIND_INDEX_KEY, JSON.stringify(idx));
+      return jsonResponse(200, { ok: true, reset: true, licenseKeyHash });
+    }
+
+    // ==================== TELEMETRY ====================
     if (request.method === 'POST' && url.pathname === '/v1/events') {
       if (!env.TELEMETRY_KV) {
         return jsonResponse(503, { ok: false, error: 'TELEMETRY_KV binding missing.' });
@@ -225,15 +491,8 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname === '/v1/report') {
-      const expected = String(env.ADMIN_TOKEN || '').trim();
-      if (!expected) {
-        return jsonResponse(503, { ok: false, error: 'ADMIN_TOKEN secret not configured.' });
-      }
-      const auth = String(request.headers.get('Authorization') || '');
-      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-      if (!token || !timingSafeEqual(token, expected)) {
-        return jsonResponse(401, { ok: false, error: 'Unauthorized.' });
-      }
+      const authErr = requireAdmin(request, env);
+      if (authErr) return authErr;
 
       const summary = await loadSummary(env);
       const accounts = Object.values(summary.accounts).sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0));

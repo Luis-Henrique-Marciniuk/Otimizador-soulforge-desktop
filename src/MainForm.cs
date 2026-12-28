@@ -858,7 +858,7 @@ namespace SoulForgeDesktop
             {
                 dlg.Text = I18n.Format(_lang, "lic.dialog.title", tab.ProfileName);
                 dlg.Width = 480;
-                dlg.Height = 290;
+                dlg.Height = 310;
                 dlg.BackColor = Color.FromArgb(29, 26, 40);
                 dlg.ForeColor = Color.FromArgb(242, 240, 247);
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -869,28 +869,43 @@ namespace SoulForgeDesktop
                 string statusTxt = (res != null && res.IsValid)
                     ? LicenseVerifier.FormatShortStatus(res, _lang)
                     : LicenseVerifier.DescribeFailure(res, _lang);
+                string activationTxt;
+                if (res != null && (string.Equals(res.StatusCode, "already_used", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(res.StatusCode, "hwid_mismatch", StringComparison.OrdinalIgnoreCase)))
+                {
+                    activationTxt = I18n.T(_lang, "lic.dialog.activation.used");
+                }
+                else if (res != null && (res.IsActivationBound || res.IsHwidBound))
+                {
+                    activationTxt = I18n.T(_lang, "lic.dialog.activation.bound");
+                }
+                else
+                {
+                    activationTxt = I18n.T(_lang, "lic.dialog.activation.pending");
+                }
                 Label info = new Label();
                 info.Left = 16;
                 info.Top = 14;
                 info.Width = 440;
-                info.Height = 96;
+                info.Height = 112;
                 info.ForeColor = (res != null && res.IsValid) ? Color.FromArgb(52, 199, 123) : Color.FromArgb(224, 82, 96);
                 info.Text =
                     I18n.T(_lang, "lic.dialog.status") + " " + statusTxt + "\r\n" +
                     I18n.T(_lang, "lic.dialog.plan") + " " + (res != null && !string.IsNullOrEmpty(res.Plan) ? res.Plan : "-") + "\r\n" +
                     I18n.T(_lang, "lic.dialog.id") + " " + (res != null && !string.IsNullOrEmpty(res.LicenseId) ? res.LicenseId : "-") + "\r\n" +
                     I18n.T(_lang, "lic.dialog.expires") + " " + (res != null && !string.IsNullOrEmpty(res.ExpiresAt) ? res.ExpiresAt : "-") + "\r\n" +
+                    I18n.T(_lang, "lic.dialog.activation") + " " + activationTxt + "\r\n" +
                     I18n.T(_lang, "lic.dialog.path") + " " + LicenseVerifier.GetLicenseKeyPath(tab.ProfileName);
 
                 Label keyLbl = new Label();
                 keyLbl.Left = 16;
-                keyLbl.Top = 118;
+                keyLbl.Top = 136;
                 keyLbl.Width = 440;
                 keyLbl.Text = I18n.T(_lang, "lic.dialog.keyLabel");
 
                 TextBox tb = new TextBox();
                 tb.Left = 16;
-                tb.Top = 142;
+                tb.Top = 160;
                 tb.Width = 434;
                 tb.Font = new Font("Consolas", 9.75f, FontStyle.Regular);
                 tb.BackColor = Color.FromArgb(20, 18, 28);
@@ -900,7 +915,7 @@ namespace SoulForgeDesktop
                 Button btnSave = new Button();
                 btnSave.Text = I18n.T(_lang, "lic.dialog.saveBtn");
                 btnSave.Left = 16;
-                btnSave.Top = 186;
+                btnSave.Top = 204;
                 btnSave.Width = 160;
                 btnSave.Height = 32;
                 btnSave.FlatStyle = FlatStyle.Flat;
@@ -911,7 +926,7 @@ namespace SoulForgeDesktop
                 Button btnClose = new Button();
                 btnClose.Text = I18n.T(_lang, "lic.dialog.closeBtn");
                 btnClose.Left = 356;
-                btnClose.Top = 186;
+                btnClose.Top = 204;
                 btnClose.Width = 94;
                 btnClose.Height = 32;
                 btnClose.FlatStyle = FlatStyle.Flat;

@@ -19,3 +19,5 @@ tools/local-admin/data/
 private-key.xml
 *.key
 *.pem
+.wrangler/
+*.jwk

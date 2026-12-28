@@ -8,6 +8,8 @@
   const state = {
     currentVersion: '',
     licenses: [],
+    bindings: {},
+    workerConfigured: false,
     licenseFilter: 'all',
     licensesLoaded: false,
     pendingConfirmAction: null,
@@ -293,18 +295,28 @@
     clearChildren(tbody);
     const trLoad = document.createElement('tr');
     const tdLoad = document.createElement('td');
-    tdLoad.colSpan = 8;
+    tdLoad.colSpan = 9;
     tdLoad.className = 'empty-cell';
     tdLoad.textContent = 'Carregando licenças...';
     trLoad.appendChild(tdLoad);
     tbody.appendChild(trLoad);
 
-    const { httpStatus, data } = await apiRequest('/api/licenses');
+    const [{ httpStatus, data }, bindResp] = await Promise.all([
+      apiRequest('/api/licenses'),
+      apiRequest('/api/licenses/bindings').catch(() => ({ httpStatus: 0, data: null })),
+    ]);
+    if (bindResp && bindResp.httpStatus === 200 && bindResp.data && bindResp.data.ok) {
+      state.workerConfigured = Boolean(bindResp.data.configured);
+      state.bindings = bindResp.data.bindings && typeof bindResp.data.bindings === 'object' ? bindResp.data.bindings : {};
+    } else {
+      state.workerConfigured = false;
+      state.bindings = {};
+    }
     if (httpStatus !== 200 || !data.ok) {
       clearChildren(tbody);
       const trErr = document.createElement('tr');
       const tdErr = document.createElement('td');
-      tdErr.colSpan = 8;
+      tdErr.colSpan = 9;
       tdErr.className = 'empty-cell';
       tdErr.textContent = data.error || 'Falha ao carregar licenças.';
       trErr.appendChild(tdErr);
@@ -336,7 +348,7 @@
       if (state.licenseFilter === 'expired' && r.status !== 'expired') return false;
       if (state.licenseFilter === 'revoked' && r.status !== 'revoked') return false;
       if (query) {
-        const hay = `${r.customerRef} ${r.note || ''} ${r.plan} ${r.licenseKey || ''} ${r.licenseId} ${r.hashPrefix} ${r.reason}`.toLowerCase();
+        const hay = `${r.customerRef} ${r.note || ''} ${r.plan} ${r.machineId || ''} ${r.licenseKey || ''} ${r.licenseId} ${r.hashPrefix} ${r.reason}`.toLowerCase();
         return hay.includes(query);
       }
       return true;
@@ -345,7 +357,7 @@
     if (rows.length === 0) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 8;
+      td.colSpan = 9;
       td.className = 'empty-cell';
       td.textContent = 'Nenhuma licença encontrada.';
       tr.appendChild(td);
@@ -378,6 +390,23 @@
       const tdPlan = document.createElement('td');
       tdPlan.textContent = r.plan || '-';
       tr.appendChild(tdPlan);
+
+      const tdHwid = document.createElement('td');
+      const binding = state.bindings && r.licenseKeyHash ? state.bindings[r.licenseKeyHash] : null;
+      if (binding) {
+        tdHwid.appendChild(makePill('Ativada (1 PC)', 'ok'));
+        const dtSpan = document.createElement('span');
+        dtSpan.className = 'cell-note mono';
+        dtSpan.textContent = binding.boundAt ? `desde ${formatDatePtBr(binding.boundAt)}` : 'travada';
+        tdHwid.appendChild(dtSpan);
+      } else if (r.hwidBound) {
+        tdHwid.appendChild(makePill('Travada (v2)', 'ok'));
+      } else if (state.workerConfigured) {
+        tdHwid.appendChild(makePill('Aguardando 1º uso', 'gold'));
+      } else {
+        tdHwid.appendChild(makePill('Worker pendente', ''));
+      }
+      tr.appendChild(tdHwid);
 
       const tdKey = document.createElement('td');
       if (r.licenseKey) {
@@ -425,12 +454,27 @@
 
       const tdAct = document.createElement('td');
       if (r.status !== 'revoked' && r.licenseKeyHash && r.licenseKeyHash.length === 64) {
+        const actWrap = document.createElement('div');
+        actWrap.style.display = 'flex';
+        actWrap.style.gap = '6px';
+        actWrap.style.flexWrap = 'wrap';
+
+        if (state.bindings && state.bindings[r.licenseKeyHash]) {
+          const resetBtn = document.createElement('button');
+          resetBtn.type = 'button';
+          resetBtn.className = 'btn btn-secondary btn-sm';
+          resetBtn.textContent = 'Resetar PC';
+          resetBtn.addEventListener('click', () => promptResetBinding(r, state.bindings[r.licenseKeyHash]));
+          actWrap.appendChild(resetBtn);
+        }
+
         const revBtn = document.createElement('button');
         revBtn.type = 'button';
         revBtn.className = 'btn btn-danger-outline btn-sm';
         revBtn.textContent = 'Revogar';
         revBtn.addEventListener('click', () => promptRevoke(r));
-        tdAct.appendChild(revBtn);
+        actWrap.appendChild(revBtn);
+        tdAct.appendChild(actWrap);
       } else {
         tdAct.textContent = '-';
       }
@@ -573,12 +617,13 @@
 
       const defaultDays = plan === 'trial' ? 3 : plan === 'monthly' ? 30 : 365;
       openConfirmModal({
-        title: 'Confirmar emissão local de licença',
-        description: 'A chave será assinada localmente com RSA-2048 (RS256) e salva em dist-public. Nenhum push será feito automaticamente.',
+        title: 'Confirmar emissão local de licença (uso único)',
+        description: 'A chave será assinada localmente com RSA-2048 (RS256). No 1º uso no Otimizador, ela trava automaticamente naquele computador (via Worker).',
         rows: [
           ['Usuário (local)', customerRef],
           ['Plano', plan],
           ['Validade', `${days > 0 ? days : defaultDays} dia(s)`],
+          ['Ativação', 'Automática no 1º PC (uso único)'],
           ['Observação (local)', note || '(nenhuma)'],
         ],
         confirmLabel: 'Emitir agora',
@@ -604,7 +649,7 @@
             if (data.ok && data.licenseKey) {
               el('generated-key-box').classList.remove('is-hidden');
               el('generated-key-value').textContent = data.licenseKey;
-              el('generated-key-meta').textContent = `${data.licenseId || ''} · expira em ${formatDatePtBr(data.expiresAt)}`;
+              el('generated-key-meta').textContent = `${data.licenseId || ''} · expira em ${formatDatePtBr(data.expiresAt)} · uso único (1º PC)`;
               await loadLicenses();
             }
           } finally {
@@ -613,6 +658,40 @@
           }
         },
       });
+    });
+  }
+
+  function promptResetBinding(row, binding) {
+    openConfirmModal({
+      title: 'Resetar ativação (liberar outro PC)',
+      description: 'Remove a trava atual no Cloudflare Worker. O próximo computador que abrir esta chave será travado automaticamente como o novo PC único.',
+      rows: [
+        ['Usuário (local)', row.customerRef || '-'],
+        ['LicenseId', row.licenseId || '-'],
+        ['Ativada desde', binding && binding.boundAt ? formatDatePtBr(binding.boundAt) : '-'],
+      ],
+      confirmLabel: 'Resetar PC',
+      danger: false,
+      onConfirm: async () => {
+        const logBox = el('licenses-log-box');
+        const logEl = el('licenses-log');
+        const badges = el('licenses-log-badges');
+        logBox.classList.remove('is-hidden');
+        clearChildren(badges);
+        badges.appendChild(makePill('Resetando...', 'gold'));
+        logEl.textContent = '';
+
+        const { data } = await apiRequest('/api/licenses/reset-binding', {
+          method: 'POST',
+          body: { confirm: true, licenseKeyHash: row.licenseKeyHash },
+        });
+        clearChildren(badges);
+        badges.appendChild(makePill(data.ok ? 'Resetado' : 'Falhou', data.ok ? 'ok' : 'err'));
+        logEl.textContent = data.ok
+          ? `Ativação resetada para ${row.licenseId || row.hashPrefix}. O próximo uso travará automaticamente no novo PC.`
+          : (data.error || 'Falha ao resetar ativação no Worker.');
+        await loadLicenses();
+      },
     });
   }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -213,12 +213,45 @@ const DEFAULT_PUBLISH_REPO_URL = 'https://github.com/Luis-Henrique-Marciniuk/sou
 const DEFAULT_PUBLISH_BRANCH = 'main';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MACHINE_ID_RE = /^SFM-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/;
+const HWID_SEED_PREFIX = 'SOULFORGE-HWID-V1|';
 const SEMVER_RE = /^\d+\.\d+\.\d+$/;
 const ALLOWED_PLANS = new Set(['trial', 'monthly', 'owner']);
 const ALLOWED_REVOKE_REASONS = new Set(['manual', 'chargeback', 'replaced', 'abuse', 'revoked-by-owner']);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_BODY_BYTES = 256 * 1024;
 const PROTECTED_FILES = new Set(['.github/workflows/release.yml', 'update-source.txt']);
+
+let cachedLocalMachineId = '';
+
+function normalizeMachineId(raw) {
+  return typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+}
+
+function readLocalMachineGuid() {
+  for (const viewFlag of ['/reg:64', '/reg:32']) {
+    try {
+      const r = spawnSync('reg.exe', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid', viewFlag], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 4000,
+      });
+      if (r.status === 0 && r.stdout) {
+        const m = r.stdout.match(/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i);
+        if (m && m[1] && m[1].trim()) return m[1].trim();
+      }
+    } catch {}
+  }
+  return `${os.hostname() || 'UNKNOWN'}|${process.env.USERDOMAIN || ''}`;
+}
+
+function getLocalMachineId() {
+  if (cachedLocalMachineId) return cachedLocalMachineId;
+  const raw = readLocalMachineGuid().trim().toLowerCase();
+  const hex = crypto.createHash('sha256').update(HWID_SEED_PREFIX + raw, 'utf8').digest('hex').toUpperCase();
+  cachedLocalMachineId = `SFM-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+  return cachedLocalMachineId;
+}
 
 function parseArgs(argv) {
   let host = process.env.PANEL_HOST || '127.0.0.1';
@@ -795,9 +828,44 @@ function readLicensesState() {
             status: 'revoked',
             revokedAt: String(rec.timestamp || ''),
             reason: String(rec.reason || 'manual'),
+            machineId: '',
+            hwidHash: '',
+            hwidBound: false,
+            schemaVersion: 1,
+          });
+        }
+      } else if (action === 'rebind') {
+        const matched = byHash.get(rawHash);
+        const recMid = normalizeMachineId(rec.machineId || '');
+        const recHwidHash = String(rec.hwidHash || '').trim().toLowerCase();
+        if (matched) {
+          if (recMid) matched.machineId = recMid;
+          if (recHwidHash) matched.hwidHash = recHwidHash;
+          matched.hwidBound = Boolean(matched.hwidHash || matched.machineId);
+          matched.schemaVersion = matched.hwidBound ? 2 : matched.schemaVersion;
+          if (rec.expiresAt && !matched.expiresAt) matched.expiresAt = String(rec.expiresAt);
+        } else {
+          byHash.set(rawHash, {
+            customerRef: String(rec.customerRef || ''),
+            plan: String(rec.plan || ''),
+            licenseId: String(rec.licenseId || ''),
+            licenseKeyHash: rawHash,
+            hashPrefix: rawHash.slice(0, 12),
+            issuedAt: String(rec.timestamp || ''),
+            expiresAt: String(rec.expiresAt || ''),
+            daysLeft: null,
+            status: 'active',
+            revokedAt: '',
+            reason: '',
+            machineId: recMid,
+            hwidHash: recHwidHash,
+            hwidBound: Boolean(recHwidHash || recMid),
+            schemaVersion: (recHwidHash || recMid) ? 2 : 1,
           });
         }
       } else {
+        const recMid = normalizeMachineId(rec.machineId || '');
+        const recHwidHash = String(rec.hwidHash || '').trim().toLowerCase();
         byHash.set(rawHash, {
           customerRef: String(rec.customerRef || ''),
           plan: String(rec.plan || ''),
@@ -810,6 +878,10 @@ function readLicensesState() {
           status: 'active',
           revokedAt: '',
           reason: '',
+          machineId: recMid,
+          hwidHash: recHwidHash,
+          hwidBound: Boolean(recHwidHash || recMid),
+          schemaVersion: (recHwidHash || recMid) ? 2 : 1,
         });
       }
     }
@@ -872,6 +944,23 @@ function readLicensesState() {
     const isFullHash = SHA256_HEX_RE.test(row.licenseKeyHash);
     const distFile = isFullHash ? path.join(ISSUER_DIST_DIR, `${row.licenseKeyHash}.json`) : '';
     const inDistPublic = Boolean(distFile && fs.existsSync(distFile));
+
+    if (inDistPublic) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(distFile, 'utf8'));
+        const sv = Number(manifest.schemaVersion);
+        if (sv === 1 || sv === 2) row.schemaVersion = sv;
+        if (typeof manifest.hwidHash === 'string' && SHA256_HEX_RE.test(manifest.hwidHash.trim())) {
+          row.hwidHash = manifest.hwidHash.trim().toLowerCase();
+          row.hwidBound = true;
+        } else if (sv === 1) {
+          row.hwidBound = false;
+        }
+        if (typeof manifest.expiresAt === 'string' && manifest.expiresAt.trim()) {
+          row.expiresAt = manifest.expiresAt.trim();
+        }
+      } catch {}
+    }
 
     let publishedInLocalClone = null;
     if (cloneExists && isFullHash) {
@@ -1064,6 +1153,7 @@ async function getFullStatus() {
     ok: true,
     host: HOST,
     port: PORT,
+    localMachineId: getLocalMachineId(),
     version: vInfo.version,
     optimizerVersion: vInfo.optimizerVersion,
     optimizerHeaderVersion: vInfo.optimizerHeaderVersion,
@@ -1092,11 +1182,15 @@ function parseIssueOutput(stdout) {
   const licenseIdMatch = stdout.match(/LicenseId:\s+([^\r\n]+)/);
   const expiresMatch = stdout.match(/Expira em:\s+([^\r\n]+)/);
   const shaMatch = stdout.match(/SHA-256:\s+([0-9a-f]{64})/i);
+  const machineIdMatch = stdout.match(/MachineId:\s+(SFM-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4})/i);
+  const hwidShaMatch = stdout.match(/HWID SHA-256:\s+([0-9a-f]{64})/i);
   return {
     licenseKey: keyMatch ? keyMatch[1].trim() : '',
     licenseId: licenseIdMatch ? licenseIdMatch[1].trim() : '',
     expiresAt: expiresMatch ? expiresMatch[1].trim() : '',
     licenseKeyHash: shaMatch ? shaMatch[1].trim().toLowerCase() : '',
+    machineId: machineIdMatch ? machineIdMatch[1].trim().toUpperCase() : '',
+    hwidHash: hwidShaMatch ? hwidShaMatch[1].trim().toLowerCase() : '',
   };
 }
 
@@ -1136,6 +1230,94 @@ async function handleApi(req, res, urlObj) {
   // ---------- TAB 1: LICENSES ----------
   if (req.method === 'GET' && pathname === '/api/licenses') {
     sendJson(res, 200, readLicensesState());
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/licenses/bindings') {
+    const cfg = readTelemetryConfig();
+    if (!cfg.workerUrl || !cfg.adminToken) {
+      sendJson(res, 200, { ok: true, configured: false, bindings: {} });
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const remoteResp = await fetch(`${cfg.workerUrl}/v1/license/bindings`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${cfg.adminToken}` },
+        signal: ctrl.signal,
+      });
+      const remoteData = await remoteResp.json().catch(() => null);
+      if (!remoteResp.ok || !remoteData || !remoteData.ok) {
+        sendJson(res, 200, {
+          ok: true,
+          configured: true,
+          error: (remoteData && remoteData.error) || `HTTP ${remoteResp.status}`,
+          bindings: {},
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        configured: true,
+        updatedAt: remoteData.updatedAt || null,
+        bindings: remoteData.bindings && typeof remoteData.bindings === 'object' ? remoteData.bindings : {},
+      });
+    } catch (err) {
+      sendJson(res, 200, {
+        ok: true,
+        configured: true,
+        error: String(err?.message || err),
+        bindings: {},
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/reset-binding') {
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria para resetar o PC.' });
+      return;
+    }
+    const licenseKeyHash = typeof body.licenseKeyHash === 'string' ? body.licenseKeyHash.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(licenseKeyHash)) {
+      sendJson(res, 400, { ok: false, error: 'licenseKeyHash invalido.' });
+      return;
+    }
+    const cfg = readTelemetryConfig();
+    if (!cfg.workerUrl || !cfg.adminToken) {
+      sendJson(res, 400, { ok: false, error: 'Configure a URL do Worker e ADMIN_TOKEN na aba Uso & Contas primeiro.' });
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const remoteResp = await fetch(`${cfg.workerUrl}/v1/license/reset`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.adminToken}`,
+        },
+        body: JSON.stringify({ licenseKeyHash }),
+        signal: ctrl.signal,
+      });
+      const remoteData = await remoteResp.json().catch(() => null);
+      if (!remoteResp.ok || !remoteData || !remoteData.ok) {
+        sendJson(res, remoteResp.status || 502, {
+          ok: false,
+          error: (remoteData && remoteData.error) || `Worker respondeu HTTP ${remoteResp.status}`,
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true, reset: true, licenseKeyHash });
+    } catch (err) {
+      sendJson(res, 502, { ok: false, error: `Falha ao conectar no Worker: ${String(err?.message || err)}` });
+    } finally {
+      clearTimeout(timer);
+    }
     return;
   }
 
@@ -1179,8 +1361,15 @@ async function handleApi(req, res, urlObj) {
       return;
     }
 
+    const machineId = normalizeMachineId(body.machineId || '');
+    if (machineId && !MACHINE_ID_RE.test(machineId)) {
+      sendJson(res, 400, { ok: false, error: 'ID do PC invalido. Use o formato SFM-XXXX-XXXX-XXXX.' });
+      return;
+    }
+
     const args = ['-Plan', plan, '-CustomerRef', customerRef];
     if (days > 0) args.push('-Days', String(days));
+    if (machineId) args.push('-MachineId', machineId);
 
     mutationInProgress = true;
     try {
@@ -1202,10 +1391,72 @@ async function handleApi(req, res, urlObj) {
         licenseId: parsed.licenseId,
         expiresAt: parsed.expiresAt,
         licenseKeyHash: parsed.licenseKeyHash,
+        machineId: parsed.machineId || machineId,
+        hwidHash: parsed.hwidHash,
         plan,
         days: days || (plan === 'trial' ? 3 : plan === 'monthly' ? 30 : 365),
         customerRef,
         note,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs: result.durationMs,
+      });
+    } finally {
+      mutationInProgress = false;
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/licenses/rebind') {
+    if (mutationInProgress) {
+      sendJson(res, 409, { ok: false, error: 'Ja existe uma operacao em andamento.' });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, error: 'Confirmacao explicita obrigatoria para vincular/trocar PC.' });
+      return;
+    }
+
+    const licenseKeyHash = typeof body.licenseKeyHash === 'string' ? body.licenseKeyHash.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(licenseKeyHash)) {
+      sendJson(res, 400, { ok: false, error: 'licenseKeyHash invalido.' });
+      return;
+    }
+    const licenseId = sanitizeCleanString(body.licenseId || '', 80);
+    const plan = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
+    const expiresAt = sanitizeCleanString(body.expiresAt || '', 64);
+    const customerRef = sanitizeCleanString(body.customerRef || '', 120);
+    const machineId = normalizeMachineId(body.machineId || '');
+
+    if (!licenseId || !ALLOWED_PLANS.has(plan) || !expiresAt || customerRef === null) {
+      sendJson(res, 400, { ok: false, error: 'Campos obrigatorios invalidos para rebind.' });
+      return;
+    }
+    if (!MACHINE_ID_RE.test(machineId)) {
+      sendJson(res, 400, { ok: false, error: 'ID do PC invalido. Use o formato SFM-XXXX-XXXX-XXXX.' });
+      return;
+    }
+
+    const args = [
+      '-Rebind',
+      '-LicenseKeyHash', licenseKeyHash,
+      '-LicenseId', licenseId,
+      '-Plan', plan,
+      '-ExpiresAt', expiresAt,
+      '-MachineId', machineId,
+    ];
+    if (customerRef) args.push('-CustomerRef', customerRef);
+
+    mutationInProgress = true;
+    try {
+      const result = await runPsScriptInIssuer('scripts/issue-and-publish.ps1', args);
+      const parsed = parseIssueOutput(result.stdout);
+      sendJson(res, result.exitCode === 0 ? 200 : 500, {
+        ok: result.exitCode === 0,
+        exitCode: result.exitCode,
+        machineId: parsed.machineId || machineId,
+        hwidHash: parsed.hwidHash,
         stdout: result.stdout,
         stderr: result.stderr,
         durationMs: result.durationMs,
