@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      2.1.4
+// @version      2.1.5
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '2.1.4'; // app/optimizer release version
+  const VERSION = '2.1.5'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2609,7 +2609,7 @@
     ['transfer rule', /=\[1,2\.5,2\.5,4,2\.5,3,3\];function [\w$]+\(e,t\)\{let n=1;for\(let r=e\.rarity\+1;r<=t\.rarity;r\+\+\)n\/=[\w$]+\[r\]\?\?3;return n\}[\s\S]{0,300}?\{let r=n\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\);return\{\.\.\.t,stars:i,refine:a,effects:\[\.\.\.t\.effects\?\?\[\]\]\}/],
     // …and only from an item of the same map as the new one or later (itemMap), never a Unique one (xferOk)
     // since 12/15 the checks return codes (same order: unique, class, rarity, then the source map must be >= the target's)
-    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}/],
+    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/[\s\S]{0,200}?function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}/],
     // (the checks moved far from the map function on 12/15 18h: checked on their own)
     ['transfer check order', /if\([\w$]+\[e\.defId\]\?\.unique\|\|[\w$]+\[t\.defId\]\?\.unique\)return\{code:`unique`\}[\s\S]{0,300}?if\(t\.rarity<=e\.rarity\)return\{code:`rarity`\};let i=[\w$]+\(e\.defId\),a=[\w$]+\(t\.defId\);if\(i<a\)return\{code:`map`/],
     // the optimizer reads the cost from the game's own function (hook lJ); since 12/15 18h gold has a level term and a
@@ -2617,7 +2617,7 @@
     ['reforge cost', /r=40\*\(1\+n\.reqLevel\/10\)\*\(1\+e\.rarity\),i=250\*\([\w$]+\(n\.reqLevel\)-1\)\*\([\w$]+\[e\.rarity\]\?\?1\);return\{dust:Math\.round\(6\*\(1\+n\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(r\+i\)\*[\w$]+\(t\)\}/],
     ['boss simulation', /function [\w$]+\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/],
     ['protected refine Dust cost', /return Math\.round\(4\*n\*n\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\*\.5\)\)\}const [\w$]+=e=>\([\w$]+\[e\.refine\]\?\?0\)<1/],
-    ['point reset cost', /return`Nenhum ponto gasto`;let i=[\w$]+\(r\.baseLevel\)/],
+    ['point reset cost', /return`Nenhum ponto gasto`;let i=[\w$]+\([\w$]+(?:\.baseLevel)?\)/],
   ];
   // CHECKS-END
   // item swap between your accounts (state; the step is near the Advisor): declared early, the panel reads it
@@ -2645,9 +2645,51 @@
     for (const p of fresh.reverse()) forgeLogAdd(`Game update (${new Date(p.at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}): ${en(p.title)}: ${en(p.summary)} Plans now follow the new rules.`);
     if (fresh.length) setTimeout(() => notify(`Game update: ${fresh.map((p) => en(p.title)).join(' · ')}`), 800);
   }
+  let GAME_WORKER_CACHE = null;
+  async function fetchJsText(u) {
+    try {
+      const r = await fetch(u, { cache: 'no-cache' });
+      const t = await r.text();
+      return r.ok && !/^\s*</.test(t) ? t : null;
+    } catch (_) { return null; }
+  }
+  async function findGameWorker(indexRaw, indexSrc) {
+    const base = indexSrc || location.href;
+    if (GAME_WORKER_CACHE && (!indexSrc || GAME_WORKER_CACHE.indexSrc === indexSrc)) return GAME_WORKER_CACHE;
+    const direct = indexRaw && indexRaw.match(/worker-[\w-]+\.js/);
+    if (direct) {
+      const url = new URL('/assets/' + direct[0], base).href;
+      const raw = await fetchJsText(url);
+      if (raw) {
+        GAME_WORKER_CACHE = { indexSrc: indexSrc || '', name: direct[0], url, raw };
+        return GAME_WORKER_CACHE;
+      }
+      return null;
+    }
+    if (!indexRaw) return null;
+    const refs = new Set();
+    for (const m of indexRaw.matchAll(/(?:from\s*|import\s*\(\s*)["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
+    for (const m of indexRaw.matchAll(/["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
+    const rank = (r) => (/store-/i.test(r) ? 0 : /game|engine|worker|main/i.test(r) ? 1 : 2);
+    const list = [...refs].sort((a, b) => rank(a) - rank(b));
+    for (const rel of list) {
+      const chunkUrl = new URL(rel, base).href;
+      const chunkTxt = await fetchJsText(chunkUrl);
+      if (!chunkTxt) continue;
+      const wm = chunkTxt.match(/worker-[\w-]+\.js/);
+      if (!wm) continue;
+      const url = new URL('/assets/' + wm[0], base).href;
+      const raw = await fetchJsText(url);
+      if (raw) {
+        GAME_WORKER_CACHE = { indexSrc: indexSrc || '', name: wm[0], url, raw };
+        return GAME_WORKER_CACHE;
+      }
+    }
+    return null;
+  }
   async function checkGameVersion(raw, src) {
-    const wm = raw.match(/worker-[\w-]+\.js/);
-    const ver = src.split('/').pop() + ' + ' + (wm ? wm[0] : '?');
+    const wf = await findGameWorker(raw, src);
+    const ver = src.split('/').pop() + ' + ' + (wf ? wf.name : '?');
     const checksSig = WORKER_CHECKS.map(([l, r]) => l + ':' + r.source).join('|') + '||' + GAME_CMDS.join(',');
     const prev = lsGet('sfOtim.gameCheck', null);
     if (prev && prev.ver === ver && prev.script === VERSION && prev.ok && prev.checksSig === checksSig) {
@@ -2659,8 +2701,7 @@
       }
       return;
     }
-    let w = null;
-    try { if (wm) { const r = await fetch(new URL('/assets/' + wm[0], location.href), { cache: 'no-cache' }); const t = await r.text(); if (r.ok && !/^\s*</.test(t)) w = t; } } catch (_) { /* network */ }
+    const w = wf && wf.raw ? wf.raw : null;
     if (!w) return; // couldn't download it (game switching versions right now?): check on the next load
     const fails = WORKER_CHECKS.filter(([, re]) => !re.test(w)).map(([label]) => label)
       .concat(GAME_CMDS.filter((c) => !w.includes('case`' + c + '`:')).map((c) => 'command ' + c));
@@ -2706,7 +2747,7 @@
     return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
   }
   async function selfTest(force) {
-    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st4';
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st5';
     const prev = lsGet('sfo.selfTest', null);
     if (!force && prev && prev.key === key && !(prev.fails && prev.fails.length) && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = []; return prev; }
     const s = liveSave(); if (!s || !GAME) return null;
@@ -2943,19 +2984,28 @@
       const t = await r.text();
       return r.ok && !/^\s*</.test(t) ? t : null;
     };
-    let src = script.src;
-    let raw = await getJs(src);
-    if (!raw) {
+    let indexSrc = script.src;
+    let indexRaw = await getJs(indexSrc);
+    if (!indexRaw) {
       // the page has the old code (cache) and the game was already updated: use the newest one,
       // which is the same one the server runs
       const html = await (await fetch('/?sfo=' + Date.now(), { cache: 'no-store' })).text();
       const m = html.match(/src="(\/assets\/index-[\w-]+\.js)"/);
-      if (m) { src = new URL(m[1], location.href).href; raw = await getJs(src); }
+      if (m) { indexSrc = new URL(m[1], location.href).href; indexRaw = await getJs(indexSrc); }
     }
-    if (!raw) throw new Error("Couldn't download the game code. Reload the page (F5) and try again.");
-    try { await checkGameVersion(raw, src); } catch (e) { console.warn('[Optimizer] version check', e); }
-    try { readUpdates(raw); } catch (e) { console.warn('[Optimizer] updates board', e); }
-    LOADED_BUNDLE = src.split('/').pop();
+    if (!indexRaw) throw new Error("Couldn't download the game code. Reload the page (F5) and try again.");
+    try { await checkGameVersion(indexRaw, indexSrc); } catch (e) { console.warn('[Optimizer] version check', e); }
+    try { readUpdates(indexRaw); } catch (e) { console.warn('[Optimizer] updates board', e); }
+    LOADED_BUNDLE = indexSrc.split('/').pop();
+
+    let raw = indexRaw, formulaSrc = indexSrc;
+    if (!/function [\w$]+\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}/.test(indexRaw)) {
+      const wf = await findGameWorker(indexRaw, indexSrc);
+      if (!wf || !wf.raw) throw new Error("Couldn't find the game's worker bundle. Reload the page (F5) and try again.");
+      raw = wf.raw;
+      formulaSrc = wf.url;
+    }
+    const src = formulaSrc;
 
     const pick = (re, what) => {
       const m = [...raw.matchAll(re)];
@@ -2977,7 +3027,7 @@
     names.Cae = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e\.defId,t\),r=[\w$]+\(e\.defId\),i=n\?/g, 'elevate (cost)')[1];
     names.wae = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e\.defId,t\);if\(!n\)return null;let r=/g, 'elevate (result)')[1];
     { // optional: a map's raw material drops and the game's per-map renaming (maps 6+ have their own materials)
-      const mr = [...raw.matchAll(/function ([\w$]+)\(e\)\{let t=new Set;for\(let n of [\w$]+\[e\]\?\.spawns\?\?\[\]\)for\(let e of [\w$]+\[n\.monster\]\?\.drops\?\?\[\]\)/g)];
+      const mr = [...raw.matchAll(/function ([\w$]+)\(e\)\{let t=(?:\/\*[^*]*\*\/\s*)?new Set(?:\(\))?;for\(let n of [\w$]+\[e\]\?\.spawns\?\?\[\]\)for\(let e of [\w$]+\[n\.monster\]\?\.drops\?\?\[\]\)/g)];
       const mt = [...raw.matchAll(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[[\w$]+\(e\)\];if\(!n\)return t;/g)];
       if (mr.length === 1) names.mapRaw = mr[0][1];
       if (mt.length === 1) names.mapTr = mt[0][1];
@@ -3000,12 +3050,14 @@
     // hero odds, the Dec 2026 pity (each failure from Legendary up adds a little to the next try at that tier), pet odds, cost
     opt(/([\w$]+)=(\[[\d.,]+\]),(?:([\w$]+)=(\[[\d.e,-]+\]);function [\w$]+\(e,t=0\)\{[^}]*\}(?:const |var |let ))?[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,(?:[\w$]+=\[[\d.e,]+\],)*([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(?:(\d+)\*\*e|[\w$]+\((\d+),e\))\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePity = m[4] || '[]'; names.fusePet = m[6]; names.fuseCost = m[7]; });
     opt(/([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0[;,]/g, 'level transfer', (m) => { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; });
+    if (!names.xferResult) opt(/function ([\w$]+)\(e,t\)\{let n=\{\.\.\.t\},r=[\w$]+\(n,Math\.floor\([\w$]+\(e\)\*[\w$]+\)\);return\{level:n\.baseLevel,xp:n\.baseXp,gained:r\.base\}\}function ([\w$]+)\(e,t,n\)\{return t\.uid===n\.uid\?`Escolha dois heróis diferentes`:[\s\S]{0,400}?e\.gold<([\w$]+)\(t\)/g, 'level transfer (worker)', (m) => { names.xferResult = m[1]; names.xferCheck = m[2]; names.xferCost = m[3]; });
     opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;(?:let i=([\w$]+)\(e,t\);if\(|if\(([\w$]+)\(e,t\),)r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2] || m[3]; names.inheritMax = m[4]; });
     opt(/(?:let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,|([\w$]+)=Object\.fromEntries\(([\w$]+)\.map\(e=>\[e\.id,e\]\)\),[\w$]+=\4,[\w$]+=\{comum:\{name:`Comum`)/g, 'traits', (m) => { names.TRAITS = m[1] || m[3]; });
     opt(/function ([\w$]+)\(e,t\)\{return e\.roster\.filter\(e=>e\.uid!==t\.uid&&e\.rarity===t\.rarity\)\.sort/g, 'fusion partners', (m) => { names.heroPartners = m[1]; });
     // the Trait Altar: how likely each trait tier is per hero rarity, and the Souls a roll costs (the reroll tool's odds)
     opt(/function ([\w$]+)\(e\)\{return e>=3\?\{comum:/g, 'trait tiers', (m) => { names.traitTiers = m[1]; });
     opt(/pergaminho_de_traco\?\?0,[\w$]+=([\w$]+)\[t\.rarity\]/g, 'trait roll cost', (m) => { names.traitCost = m[1]; });
+    if (!names.traitCost) opt(/([\w$]+)=\[[\d.,e]+\],[\w$]+=`pergaminho_de_traco`/g, 'trait roll cost (worker)', (m) => { names.traitCost = m[1]; });
     // the Trait Seed's gold price for the 2nd trait, per hero rarity (Dec 17: Legendary 250M, Immortal 500M, Arcane+ 1B)
     opt(/[\w$]+=`semente_de_traco`,([\w$]+)=\[[\d.e,]+\]/g, 'trait seed cost', (m) => { names.seedCost = m[1]; });
     // (Dec 16 update: the owned-pet set is built once first, `let n=X(e);return e.pets.filter(e=>…&&!n.has(…`)
@@ -3018,14 +3070,14 @@
     opt(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\);if\(!t\)return [\w$]+\(e\.speciesId,e\.rarity\);let n=\{elemDmgPct:t\.dmg\}/g, 'pet instance bonuses', (m) => { names.petStatsOf = m[1]; });
     // Expeditions (Dec 18): the game's own preview (power vs the recommended power, odds, rewards), slots, open
     // missions, and the Outpost's unspent points and upgrade tracks
-    opt(/function ([\w$]+)\(e,t\)\{if\(![\w$]+\(e\)\)return`Vença o Boss do mapa 5 para abrir as expedições`;/g, 'expedition preview', (m) => { names.expPrev = m[1]; });
+    opt(/function ([\w$]+)\(([\w$]+),([\w$]+)\)\{if\(![\w$]+\(\2\)\)return`Vença o Boss do mapa 5 para abrir as expedições`;/g, 'expedition preview', (m) => { names.expPrev = m[1]; });
     opt(/function ([\w$]+)\(e\)\{let t=[\w$]+\.filter\(t=>[\w$]+\(e,t\)\)\.length;return t\?t\+ \+!!e\.vip:0\}/g, 'expedition slots', (m) => { names.expSlots = m[1]; });
     opt(/([\w$]+)=e=>[\w$]+\(e\)\?[\w$]+\.filter\(\(t,n\)=>[\w$]+\(e,n\)\):\[\]/g, 'expedition missions', (m) => { names.expMissions = m[1]; });
     opt(/([\w$]+)=e=>\{let t=e\.expeditions;return t\?Math\.max\(0,t\.postLevel-([\w$]+)\.reduce/g, 'outpost points', (m) => { names.expPts = m[1]; names.expTracks = m[2]; });
-    const mReq = pick(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<n\.reqLevel/g, 'item requirements');
+    const mReq = pick(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<(?:n\.reqLevel|[\w$]+\(n\))/g, 'item requirements');
     names.req = mReq[1]; names.B = mReq[2];
 
-    const code = 'window.__sfEval=(s)=>eval(s);' + raw.split('import.meta.url').join(JSON.stringify(src));
+    const code = 'window.__sfEval=(s)=>eval(s);' + raw.split('import.meta.url').join(JSON.stringify(formulaSrc));
     const fr = document.createElement('iframe');
     fr.style.display = 'none';
     fr.setAttribute('aria-hidden', 'true');
@@ -3035,6 +3087,8 @@
     w.Worker = class extends w.EventTarget { postMessage() {} terminate() {} start() {} };
     w.WebSocket = class { send() {} close() {} };
     w.Audio = class { play() { return Promise.resolve(); } pause() {} addEventListener() {} };
+    w.setInterval = () => 0;
+    w.postMessage = () => {};
     try {
       Object.defineProperty(w.navigator, 'serviceWorker', {
         value: { register: () => new Promise(() => {}), addEventListener() {}, ready: new Promise(() => {}) },
@@ -3056,7 +3110,7 @@
     if (!ev) throw new Error("The game copy didn't expose its functions.");
     // rarity names: found by their contents (the list was renamed Ne → Ir by 12/15, and Ne became a number list)
     let Ne = null;
-    try { const mNe = raw.match(/([\w$]+)=\[`Comum`,`Raro`,`[^`]+`,`Lend[^`]*`,`Imortal`/); if (mNe) Ne = ev(mNe[1]); } catch (_) { /* labels only */ }
+    try { const mNe = raw.match(/const ([\w$]+)=\[`Comum`,`Raro`,`[^`]+`,`Lend[^`]*`,`Imortal`/) || raw.match(/([\w$]+)=\[`Comum`,`Raro`,`[^`]+`,`Lend[^`]*`,`Imortal`/); if (mNe) Ne = ev(mNe[1]); } catch (_) { /* labels only */ }
     if (!Array.isArray(Ne) || !Ne.every((x) => typeof x === 'string')) Ne = ['Common', 'Rare', 'Epic', 'Legendary', 'Immortal', 'Arcane', 'Divine'];
     GAME = {
       X5: ev(names.X5), req: ev(names.req), B: ev(names.B), F: ev(names.F), SK: ev(names.SK), SUM: ev(names.SUM), Ne,
@@ -8144,22 +8198,30 @@
     if (!lab && SIM) return SIM;
     if (lab && LAB_SIM) return LAB_SIM;
     const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
-    let raw = main ? await (await fetch(main.src, { cache: 'no-cache' })).text() : '';
-    let wm = raw.match(/worker-[\w-]+\.js/);
-    if (!wm) {
+    let indexSrc = main ? main.src : '';
+    let raw = indexSrc ? (await fetchJsText(indexSrc) || '') : '';
+    let wf = await findGameWorker(raw, indexSrc);
+    if (!wf || !wf.raw) {
       const html = await (await fetch('/?sfo=' + Date.now(), { cache: 'no-store' })).text();
       const m = html.match(/src="(\/assets\/index-[\w-]+\.js)"/);
-      if (m) { raw = await (await fetch(m[1], { cache: 'no-cache' })).text(); wm = raw.match(/worker-[\w-]+\.js/); }
+      if (m) {
+        indexSrc = new URL(m[1], location.href).href;
+        raw = await fetchJsText(indexSrc) || '';
+        GAME_WORKER_CACHE = null;
+        wf = await findGameWorker(raw, indexSrc);
+      }
     }
-    if (!wm) throw new Error("couldn't find the game's combat code");
-    const url = new URL('/assets/' + wm[0], location.href).href;
-    const src = await (await fetch(url, { cache: 'no-cache' })).text();
+    if (!wf || !wf.raw) throw new Error("couldn't find the game's combat code");
+    const url = wf.url;
+    const src = wf.raw;
     const one = (re, what) => { const m = [...src.matchAll(re)]; if (m.length !== 1) throw new Error(`The game changed: couldn't find "${what}". Update the script.`); return m[0][1]; };
     const eg = one(/function ([\w$]+)\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/g, 'boss simulation');
     const cm = src.match(new RegExp('function ' + eg.replace(/\$/g, '\\$') + '\\(e,t,n\\)\\{let r=new ([\\w$]+)\\('));
     if (!cm) throw new Error('The game changed: couldn\'t find "hunt simulation". Update the script.');
     const xm = src.match(/function ([\w$]+)\(e\)\{(?:if\(e\.pet\)\{.{0,200}?\}\})?if\(e\.hero\)\{let t=Math\.min\(Math\.max\(0,e\.hero\.rarity\),6\)/); // since 12/10 a pet branch comes first
-    const wn = one(/let n=e\.save,r=[\w$]+\(e,t\);if\(!r\)return`Herói inválido`;if\(![\w$]+\(r\)\)return`Nenhum ponto gasto`;let i=([\w$]+)\(r\.baseLevel\)/g, 'reset cost');
+    const wnM = [...src.matchAll(/let n=e\.save,r=[\w$]+\(e,t\);if\(!r\)return`Herói inválido`;if\(![\w$]+\(r\)\)return`Nenhum ponto gasto`;let i=([\w$]+)\((r(?:\.baseLevel)?)\)/g)];
+    if (wnM.length !== 1) throw new Error('The game changed: couldn\'t find "reset cost". Update the script.');
+    const wnFn = wnM[0][1], wnTakesHero = wnM[0][2] === 'r';
     // the scoring workers' game tables and functions, from this same combat code (the page reads them from its copy of
     // the main code; the self-test checks both give identical scores). Any missing: lineups are scored on the page.
     const scoreGame = (() => {
@@ -8167,7 +8229,7 @@
       // the hero stats function alone (unique in the code): what follows it keeps changing between updates
       // (a stats table, then a subclass table on Dec 17, then another function in the next update)
       const x5 = o(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}/g);
-      const rq = o(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<n\.reqLevel/g);
+      const rq = o(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<(?:n\.reqLevel|[\w$]+\(n\))/g);
       const one1 = (re) => { const m = o(re); return m && m[1]; };
       const v = {
         SK: one1(/([\w$]+)=\{golpe_pesado:\{id:`golpe_pesado`/g), SUM: one1(/([\w$]+)=\{matilha:`stone-wolf`/g),
@@ -8237,7 +8299,7 @@
       const b={mapId:map,stage:stage||5,useMine:true,potions:s.potions,maxSeconds:600};let cost=0,wins=0,sec=0,deaths=0;
       for(const sd of seeds){const r=self.__SfoEg(self.__sfoSeed(s,sd),b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
       return{cost,wins,runs:seeds.length,sec,deaths}};
-      self.__sfoReset=(lvl)=>${wn}(lvl);
+      self.__sfoReset=(lvl)=>${wnFn}(${wnTakesHero ? '{baseLevel:lvl}' : 'lvl'});
       self.__sfoVal=(its)=>${xm ? 'its.map(it=>' + xm[1] + '({item:it}))' : 'null'};
       self.__sfoFarm=(map,stage,pts,tacs,secs,seeds,mods)=>{let xp=0,sec=0,kills=0,deaths=0,wipes=0,bossWipes=0,boss=0,gold=0,drops=0,chests=0;const xpBy={};
         for(const sd of seeds){const s=structuredClone(self.__sfoSave);if(mods&&mods.swap){const w=mods.swap,o=s.heroes[w.i];s.roster=(s.roster||[]).filter(h=>h.uid!==w.hero.uid);if(o){delete o.petUid;s.roster.push(o);}s.heroes[w.i]=w.hero;}for(const h of s.heroes){if(pts[h.uid])h.skillPts=pts[h.uid];if(tacs&&tacs[h.uid])h.tactics=tacs[h.uid];if(mods&&mods.eq&&mods.eq[h.uid])h.equippedSkills=mods.eq[h.uid];if(mods&&mods.traits&&mods.traits[h.uid])h.traits=mods.traits[h.uid];if(mods&&mods.books&&mods.books[h.uid])h.skillBooks=mods.books[h.uid];h.baseXp=0;}if(mods&&mods.order)s.heroes=mods.order.map(u=>s.heroes.find(h=>h.uid===u)).filter(Boolean);const L0=Object.fromEntries(s.heroes.map(h=>[h.uid,h.baseLevel]));const g0=s.gold||0;const c0=s.chests||0;const u0=new Set((s.bag||[]).map(i=>i.uid));
@@ -10310,10 +10372,13 @@
   async function wbBoss() {
     if (!WB_BOSS) {
       const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
-      const raw = main ? await (await fetch(main.src)).text() : '';
-      const r = raw.match(/=`\d{4}-\d\d-\d\d`,[\w$]+=(\[\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\}(?:,\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\})*\]),[\w$]+=`(\d{4}-\d\d-\d\d)`/);
+      const raw = main ? (await fetchJsText(main.src) || '') : '';
+      const wf = main ? await findGameWorker(raw, main.src) : GAME_WORKER_CACHE;
+      const srcTxt = (wf && wf.raw ? wf.raw + '\n' : '') + raw;
+      const r = srcTxt.match(/=`\d{4}-\d\d-\d\d`,[\w$]+=(\[\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\}(?:,\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\})*\]),[\w$]+=`(\d{4}-\d\d-\d\d)`/)
+        || srcTxt.match(/[\w$]+=(\[\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\}(?:,\{id:`[a-z_]+`,name:`[^`]+`,element:`[a-z]+`\})*\])[\s\S]{0,260}?Date\.parse\(`(\d{4}-\d\d-\d\d)`\)/);
       if (r) WB_BOSS = { list: [...r[1].matchAll(/id:`([a-z_]+)`/g)].map((x) => x[1]), from: r[2] };
-      else { const m = raw.match(/[\w$]+=`([a-z_]+)`,[\w$]+=\[\{id:`\1`,name:`[^`]+`,element:`/); if (m) WB_BOSS = { list: [m[1]], from: '2026-12-14' }; } // the old single boss
+      else { const m = srcTxt.match(/[\w$]+=`([a-z_]+)`,[\w$]+=\[\{id:`\1`,name:`[^`]+`,element:`/); if (m) WB_BOSS = { list: [m[1]], from: '2026-12-14' }; } // the old single boss
       if (!WB_BOSS) return null;
     }
     const t = new Date(Date.now() - 3 * 3600e3); t.setUTCDate(t.getUTCDate() - (t.getUTCDay() + 6) % 7);
@@ -14431,10 +14496,12 @@
     const info = { id: id || 'wb', name: id || 'World Boss', element: '', resists: {}, immunes: [], weaks: [], label: 'WB vivo' };
     try {
       const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
-      const raw = main ? await (await fetch(main.src)).text() : '';
-      if (id && raw) {
+      const raw = main ? (await fetchJsText(main.src) || '') : '';
+      const wf = GAME_WORKER_CACHE || (main ? await findGameWorker(raw, main.src) : null);
+      const srcTxt = (wf && wf.raw ? wf.raw + '\n' : '') + raw;
+      if (id && srcTxt) {
         const re = new RegExp(`id:\`${id}\`,name:\`([^\`]+)\`,element:\`([a-z_]+)\``);
-        const m = re.exec(raw);
+        const m = re.exec(srcTxt);
         if (m) { info.name = m[1]; info.element = normEl(m[2]); }
       }
       if (id && GAME && GAME.MON && GAME.MON[id]) {
