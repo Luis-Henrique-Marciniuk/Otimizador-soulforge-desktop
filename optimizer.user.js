@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      2.0.1
+// @version      2.0.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '2.0.1'; // app/optimizer release version
+  const VERSION = '2.0.2'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2706,7 +2706,7 @@
     return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
   }
   async function selfTest(force) {
-    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st3';
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st4';
     const prev = lsGet('sfo.selfTest', null);
     if (!force && prev && prev.key === key && !(prev.fails && prev.fails.length) && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = []; return prev; }
     const s = liveSave(); if (!s || !GAME) return null;
@@ -3365,7 +3365,19 @@
     const role = H.map((h) => roleOf(h, roles));
     const active = H.map((h, i) => role[i] !== 'off');
 
-    const eq = H.map((h) => ({ ...h.equipment })); // current assignment (mutable)
+    const makeCanonEq = (src) => {
+      const o = {};
+      for (const s of SLOTS) o[s] = src ? src[s] : undefined;
+      if (src) for (const k of Object.keys(src)) if (!SLOTS.includes(k) && src[k] !== undefined) o[k] = src[k];
+      return o;
+    };
+    const stripEq = (e) => {
+      const o = {};
+      for (const s of SLOTS) if (e[s]) o[s] = e[s];
+      for (const k of Object.keys(e)) if (!SLOTS.includes(k) && e[k]) o[k] = e[k];
+      return o;
+    };
+    const eq = H.map((h) => makeCanonEq(h.equipment)); // current assignment (mutable, canonical slot order)
     const copies = H.map((h, i) => ({ ...h, equipment: eq[i] }));
     const saveCopy = { ...save, heroes: copies };
     // a hero's stats depend only on that hero (and the account, fixed here), never on the others' gear: within one
@@ -3463,7 +3475,7 @@
             sts[i] = stOf(i);
             evals++;
             const rs = evalAll(sts), t = total(rs);
-            for (const sl of pick) { if (old[sl]) eq[i][sl] = old[sl]; else delete eq[i][sl]; }
+            for (const sl of pick) eq[i][sl] = old[sl];
             if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { pick, t, rs };
             if (late(clk)) yield;
           }
@@ -3493,7 +3505,7 @@
             let giveBack;
             if (j >= 0) {
               giveBack = mine && canUse(j, mine) ? mine : undefined;
-              if (giveBack) eq[j][slot] = giveBack; else delete eq[j][slot];
+              eq[j][slot] = giveBack;
             }
             const sts = cur.map((r) => r.st);
             sts[i] = stOf(i);
@@ -3502,14 +3514,14 @@
             const rs = evalAll(sts);
             const t = total(rs);
             // undo
-            if (mine) eq[i][slot] = mine; else delete eq[i][slot];
+            eq[i][slot] = mine;
             if (j >= 0) eq[j][slot] = cand;
             if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { cand, j, t, rs, giveBack };
             if (late(clk)) yield;
           }
           if (best) {
             eq[i][slot] = best.cand;
-            if (best.j >= 0) { if (best.giveBack) eq[best.j][slot] = best.giveBack; else delete eq[best.j][slot]; }
+            if (best.j >= 0) eq[best.j][slot] = best.giveBack;
             cur = best.rs; curTotal = best.t;
             improved = true;
           }
@@ -3533,7 +3545,7 @@
         changes.push({ hero: i, slot, from: a || null, to: b || null, source: from });
       }
     });
-    return { role, focus, mix, mapId: save.mapId, refInc, before, after: cur, gain: curTotal - total(before), changes, evals, final: eq.map((e) => ({ ...e })) };
+    return { role, focus, mix, mapId: save.mapId, refInc, before, after: cur, gain: curTotal - total(before), changes, evals, final: eq.map(stripEq) };
   }
 
   // ------------------------------------------------- skill points
@@ -6024,7 +6036,7 @@
       const working = (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING)) && NOW.text && Date.now() - NOW.at < 10 * 60 * 1000;
       if (!sv) html = 'Waiting for the game to load…';
       else if (GUARD.reason) html = `<span class="dn">Stopped: ${esc(GUARD.reason)}</span> · click the button to resume`;
-      else if (SELF_FAIL.length && !BUSY) html = `<span class="dn">Broken after a game update:</span> ${esc(SELF_FAIL.map((f) => f.split(':')[0]).join(', '))}`;
+      else if (SELF_FAIL.length && !BUSY) { html = `<span class="dn">Broken after a game update:</span> ${esc(SELF_FAIL.map((f) => f.split(':')[0]).join(', '))}`; title = SELF_FAIL.join(' | '); }
       else if (window.__sfdPause) html = '<span class="dn">Paused:</span> this account is open in another window';
       else if (autoPaused()) html = '<span class="dn">Paused</span> · nothing runs on its own (Auto to resume)';
       else if (working) {
