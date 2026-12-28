@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      2.1.5
+// @version      2.1.6
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '2.1.5'; // app/optimizer release version
+  const VERSION = '2.1.6'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2687,6 +2687,52 @@
     }
     return null;
   }
+  let GAME_TR_CACHE = null;
+  async function findGameTranslator(indexRaw, indexSrc) {
+    if (GAME_TR_CACHE && (!indexSrc || GAME_TR_CACHE.indexSrc === indexSrc)) return GAME_TR_CACHE.fn;
+    const fallback = (s, p) => (p && typeof s === 'string') ? s.replace(/\{(\w+)\}/g, (_, k) => (p[k] != null ? String(p[k]) : `{${k}}`)) : s;
+    const TR_RX = /function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(\);if\(n===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(n,e\);|if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\])/;
+    const base = indexSrc || location.href;
+    if (indexRaw) {
+      const refs = new Set();
+      for (const m of indexRaw.matchAll(/(?:from\s*|import\s*\(\s*)["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
+      for (const m of indexRaw.matchAll(/["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
+      const rank = (r) => (/guilda|i18n|lang|locale|text/i.test(r) ? 0 : 1);
+      const list = [...refs].sort((a, b) => rank(a) - rank(b));
+      for (const rel of list) {
+        const chunkUrl = new URL(rel, base).href;
+        const chunkTxt = await fetchJsText(chunkUrl);
+        if (!chunkTxt) continue;
+        const m = TR_RX.exec(chunkTxt);
+        if (!m) continue;
+        const fnName = m[1];
+        const escFn = fnName.replace(/\$/g, '\\$');
+        let exportName = null;
+        for (const em of chunkTxt.matchAll(/export\{([^}]+)\}/g)) {
+          const items = em[1].split(',');
+          for (const it of items) {
+            const part = it.trim();
+            const asM = part.match(new RegExp('^' + escFn + '\\s+as\\s+([\\w$]+)$'));
+            if (asM) { exportName = asM[1]; break; }
+            if (part === fnName) { exportName = fnName; break; }
+          }
+          if (exportName) break;
+        }
+        if (exportName) {
+          try {
+            const mod = await import(chunkUrl);
+            if (typeof mod[exportName] === 'function') {
+              GAME_TR_CACHE = { indexSrc: indexSrc || '', fn: mod[exportName] };
+              return GAME_TR_CACHE.fn;
+            }
+          } catch (e) {
+            console.warn('[Optimizer] translator import failed', chunkUrl, exportName, e);
+          }
+        }
+      }
+    }
+    return fallback;
+  }
   async function checkGameVersion(raw, src) {
     const wf = await findGameWorker(raw, src);
     const ver = src.split('/').pop() + ' + ' + (wf ? wf.name : '?');
@@ -2747,7 +2793,7 @@
     return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
   }
   async function selfTest(force) {
-    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st5';
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st6';
     const prev = lsGet('sfo.selfTest', null);
     if (!force && prev && prev.key === key && !(prev.fails && prev.fails.length) && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = []; return prev; }
     const s = liveSave(); if (!s || !GAME) return null;
@@ -3144,6 +3190,9 @@
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
     for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'petStatsOf', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
+    }
+    if (typeof GAME.tr !== 'function') {
+      try { GAME.tr = await findGameTranslator(indexRaw, indexSrc); } catch (e) { console.warn('[Optimizer] translator fallback', e.message); }
     }
     log('formulas loaded', src, names);
     try { if (typeof liveSave === 'function' && liveSave()) detectSchemaDrift(liveSave(), GAME, { force: true }); } catch (_) { /* ignore */ }
