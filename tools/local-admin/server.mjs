@@ -21,7 +21,180 @@ const NOTES_PATH = path.join(DATA_DIR, 'notes.json');
 const KEYS_PATH = path.join(DATA_DIR, 'issued-keys.json');
 const RELEASE_NOTES_PATH = path.join(DATA_DIR, 'release-notes-2.0.0.json');
 const CHECKLIST_PATH = path.join(DATA_DIR, 'release-checklist-2.0.0.json');
+const TELEMETRY_CONFIG_PATH = path.join(DATA_DIR, 'telemetry-config.json');
+const TELEMETRY_LOCAL_PATH = path.join(DATA_DIR, 'telemetry-local.json');
 const PROFILES_DIR = path.join(os.homedir(), '.soulforge-desktop', 'profiles');
+
+const KNOWN_TELEMETRY_FEATURES = [
+  { id: 'tab:home', label: 'Aba Home', area: 'Navegação' },
+  { id: 'tab:teams', label: 'Aba Times', area: 'Navegação' },
+  { id: 'tab:dungeons', label: 'Aba Dungeons', area: 'Navegação' },
+  { id: 'tab:fusion', label: 'Aba Fusão', area: 'Navegação' },
+  { id: 'tab:forge', label: 'Aba Forja', area: 'Navegação' },
+  { id: 'tab:market', label: 'Aba Market', area: 'Navegação' },
+  { id: 'tab:swap', label: 'Aba Troca', area: 'Navegação' },
+  { id: 'act:improve-team', label: 'Melhorar o time (Home)', area: 'Home' },
+  { id: 'act:preview', label: 'Pré-visualizar ações', area: 'Home' },
+  { id: 'act:apv-all', label: 'Aprovar e Executar (Fila)', area: 'Fila' },
+  { id: 'act:apv-sel', label: 'Executar selecionado (Fila)', area: 'Fila' },
+  { id: 'act:cl-preview', label: 'Pré-visualizar limpeza mochila', area: 'Mochila' },
+  { id: 'act:cl-queue', label: 'Enviar limpeza p/ Fila', area: 'Mochila' },
+  { id: 'auto:sell_bag_full', label: 'Venda automática bolsa cheia', area: 'Mochila' },
+  { id: 'act:recs', label: 'Calcular Times & Skills', area: 'Times' },
+  { id: 'act:rec-skills', label: 'Aplicar pontos livres (skills)', area: 'Times' },
+  { id: 'act:apply-mode-pets', label: 'Aplicar pets recomendados', area: 'Times' },
+  { id: 'act:dg-run-sel', label: 'Executar Dungeons selecionados', area: 'Dungeons' },
+  { id: 'act:ops-dungeon', label: 'Executar Masmorras', area: 'Dungeons' },
+  { id: 'act:exp-sim', label: 'Simular Expedições', area: 'Dungeons' },
+  { id: 'act:exp-collect-resend', label: 'Coletar & Reenviar Expedições', area: 'Dungeons' },
+  { id: 'act:dg-queue-raid', label: 'Executar Incursão (Raids)', area: 'Dungeons' },
+  { id: 'act:depths-apply-pets', label: 'Profundezas: aplicar pets', area: 'Dungeons' },
+  { id: 'act:depths-apply-reforge', label: 'Profundezas: aplicar reforja', area: 'Dungeons' },
+  { id: 'act:ops-smith', label: 'Ferreiro (fila)', area: 'Forja' },
+  { id: 'act:ops-nima', label: 'Simular Nima & Ferrão', area: 'Forja' },
+  { id: 'act:asc-sim', label: 'Simular escolhas ★', area: 'Forja' },
+  { id: 'act:fusion-sim', label: 'Simular Fusões', area: 'Fusão' },
+  { id: 'act:market-scan', label: 'Escanear Mara (Market)', area: 'Market' },
+  { id: 'act:market-sell-scan', label: 'Analisar bolsa p/ vender', area: 'Market' },
+  { id: 'act:market-sell-queue', label: 'Anunciar itens na Mara', area: 'Market' },
+  { id: 'market:buy', label: 'Sub-aba Market: Comprar', area: 'Market' },
+  { id: 'market:sell', label: 'Sub-aba Market: Vender', area: 'Market' },
+  { id: 'market:targets', label: 'Sub-aba Market: Alvos ★', area: 'Market' },
+  { id: 'dg:masmorras', label: 'Sub-aba Dungeons: Masmorras', area: 'Dungeons' },
+  { id: 'dg:expedicoes', label: 'Sub-aba Dungeons: Expedições', area: 'Dungeons' },
+  { id: 'dg:incursao', label: 'Sub-aba Dungeons: Incursão', area: 'Dungeons' },
+  { id: 'dg:profundezas', label: 'Sub-aba Dungeons: Profundezas', area: 'Dungeons' },
+  { id: 'forge:smith', label: 'Sub-aba Forja: Ferreiro', area: 'Forja' },
+  { id: 'forge:asc', label: 'Sub-aba Forja: Ascensão ★', area: 'Forja' },
+  { id: 'forge:nima', label: 'Sub-aba Forja: Nima & Ferrão', area: 'Forja' },
+  { id: 'act:cross-sync', label: 'Sincronizar Troca entre Contas', area: 'Troca' },
+];
+
+function readTelemetryConfig() {
+  try {
+    if (fs.existsSync(TELEMETRY_CONFIG_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(TELEMETRY_CONFIG_PATH, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        return {
+          workerUrl: String(raw.workerUrl || '').trim().replace(/\/+$/, ''),
+          adminToken: String(raw.adminToken || '').trim(),
+        };
+      }
+    }
+  } catch {}
+  return { workerUrl: '', adminToken: '' };
+}
+
+function isValidWorkerBaseUrl(url) {
+  if (!url) return true;
+  return /^https:\/\/[^\s/]+/i.test(url) || /^http:\/\/127\.0\.0\.1(:\d+)?(\/.*)?$/i.test(url);
+}
+
+function emptyLocalTelemetry() {
+  return { v: 1, updatedAt: null, accounts: {}, recent: [] };
+}
+
+function readLocalTelemetry() {
+  try {
+    if (fs.existsSync(TELEMETRY_LOCAL_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(TELEMETRY_LOCAL_PATH, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        return {
+          v: 1,
+          updatedAt: raw.updatedAt || null,
+          accounts: raw.accounts && typeof raw.accounts === 'object' ? raw.accounts : {},
+          recent: Array.isArray(raw.recent) ? raw.recent : [],
+        };
+      }
+    }
+  } catch {}
+  return emptyLocalTelemetry();
+}
+
+function enrichReportWithCatalog(report, source) {
+  const accounts = Array.isArray(report.accounts) ? report.accounts : [];
+  const rawFeatures = Array.isArray(report.features) ? report.features : [];
+  const featMap = new Map();
+  for (const f of rawFeatures) {
+    featMap.set(f.feature, {
+      feature: f.feature,
+      label: f.label || f.feature,
+      area: f.area || 'Outros',
+      count: Number(f.count) || 0,
+      uniqueAccounts: Number(f.uniqueAccounts) || 0,
+      lastSeen: Number(f.lastSeen) || 0,
+      inCatalog: false,
+    });
+  }
+  for (const cat of KNOWN_TELEMETRY_FEATURES) {
+    const existing = featMap.get(cat.id);
+    if (existing) {
+      existing.label = cat.label;
+      existing.area = cat.area;
+      existing.inCatalog = true;
+    } else {
+      featMap.set(cat.id, {
+        feature: cat.id,
+        label: cat.label,
+        area: cat.area,
+        count: 0,
+        uniqueAccounts: 0,
+        lastSeen: 0,
+        inCatalog: true,
+      });
+    }
+  }
+  const features = [...featMap.values()].sort((a, b) => (b.count - a.count) || a.feature.localeCompare(b.feature));
+  const usedCount = features.filter((f) => f.count > 0).length;
+  const unusedCount = features.filter((f) => f.inCatalog && f.count === 0).length;
+  const totalEvents = accounts.reduce((sum, a) => sum + (Number(a.totalEvents) || 0), 0);
+  return {
+    ok: true,
+    source,
+    generatedAt: new Date().toISOString(),
+    updatedAt: report.updatedAt || null,
+    totals: {
+      accounts: accounts.length,
+      events: Number(report.totals?.events ?? totalEvents),
+      featuresUsed: usedCount,
+      featuresUnused: unusedCount,
+    },
+    accounts,
+    features,
+    recent: Array.isArray(report.recent) ? report.recent.slice(0, 120) : [],
+  };
+}
+
+function buildLocalTelemetryReport() {
+  const store = readLocalTelemetry();
+  const accounts = Object.values(store.accounts).sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0));
+  const featAgg = new Map();
+  for (const acc of accounts) {
+    const accKey = `${acc.account}::${acc.profile}`;
+    const feats = acc.features && typeof acc.features === 'object' ? acc.features : {};
+    for (const [feat, cnt] of Object.entries(feats)) {
+      const n = Number(cnt) || 0;
+      if (n <= 0) continue;
+      const cur = featAgg.get(feat) || { feature: feat, count: 0, accounts: new Set(), lastSeen: 0 };
+      cur.count += n;
+      cur.accounts.add(accKey);
+      if ((Number(acc.lastSeen) || 0) > cur.lastSeen) cur.lastSeen = Number(acc.lastSeen) || 0;
+      featAgg.set(feat, cur);
+    }
+  }
+  const features = [...featAgg.values()].map((x) => ({
+    feature: x.feature,
+    count: x.count,
+    uniqueAccounts: x.accounts.size,
+    lastSeen: x.lastSeen,
+  }));
+  return enrichReportWithCatalog({
+    updatedAt: store.updatedAt,
+    accounts,
+    features,
+    recent: store.recent.slice(-120).reverse(),
+  }, 'local');
+}
 
 const ISSUER_SCRIPTS_DIR = path.join(ISSUER_ROOT, 'scripts');
 const ISSUER_DIST_DIR = path.join(ISSUER_ROOT, 'dist-public');
@@ -1650,6 +1823,131 @@ function writeJsonDataFile(filePath, obj) {
     };
     writeJsonDataFile(CHECKLIST_PATH, updated);
     sendJson(res, 200, { ok: true, checklist: updated });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/telemetry/config') {
+    const cfg = readTelemetryConfig();
+    sendJson(res, 200, {
+      ok: true,
+      workerUrl: cfg.workerUrl,
+      hasAdminToken: Boolean(cfg.adminToken),
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/telemetry/config') {
+    const body = await readJsonBody(req);
+    const cur = readTelemetryConfig();
+    const rawUrl = typeof body.workerUrl === 'string' ? body.workerUrl.trim().replace(/\/+$/, '') : cur.workerUrl;
+    const cleanUrl = rawUrl.replace(/\/v1\/(events|report)$/i, '');
+    if (!isValidWorkerBaseUrl(cleanUrl)) {
+      sendJson(res, 400, { ok: false, error: 'URL invalida: use https://... ou http://127.0.0.1:...' });
+      return;
+    }
+    let nextToken = cur.adminToken;
+    if (body.clearToken === true) nextToken = '';
+    else if (typeof body.adminToken === 'string' && body.adminToken.trim().length > 0) {
+      nextToken = body.adminToken.trim().slice(0, 256);
+    }
+    writeJsonDataFile(TELEMETRY_CONFIG_PATH, { workerUrl: cleanUrl, adminToken: nextToken, updatedAt: new Date().toISOString() });
+    sendJson(res, 200, { ok: true, workerUrl: cleanUrl, hasAdminToken: Boolean(nextToken) });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/telemetry/import') {
+    const body = await readJsonBody(req);
+    const payload = body.payload && typeof body.payload === 'object' ? body.payload : body;
+    const account = sanitizeCleanString(String(payload.account || ''), 60) || sanitizeCleanString(String(payload.profile || ''), 60);
+    const profile = sanitizeCleanString(String(payload.profile || 'default'), 60) || 'default';
+    if (!account) {
+      sendJson(res, 400, { ok: false, error: 'JSON invalido: campo "account" ou "profile" obrigatorio.' });
+      return;
+    }
+    const ver = sanitizeCleanString(String(payload.ver || 'unknown'), 24) || 'unknown';
+    const counts = (payload.counts && typeof payload.counts === 'object' && !Array.isArray(payload.counts)) ? payload.counts : {};
+    const store = readLocalTelemetry();
+    const accKey = `${account}::${profile}`;
+    const existing = store.accounts[accKey] || {
+      account,
+      profile,
+      ver,
+      firstSeen: 0,
+      lastSeen: 0,
+      totalEvents: 0,
+      features: {},
+    };
+    existing.ver = ver;
+    const fsTs = Number(payload.firstSeen) || Date.now();
+    const lsTs = Number(payload.lastSeen) || Date.now();
+    if (!existing.firstSeen || fsTs < existing.firstSeen) existing.firstSeen = fsTs;
+    if (lsTs >= existing.lastSeen) existing.lastSeen = lsTs;
+    const cleanCounts = {};
+    let total = 0;
+    for (const [k, v] of Object.entries(counts)) {
+      const ck = String(k).replace(/[^a-zA-Z0-9_:\-\.]/g, '').slice(0, 64);
+      const n = Math.max(0, Math.floor(Number(v) || 0));
+      if (!ck || n <= 0) continue;
+      cleanCounts[ck] = n;
+      total += n;
+    }
+    existing.features = cleanCounts;
+    existing.totalEvents = Math.max(total, Math.floor(Number(payload.totalEvents) || 0));
+    store.accounts[accKey] = existing;
+    if (Array.isArray(payload.recent)) {
+      const cleanRecent = payload.recent.slice(-120).map((r) => ({
+        account,
+        profile,
+        ver: String(r && r.ver || ver).slice(0, 24),
+        event: String(r && r.event || 'action').slice(0, 32),
+        feature: String(r && r.feature || 'unknown').slice(0, 64),
+        tab: String(r && r.tab || '').slice(0, 24),
+        mode: String(r && r.mode || '').slice(0, 24),
+        ts: Number(r && r.ts) || lsTs,
+      }));
+      const merged = [...store.recent.filter((x) => !(x.account === account && x.profile === profile)), ...cleanRecent];
+      merged.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+      store.recent = merged.slice(-200);
+    }
+    store.updatedAt = new Date().toISOString();
+    writeJsonDataFile(TELEMETRY_LOCAL_PATH, store);
+    sendJson(res, 200, { ok: true, report: buildLocalTelemetryReport() });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/telemetry/clear-local') {
+    writeJsonDataFile(TELEMETRY_LOCAL_PATH, emptyLocalTelemetry());
+    sendJson(res, 200, { ok: true, report: buildLocalTelemetryReport() });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/telemetry/report') {
+    const reqSource = urlObj.searchParams.get('source') || 'auto';
+    const cfg = readTelemetryConfig();
+    if (reqSource === 'local' || !cfg.workerUrl || !cfg.adminToken) {
+      sendJson(res, 200, buildLocalTelemetryReport());
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const remoteResp = await fetch(`${cfg.workerUrl}/v1/report`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${cfg.adminToken}` },
+        signal: ctrl.signal,
+      });
+      const remoteData = await remoteResp.json().catch(() => null);
+      if (!remoteResp.ok || !remoteData || !remoteData.ok) {
+        const errMsg = (remoteData && remoteData.error) || `Worker respondeu HTTP ${remoteResp.status}`;
+        sendJson(res, remoteResp.status >= 400 && remoteResp.status < 600 ? remoteResp.status : 502, { ok: false, error: errMsg });
+        return;
+      }
+      sendJson(res, 200, enrichReportWithCatalog(remoteData, 'remote'));
+    } catch (err) {
+      sendJson(res, 502, { ok: false, error: `Falha ao conectar no Worker: ${String(err?.message || err)}` });
+    } finally {
+      clearTimeout(timer);
+    }
     return;
   }
 

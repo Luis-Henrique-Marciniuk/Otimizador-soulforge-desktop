@@ -964,3 +964,56 @@ textarea:focus {
     grid-template-columns: 1fr;
   }
 }
+
+.usage-import-fold {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+.usage-import-fold summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--gold-bright);
+  font-weight: 600;
+}
+
+.usage-textarea {
+  width: 100%;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  resize: vertical;
+}
+
+.usage-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.usage-bar {
+  flex: 1;
+  min-width: 72px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.usage-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--gold), var(--ok));
+  border-radius: 999px;
+}
+
+.usage-bar-fill.is-zero {
+  background: var(--warn);
+}

@@ -161,6 +161,8 @@
       loadLicenses();
     } else if (tabName === 'release') {
       loadStatus();
+    } else if (tabName === 'usage') {
+      loadTelemetryConfig().then(() => loadUsageReport());
     }
   }
 
@@ -1011,10 +1013,267 @@
     }
   }
 
+  let lastUsageReport = null;
+  let usageFeatureFilter = 'all';
+
+  function formatDateTimePtBr(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '-';
+    return new Date(n).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  async function loadTelemetryConfig() {
+    const { httpStatus, data } = await apiRequest('/api/telemetry/config');
+    if (httpStatus !== 200 || !data || !data.ok) return;
+    el('tel-worker-url').value = data.workerUrl || '';
+    el('tel-token-status').textContent = data.hasAdminToken ? 'token salvo' : 'não salvo';
+  }
+
+  function renderUsageAccounts() {
+    const tbody = el('usage-accounts-tbody');
+    if (!tbody) return;
+    clearChildren(tbody);
+    const q = (el('usage-accounts-search')?.value || '').trim().toLowerCase();
+    const list = (lastUsageReport && Array.isArray(lastUsageReport.accounts) ? lastUsageReport.accounts : [])
+      .filter((a) => !q || String(a.account || '').toLowerCase().includes(q) || String(a.profile || '').toLowerCase().includes(q));
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'empty-cell';
+      td.textContent = 'Nenhuma conta registrada ainda.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const acc of list) {
+      const tr = document.createElement('tr');
+      const topFeats = Object.entries(acc.features || {})
+        .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+        .slice(0, 3)
+        .map(([k, v]) => `${k} (${v})`)
+        .join(', ');
+      const cells = [
+        acc.account || '-',
+        acc.profile || 'default',
+        `v${acc.ver || '?'}`,
+        formatDateTimePtBr(acc.lastSeen),
+        String(acc.totalEvents ?? 0),
+        topFeats || '-',
+      ];
+      cells.forEach((txt, idx) => {
+        const td = document.createElement('td');
+        td.textContent = txt;
+        if (idx === 0) td.style.fontWeight = '600';
+        if (idx === 2) td.className = 'mono';
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderUsageFeatures() {
+    const tbody = el('usage-features-tbody');
+    if (!tbody) return;
+    clearChildren(tbody);
+    const raw = lastUsageReport && Array.isArray(lastUsageReport.features) ? lastUsageReport.features : [];
+    const maxCount = raw.reduce((m, f) => Math.max(m, Number(f.count) || 0), 1);
+    const list = raw.filter((f) => {
+      if (usageFeatureFilter === 'used') return (Number(f.count) || 0) > 0;
+      if (usageFeatureFilter === 'unused') return (Number(f.count) || 0) === 0;
+      return true;
+    });
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'empty-cell';
+      td.textContent = 'Nenhum recurso neste filtro.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const f of list) {
+      const tr = document.createElement('tr');
+      const tdName = document.createElement('td');
+      const title = document.createElement('div');
+      title.style.fontWeight = '600';
+      title.textContent = f.label || f.feature;
+      const sub = document.createElement('div');
+      sub.className = 'cell-note mono';
+      sub.textContent = f.feature;
+      tdName.appendChild(title);
+      tdName.appendChild(sub);
+
+      const tdArea = document.createElement('td');
+      tdArea.textContent = f.area || 'Outros';
+
+      const tdCnt = document.createElement('td');
+      const cnt = Number(f.count) || 0;
+      const wrap = document.createElement('div');
+      wrap.className = 'usage-bar-wrap';
+      const bar = document.createElement('div');
+      bar.className = 'usage-bar';
+      const fill = document.createElement('div');
+      fill.className = `usage-bar-fill${cnt === 0 ? ' is-zero' : ''}`;
+      fill.style.width = `${cnt > 0 ? Math.max(4, Math.round((cnt / maxCount) * 100)) : 0}%`;
+      bar.appendChild(fill);
+      const badge = makePill(String(cnt), cnt === 0 ? 'warn' : 'ok');
+      wrap.appendChild(bar);
+      wrap.appendChild(badge);
+      tdCnt.appendChild(wrap);
+
+      const tdAcc = document.createElement('td');
+      tdAcc.textContent = String(f.uniqueAccounts ?? 0);
+
+      const tdLast = document.createElement('td');
+      tdLast.textContent = cnt > 0 ? formatDateTimePtBr(f.lastSeen) : 'nunca';
+
+      tr.appendChild(tdName);
+      tr.appendChild(tdArea);
+      tr.appendChild(tdCnt);
+      tr.appendChild(tdAcc);
+      tr.appendChild(tdLast);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderUsageRecent() {
+    const tbody = el('usage-recent-tbody');
+    if (!tbody) return;
+    clearChildren(tbody);
+    const list = lastUsageReport && Array.isArray(lastUsageReport.recent) ? lastUsageReport.recent : [];
+    if (!list.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'empty-cell';
+      td.textContent = 'Sem eventos recentes.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const ev of list) {
+      const tr = document.createElement('tr');
+      const cols = [
+        formatDateTimePtBr(ev.ts),
+        `${ev.account || '-'} (${ev.profile || 'default'})`,
+        ev.tab || '-',
+        ev.feature || ev.event || '-',
+        `v${ev.ver || '?'}`,
+      ];
+      cols.forEach((txt, idx) => {
+        const td = document.createElement('td');
+        td.textContent = txt;
+        if (idx === 3 || idx === 4) td.className = 'mono';
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+  }
+
+  function applyUsageReport(report) {
+    lastUsageReport = report;
+    const pill = el('usage-source-pill');
+    if (pill) {
+      pill.textContent = report.source === 'remote' ? 'Remoto (Worker)' : 'Local (Importado)';
+      pill.className = report.source === 'remote' ? 'pill pill-ok' : 'pill pill-gold';
+    }
+    el('usage-kpi-accounts').textContent = String(report.totals?.accounts ?? 0);
+    el('usage-kpi-events').textContent = String(report.totals?.events ?? 0);
+    el('usage-kpi-used').textContent = String(report.totals?.featuresUsed ?? 0);
+    el('usage-kpi-unused').textContent = String(report.totals?.featuresUnused ?? 0);
+    renderUsageAccounts();
+    renderUsageFeatures();
+    renderUsageRecent();
+  }
+
+  async function loadUsageReport(source = 'auto') {
+    const msg = el('tel-config-msg');
+    const { httpStatus, data } = await apiRequest(`/api/telemetry/report?source=${encodeURIComponent(source)}`);
+    if (httpStatus !== 200 || !data || !data.ok) {
+      if (msg) msg.textContent = (data && data.error) || 'Erro ao buscar relatório.';
+      return;
+    }
+    if (msg && source !== 'keep') msg.textContent = `Atualizado (${data.source === 'remote' ? 'Worker remoto' : 'local'}).`;
+    applyUsageReport(data);
+  }
+
+  function wireUsageTab() {
+    el('btn-usage-refresh')?.addEventListener('click', () => loadUsageReport('auto'));
+    el('usage-accounts-search')?.addEventListener('input', renderUsageAccounts);
+    document.querySelectorAll('[data-ufilter]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        usageFeatureFilter = chip.dataset.ufilter;
+        document.querySelectorAll('[data-ufilter]').forEach((c) => c.classList.toggle('is-selected', c === chip));
+        renderUsageFeatures();
+      });
+    });
+    el('form-telemetry-config')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const workerUrl = el('tel-worker-url').value.trim();
+      const adminToken = el('tel-admin-token').value.trim();
+      const { httpStatus, data } = await apiRequest('/api/telemetry/config', {
+        method: 'POST',
+        body: { workerUrl, adminToken },
+      });
+      const msg = el('tel-config-msg');
+      if (httpStatus === 200 && data && data.ok) {
+        el('tel-admin-token').value = '';
+        el('tel-token-status').textContent = data.hasAdminToken ? 'token salvo' : 'não salvo';
+        if (msg) msg.textContent = 'Configuração salva localmente.';
+        await loadUsageReport('auto');
+      } else if (msg) {
+        msg.textContent = (data && data.error) || 'Falha ao salvar configuração.';
+      }
+    });
+    el('btn-tel-clear-token')?.addEventListener('click', async () => {
+      const { httpStatus, data } = await apiRequest('/api/telemetry/config', {
+        method: 'POST',
+        body: { clearToken: true },
+      });
+      if (httpStatus === 200 && data && data.ok) {
+        el('tel-token-status').textContent = 'não salvo';
+        el('tel-config-msg').textContent = 'Token removido.';
+        await loadUsageReport('local');
+      }
+    });
+    el('btn-tel-import')?.addEventListener('click', async () => {
+      const ta = el('tel-import-json');
+      const msg = el('tel-config-msg');
+      let parsed;
+      try {
+        parsed = JSON.parse(ta.value.trim());
+      } catch {
+        if (msg) msg.textContent = 'JSON inválido para importação.';
+        return;
+      }
+      const { httpStatus, data } = await apiRequest('/api/telemetry/import', {
+        method: 'POST',
+        body: { payload: parsed },
+      });
+      if (httpStatus === 200 && data && data.ok) {
+        ta.value = '';
+        if (msg) msg.textContent = 'Log local importado com sucesso!';
+        applyUsageReport(data.report);
+      } else if (msg) {
+        msg.textContent = (data && data.error) || 'Falha ao importar JSON.';
+      }
+    });
+    el('btn-tel-clear-local')?.addEventListener('click', async () => {
+      const { httpStatus, data } = await apiRequest('/api/telemetry/clear-local', { method: 'POST', body: {} });
+      if (httpStatus === 200 && data && data.ok) {
+        el('tel-config-msg').textContent = 'Dados locais de uso limpos.';
+        applyUsageReport(data.report);
+      }
+    });
+  }
+
   wireGlobal();
   wireIssueForm();
   wireReleaseTab();
   wireReleaseMeta();
+  wireUsageTab();
   loadStatus();
   loadLicenses();
   loadReleaseMeta();

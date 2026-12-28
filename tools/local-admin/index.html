@@ -38,6 +38,7 @@
     <nav class="tabs" role="tablist" aria-label="Abas do Soulforge Local Admin">
       <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="licenses">Licenças (Fluxo B)</button>
       <button type="button" class="tab" role="tab" aria-selected="false" data-tab="release">Versões &amp; Release (SemVer)</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="usage">Uso &amp; Contas (Telemetria)</button>
     </nav>
 
     <main class="content">
@@ -309,6 +310,150 @@
             </div>
           </div>
           <div class="checklist-list" id="checklist-list"></div>
+        </div>
+      </section>
+
+      <!-- ==================== ABA 3: USO & CONTAS (TELEMETRIA) ==================== -->
+      <section class="panel" id="tab-usage" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Fonte de Telemetria (Opt-in)</h2>
+              <p class="card-desc">Conecta ao Cloudflare Worker remoto (<code>tools/telemetry-worker/</code>) ou exibe logs JSON importados localmente. Config salva apenas em <code>tools/local-admin/data/telemetry-config.json</code> (gitignored).</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="pill" id="usage-source-pill">Local</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-usage-refresh">Atualizar relatório</button>
+            </div>
+          </div>
+
+          <form id="form-telemetry-config" class="form-grid form-grid-2" novalidate>
+            <div class="field">
+              <label for="tel-worker-url">URL base do Cloudflare Worker</label>
+              <input id="tel-worker-url" type="url" placeholder="https://soulforge-telemetry.seu-subdominio.workers.dev" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="tel-admin-token">ADMIN_TOKEN (Bearer privado) <span class="badge-local" id="tel-token-status">não salvo</span></label>
+              <input id="tel-admin-token" type="password" placeholder="Deixe vazio para manter o token salvo" autocomplete="off">
+            </div>
+            <div class="field field-full" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-tel-save">Salvar configuração</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-tel-clear-token">Limpar token</button>
+              <span class="help-text" id="tel-config-msg" style="margin:0;"></span>
+            </div>
+          </form>
+
+          <details class="usage-import-fold">
+            <summary>Importar log JSON local (<code>__sfoDebug.exportUsageJson()</code>)</summary>
+            <div style="margin-top:10px;">
+              <textarea id="tel-import-json" class="usage-textarea" rows="4" placeholder='Cole aqui o JSON exportado de "Copiar log JSON" no Otimizador...'></textarea>
+              <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-tel-import">Importar e somar</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-tel-clear-local">Limpar dados locais</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Contas ativas</span>
+            <strong class="kpi-value kpi-gold" id="usage-kpi-accounts">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Total de eventos</span>
+            <strong class="kpi-value" id="usage-kpi-events">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Recursos usados</span>
+            <strong class="kpi-value kpi-ok" id="usage-kpi-used">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Sem uso (0)</span>
+            <strong class="kpi-value kpi-warn" id="usage-kpi-unused">0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Contas &amp; Perfis</h2>
+              <p class="card-desc">Quem está usando o Otimizador, versão, último acesso e principais recursos utilizados.</p>
+            </div>
+            <input type="search" id="usage-accounts-search" class="search-input" placeholder="Buscar conta ou perfil...">
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Conta</th>
+                  <th>Perfil</th>
+                  <th>Versão</th>
+                  <th>Último acesso</th>
+                  <th>Eventos</th>
+                  <th>Top ações</th>
+                </tr>
+              </thead>
+              <tbody id="usage-accounts-tbody">
+                <tr><td colspan="6" class="empty-cell">Nenhum dado carregado ainda.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Ranking de Funcionalidades</h2>
+              <p class="card-desc">Compare o que é mais usado versus recursos com <strong>0 usos</strong> para decidir o que simplificar ou remover.</p>
+            </div>
+            <div class="filter-group" role="group" aria-label="Filtrar funcionalidades">
+              <button type="button" class="chip is-selected" data-ufilter="all">Todas</button>
+              <button type="button" class="chip" data-ufilter="used">Mais usadas</button>
+              <button type="button" class="chip" data-ufilter="unused">Sem uso (0)</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Recurso</th>
+                  <th>Área</th>
+                  <th>Cliques / Eventos</th>
+                  <th>Contas únicas</th>
+                  <th>Último uso</th>
+                </tr>
+              </thead>
+              <tbody id="usage-features-tbody">
+                <tr><td colspan="5" class="empty-cell">Nenhum dado carregado ainda.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Atividade Recente</h2>
+              <p class="card-desc">Últimos eventos registrados (máx. 120).</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Horário</th>
+                  <th>Conta / Perfil</th>
+                  <th>Aba</th>
+                  <th>Ação / Feature</th>
+                  <th>Versão</th>
+                </tr>
+              </thead>
+              <tbody id="usage-recent-tbody">
+                <tr><td colspan="5" class="empty-cell">Sem eventos recentes.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
     </main>
