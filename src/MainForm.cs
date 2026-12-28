@@ -66,6 +66,8 @@ namespace SoulForgeDesktop
         private bool _suppressWatcher;
         private bool _pendingScriptReload;
         private bool _pendingReloadWhenIdle;
+        private bool _pendingExeAutoApplyWhenIdle;
+        private string _lastAutoExeAttemptSha = string.Empty;
         private string _pendingUpdateVersion = string.Empty;
         private string _pendingExeUrl = string.Empty;
         private string _pendingExeSha = string.Empty;
@@ -554,7 +556,7 @@ namespace SoulForgeDesktop
             _updateExeBtn.Margin = new Padding(0, 5, 2, 5);
             _updateExeBtn.SetPalette(Color.FromArgb(28, 86, 56), Color.FromArgb(36, 108, 70), Color.FromArgb(72, 168, 112), Color.FromArgb(196, 255, 214));
             _updateExeBtn.Visible = false;
-            _updateExeBtn.Click += async delegate { await ApplyPendingBinaryUpdateAsync(); };
+            _updateExeBtn.Click += async delegate { await ApplyPendingBinaryUpdateAsync(false); };
 
             _updateBannerActions.Controls.Add(_updateReloadNowBtn);
             _updateBannerActions.Controls.Add(_updateDeferBtn);
@@ -871,6 +873,7 @@ namespace SoulForgeDesktop
                     : LicenseVerifier.DescribeFailure(res, _lang);
                 string activationTxt;
                 if (res != null && (string.Equals(res.StatusCode, "already_used", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(res.StatusCode, "already_used_account", StringComparison.OrdinalIgnoreCase) ||
                                     string.Equals(res.StatusCode, "hwid_mismatch", StringComparison.OrdinalIgnoreCase)))
                 {
                     activationTxt = I18n.T(_lang, "lic.dialog.activation.used");
@@ -1117,6 +1120,13 @@ namespace SoulForgeDesktop
                 RefreshTabChips();
             }
 
+            if (_pendingExeAutoApplyWhenIdle && !AnyTabApprovalRunning())
+            {
+                _pendingExeAutoApplyWhenIdle = false;
+                await ApplyPendingBinaryUpdateAsync(true);
+                return;
+            }
+
             if (_pendingReloadWhenIdle && !AnyTabApprovalRunning())
             {
                 await ExecutePendingScriptReloadAsync();
@@ -1209,7 +1219,11 @@ namespace SoulForgeDesktop
             _updateDeferBtn.Visible = _pendingScriptReload;
             _updateExeBtn.Visible = hasExe;
 
-            if (_pendingScriptReload && _pendingReloadWhenIdle)
+            if (hasExe && _pendingExeAutoApplyWhenIdle)
+            {
+                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.waitingQueue", "v" + _pendingExeVersion.TrimStart('v', 'V'));
+            }
+            else if (_pendingScriptReload && _pendingReloadWhenIdle)
             {
                 _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.waitingQueue", _pendingUpdateVersion);
             }
@@ -1253,7 +1267,24 @@ namespace SoulForgeDesktop
             _tray.ShowBalloon(I18n.T(_lang, "btn.reload"), I18n.T(_lang, "msg.scriptReloaded"), ToolTipIcon.Info);
         }
 
-        private async Task ApplyPendingBinaryUpdateAsync()
+        private async Task TriggerForcedBinaryUpdateAsync(string version, string exeUrl, string exeSha)
+        {
+            ShowBinaryUpdateBanner(version, exeUrl, exeSha);
+            if (string.IsNullOrEmpty(exeSha) || string.Equals(_lastAutoExeAttemptSha, exeSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            _lastAutoExeAttemptSha = exeSha;
+            if (AnyTabApprovalRunning())
+            {
+                _pendingExeAutoApplyWhenIdle = true;
+                RefreshUpdateBanner();
+                return;
+            }
+            await ApplyPendingBinaryUpdateAsync(true);
+        }
+
+        private async Task ApplyPendingBinaryUpdateAsync(bool silent = false)
         {
             if (_busy || string.IsNullOrEmpty(_pendingExeUrl) || string.IsNullOrEmpty(_pendingExeSha))
             {
@@ -1261,9 +1292,13 @@ namespace SoulForgeDesktop
             }
             if (AnyTabApprovalRunning())
             {
-                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.waitingQueue", "v" + _pendingExeVersion.TrimStart('v', 'V'));
+                _pendingExeAutoApplyWhenIdle = true;
+                RefreshUpdateBanner();
                 return;
             }
+            _pendingExeAutoApplyWhenIdle = false;
+            _updateBanner.Visible = true;
+            _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.exeUpdating", "v" + _pendingExeVersion.TrimStart('v', 'V'));
             SetBusy(true);
             UpdateResult res = null;
             try
@@ -1276,7 +1311,16 @@ namespace SoulForgeDesktop
             }
             if (res == null || !res.Success)
             {
-                MessageBox.Show(res != null ? res.Message : I18n.T(_lang, "msg.error"), I18n.T(_lang, "msg.updateTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string errMsg = res != null ? res.Message : I18n.T(_lang, "msg.error");
+                RefreshUpdateBanner();
+                if (silent)
+                {
+                    _tray.ShowBalloon(I18n.T(_lang, "msg.updateTitle"), errMsg, ToolTipIcon.Warning);
+                }
+                else
+                {
+                    MessageBox.Show(errMsg, I18n.T(_lang, "msg.updateTitle"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
                 return;
             }
             if (res.BinaryUpdated)
@@ -1285,7 +1329,7 @@ namespace SoulForgeDesktop
                 string newExe = Path.Combine(_appDir, "OtimizadorSoulForge.exe");
                 try
                 {
-                    Process.Start(newExe, "--profile \"" + _primaryProfileName + "\"");
+                    Process.Start(newExe, "--profile \"" + _primaryProfileName + "\" --wait-pid " + Process.GetCurrentProcess().Id);
                 }
                 catch { }
                 ExitApplication();
@@ -1490,7 +1534,7 @@ namespace SoulForgeDesktop
             }
             StartFileWatcher();
             _updateTimer.Start();
-            StartBackgroundUpdateCheck(10000);
+            StartBackgroundUpdateCheck(2500);
         }
 
         private void StartFileWatcher()
@@ -1654,7 +1698,11 @@ namespace SoulForgeDesktop
 
                     if (result.Success && result.BinaryUpdateAvailable)
                     {
-                        ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
+                        await TriggerForcedBinaryUpdateAsync(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
+                        if (_allowExit || IsDisposed)
+                        {
+                            return;
+                        }
                     }
                     if (result.Success && result.Updated)
                     {
@@ -1704,7 +1752,11 @@ namespace SoulForgeDesktop
 
                 if (avail != null && avail.Success && avail.BinaryUpdateAvailable)
                 {
-                    ShowBinaryUpdateBanner(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
+                    await TriggerForcedBinaryUpdateAsync(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
+                    if (_allowExit || IsDisposed)
+                    {
+                        return;
+                    }
                 }
                 if (avail != null && avail.Success && avail.UpdateAvailable)
                 {
@@ -1834,6 +1886,15 @@ namespace SoulForgeDesktop
             if (result == null)
             {
                 return;
+            }
+
+            if (result.Success && result.BinaryUpdateAvailable)
+            {
+                await TriggerForcedBinaryUpdateAsync(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
+                if (_allowExit || IsDisposed)
+                {
+                    return;
+                }
             }
 
             if (result.Success)

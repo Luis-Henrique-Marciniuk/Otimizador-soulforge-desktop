@@ -75,6 +75,7 @@ namespace SoulForgeDesktop
         private const string LicensePayloadPrefix = "SOULFORGE-LIC-V1";
         private const string LicensePayloadPrefixV2 = "SOULFORGE-LIC-V2";
         private const string BindPayloadPrefix = "SOULFORGE-BIND-V1";
+        private const string BindPayloadPrefixV2 = "SOULFORGE-BIND-V2";
         private const string HwidSeedPrefix = "SOULFORGE-HWID-V1|";
         private const string RevokedPayloadPrefix = "SOULFORGE-REV-V1";
         private const string RequiredAlg = "RS256";
@@ -275,6 +276,12 @@ namespace SoulForgeDesktop
             return ComputeHwidHash(GetMachineId());
         }
 
+        public static string ComputeProfileHash(string profile)
+        {
+            string clean = Program.SanitizeProfileName(profile).ToLowerInvariant();
+            return ComputeSha256Hex(clean);
+        }
+
         public static string ComputeSha256Hex(string input)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(input ?? string.Empty);
@@ -393,12 +400,43 @@ namespace SoulForgeDesktop
             });
         }
 
+        public static string BuildCanonicalBindPayloadV2(
+            string product,
+            string licenseKeyHashLower,
+            string hwidHashLower,
+            string profileHashLower,
+            string boundAt,
+            string receiptExpiresAt)
+        {
+            return string.Join("|", new string[]
+            {
+                BindPayloadPrefixV2,
+                (product ?? string.Empty).Trim().ToLowerInvariant(),
+                (licenseKeyHashLower ?? string.Empty).Trim().ToLowerInvariant(),
+                (hwidHashLower ?? string.Empty).Trim().ToLowerInvariant(),
+                (profileHashLower ?? string.Empty).Trim().ToLowerInvariant(),
+                (boundAt ?? string.Empty).Trim(),
+                (receiptExpiresAt ?? string.Empty).Trim()
+            });
+        }
+
         public static BindingReceiptCheckResult ValidateBindingReceiptJson(
             string rawJson,
             string expectedKeyHash,
             string currentHwidHash,
             string bindPublicKeyXml,
             DateTime? nowUtcOverride)
+        {
+            return ValidateBindingReceiptJson(rawJson, expectedKeyHash, currentHwidHash, bindPublicKeyXml, nowUtcOverride, string.Empty);
+        }
+
+        public static BindingReceiptCheckResult ValidateBindingReceiptJson(
+            string rawJson,
+            string expectedKeyHash,
+            string currentHwidHash,
+            string bindPublicKeyXml,
+            DateTime? nowUtcOverride,
+            string expectedProfileHash)
         {
             if (string.IsNullOrEmpty(rawJson))
             {
@@ -417,8 +455,15 @@ namespace SoulForgeDesktop
                 try { schemaVersion = Convert.ToInt32(svObj, CultureInfo.InvariantCulture); }
                 catch { return MakeBindFail("activation_invalid"); }
             }
-            if (schemaVersion != 1)
+            if (schemaVersion != 1 && schemaVersion != 2)
             {
+                return MakeBindFail("activation_invalid");
+            }
+
+            string cleanExpectedProfile = (expectedProfileHash ?? string.Empty).Trim().ToLowerInvariant();
+            if (schemaVersion == 1 && !string.IsNullOrEmpty(cleanExpectedProfile))
+            {
+                // Reject downgrade from PC+Account (v2) to PC-only (v1)
                 return MakeBindFail("activation_invalid");
             }
 
@@ -426,6 +471,7 @@ namespace SoulForgeDesktop
             string alg = ReadString(root, "alg");
             string keyHash = ReadString(root, "licenseKeyHash").ToLowerInvariant();
             string hwidHash = ReadString(root, "hwidHash").ToLowerInvariant();
+            string profileHash = ReadString(root, "profileHash").ToLowerInvariant();
             string boundAt = ReadString(root, "boundAt");
             string receiptExp = ReadString(root, "receiptExpiresAt");
             string sig = ReadString(root, "signature");
@@ -441,7 +487,20 @@ namespace SoulForgeDesktop
                 return MakeBindFail("activation_invalid");
             }
 
-            string payload = BuildCanonicalBindPayload(product, keyHash, hwidHash, boundAt, receiptExp);
+            string payload;
+            if (schemaVersion == 2)
+            {
+                if (!Sha256HexRegex.IsMatch(profileHash))
+                {
+                    return MakeBindFail("activation_invalid");
+                }
+                payload = BuildCanonicalBindPayloadV2(product, keyHash, hwidHash, profileHash, boundAt, receiptExp);
+            }
+            else
+            {
+                payload = BuildCanonicalBindPayload(product, keyHash, hwidHash, boundAt, receiptExp);
+            }
+
             if (!VerifyRsaSha256(payload, sig, bindPublicKeyXml))
             {
                 return MakeBindFail("activation_invalid");
@@ -457,6 +516,12 @@ namespace SoulForgeDesktop
             if (string.IsNullOrEmpty(cleanCurrentHwid) || !string.Equals(hwidHash, cleanCurrentHwid, StringComparison.OrdinalIgnoreCase))
             {
                 return MakeBindFail("already_used");
+            }
+
+            if (schemaVersion == 2 && !string.IsNullOrEmpty(cleanExpectedProfile) &&
+                !string.Equals(profileHash, cleanExpectedProfile, StringComparison.OrdinalIgnoreCase))
+            {
+                return MakeBindFail("already_used_account");
             }
 
             DateTime expUtc;
@@ -847,18 +912,23 @@ namespace SoulForgeDesktop
                 return MakeFail("offline_no_cache", keyHash);
             }
 
-            // 4) Ativacao unica automatica (trava silenciosa no 1o PC via Worker)
+            // 4) Ativacao unica automatica (trava silenciosa por PC + Conta via Worker)
             string activationBase = (SOULFORGE_ACTIVATION_URL ?? string.Empty).Trim().TrimEnd('/');
             if (string.IsNullOrEmpty(activationBase))
             {
                 return manifestRes;
             }
 
+            string cleanProfile = Program.SanitizeProfileName(profile);
+            string currentProfileHash = ComputeProfileHash(cleanProfile);
+
             JavaScriptSerializer ser = new JavaScriptSerializer();
             string reqBody = ser.Serialize(new Dictionary<string, object>
             {
                 { "licenseKeyHash", keyHash },
                 { "hwidHash", currentHwidHash },
+                { "profileHash", currentProfileHash },
+                { "profile", cleanProfile },
                 { "licenseId", manifestRes.LicenseId ?? string.Empty },
                 { "appVersion", GeneratedVersion.AppVersion ?? string.Empty }
             });
@@ -870,7 +940,13 @@ namespace SoulForgeDesktop
                 {
                     TryDeleteFile(GetBindingCachePath(profile));
                     TryDeleteFile(GetLicenseCachePath(profile));
-                    return MakeFail("already_used", keyHash, manifestRes.LicenseId, manifestRes.Plan, manifestRes.ExpiresAt, manifestRes.ExpiresAtUtc);
+                    string failCode = "already_used";
+                    Dictionary<string, object> errObj = DeserializeStrict(actFetch.Body, 4096);
+                    if (errObj != null && string.Equals(ReadString(errObj, "status"), "already_used_account", StringComparison.OrdinalIgnoreCase))
+                    {
+                        failCode = "already_used_account";
+                    }
+                    return MakeFail(failCode, keyHash, manifestRes.LicenseId, manifestRes.Plan, manifestRes.ExpiresAt, manifestRes.ExpiresAtUtc);
                 }
 
                 if (actFetch.StatusCode == HttpStatusCode.NotFound)
@@ -882,7 +958,7 @@ namespace SoulForgeDesktop
 
                 if (actFetch.StatusCode == HttpStatusCode.OK && !string.IsNullOrEmpty(actFetch.Body))
                 {
-                    BindingReceiptCheckResult bRes = ValidateBindingReceiptJson(actFetch.Body, keyHash, currentHwidHash, EmbeddedBindPublicKeyXml, null);
+                    BindingReceiptCheckResult bRes = ValidateBindingReceiptJson(actFetch.Body, keyHash, currentHwidHash, EmbeddedBindPublicKeyXml, null, currentProfileHash);
                     if (bRes.IsValid)
                     {
                         try { WriteFileAtomic(GetBindingCachePath(profile), actFetch.Body); } catch { }
@@ -895,7 +971,7 @@ namespace SoulForgeDesktop
                 }
             }
 
-            // Offline para o Worker: aceita somente recibo local recente assinado e travado neste PC
+            // Offline para o Worker: aceita somente recibo local recente assinado e travado neste PC + Conta
             string bindCachePath = GetBindingCachePath(profile);
             if (File.Exists(bindCachePath))
             {
@@ -905,7 +981,7 @@ namespace SoulForgeDesktop
                     if (bAge <= TimeSpan.FromHours(OfflineCacheMaxAgeHours))
                     {
                         string cachedBind = File.ReadAllText(bindCachePath, Encoding.UTF8);
-                        BindingReceiptCheckResult bCacheRes = ValidateBindingReceiptJson(cachedBind, keyHash, currentHwidHash, EmbeddedBindPublicKeyXml, null);
+                        BindingReceiptCheckResult bCacheRes = ValidateBindingReceiptJson(cachedBind, keyHash, currentHwidHash, EmbeddedBindPublicKeyXml, null, currentProfileHash);
                         if (bCacheRes.IsValid)
                         {
                             manifestRes.IsActivationBound = true;

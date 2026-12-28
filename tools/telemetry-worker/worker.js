@@ -9,6 +9,7 @@ const KV_KEY = 'telemetry:v1:summary';
 const BIND_PREFIX = 'licbind:v1:';
 const BIND_INDEX_KEY = 'licbind:v1:index';
 const BIND_PAYLOAD_PREFIX = 'SOULFORGE-BIND-V1';
+const BIND_PAYLOAD_PREFIX_V2 = 'SOULFORGE-BIND-V2';
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const RECEIPT_TTL_MS = 48 * 3600 * 1000;
 const TOUCH_INTERVAL_MS = 6 * 3600 * 1000;
@@ -100,7 +101,19 @@ function buildCanonicalBindPayload(product, licenseKeyHash, hwidHash, boundAt, r
   ].join('|');
 }
 
-async function signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt) {
+function buildCanonicalBindPayloadV2(product, licenseKeyHash, hwidHash, profileHash, boundAt, receiptExpiresAt) {
+  return [
+    BIND_PAYLOAD_PREFIX_V2,
+    String(product || '').trim().toLowerCase(),
+    String(licenseKeyHash || '').trim().toLowerCase(),
+    String(hwidHash || '').trim().toLowerCase(),
+    String(profileHash || '').trim().toLowerCase(),
+    String(boundAt || '').trim(),
+    String(receiptExpiresAt || '').trim(),
+  ].join('|');
+}
+
+async function signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt, profileHash = '') {
   const jwkRaw = String(env.BIND_PRIVATE_KEY_JWK || '').trim();
   if (!jwkRaw) {
     throw new Error('BIND_PRIVATE_KEY_JWK secret not configured.');
@@ -113,7 +126,9 @@ async function signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptEx
     false,
     ['sign']
   );
-  const canonical = buildCanonicalBindPayload('soulforge', licenseKeyHash, hwidHash, boundAt, receiptExpiresAt);
+  const canonical = (profileHash && SHA256_RE.test(profileHash))
+    ? buildCanonicalBindPayloadV2('soulforge', licenseKeyHash, hwidHash, profileHash, boundAt, receiptExpiresAt)
+    : buildCanonicalBindPayload('soulforge', licenseKeyHash, hwidHash, boundAt, receiptExpiresAt);
   const sigBuf = await crypto.subtle.sign(
     'RSASSA-PKCS1-v1_5',
     key,
@@ -264,11 +279,16 @@ export default {
 
       const licenseKeyHash = String(body.licenseKeyHash || '').trim().toLowerCase();
       const hwidHash = String(body.hwidHash || '').trim().toLowerCase();
+      const profileHash = String(body.profileHash || '').trim().toLowerCase();
+      const profile = cleanId(body.profile, 40);
       const licenseId = cleanId(body.licenseId, 80);
       const appVersion = cleanId(body.appVersion, 24);
 
       if (!SHA256_RE.test(licenseKeyHash) || !SHA256_RE.test(hwidHash)) {
         return jsonResponse(400, { ok: false, error: 'Invalid licenseKeyHash or hwidHash (expected 64-hex SHA-256).' });
+      }
+      if (profileHash && !SHA256_RE.test(profileHash)) {
+        return jsonResponse(400, { ok: false, error: 'Invalid profileHash (expected 64-hex SHA-256).' });
       }
 
       const nowMs = Date.now();
@@ -287,9 +307,11 @@ export default {
         }
 
         existing = {
-          v: 1,
+          v: profileHash ? 2 : 1,
           licenseKeyHash,
           hwidHash,
+          profileHash: profileHash || '',
+          profile: profile || '',
           licenseId,
           boundAt: nowIso,
           lastSeenAt: nowIso,
@@ -301,6 +323,7 @@ export default {
         const idx = await loadBindIndex(env);
         idx.bindings[licenseKeyHash] = {
           licenseId,
+          profile: profile || '',
           boundAt: nowIso,
           lastSeenAt: nowIso,
           activations: 1,
@@ -316,8 +339,28 @@ export default {
           error: 'License already activated on another computer.',
         });
       } else {
+        let needsSave = false;
+        if (profileHash) {
+          if (!existing.profileHash) {
+            // Auto-migrate legacy PC-only record from v2.1.0 to PC+Account
+            existing.v = 2;
+            existing.profileHash = profileHash;
+            existing.profile = profile || '';
+            needsSave = true;
+          } else if (existing.profileHash !== profileHash) {
+            return jsonResponse(403, {
+              ok: false,
+              status: 'already_used_account',
+              error: 'License already activated on another account/tab.',
+            });
+          } else if (profile && !existing.profile) {
+            existing.profile = profile;
+            needsSave = true;
+          }
+        }
+
         const lastMs = Date.parse(existing.lastSeenAt || '') || 0;
-        if (nowMs - lastMs >= TOUCH_INTERVAL_MS) {
+        if (needsSave || nowMs - lastMs >= TOUCH_INTERVAL_MS) {
           existing.lastSeenAt = nowIso;
           if (appVersion) existing.appVersion = appVersion;
           if (licenseId && !existing.licenseId) existing.licenseId = licenseId;
@@ -326,6 +369,7 @@ export default {
           const idx = await loadBindIndex(env);
           idx.bindings[licenseKeyHash] = {
             licenseId: existing.licenseId || licenseId,
+            profile: existing.profile || profile || '',
             boundAt: existing.boundAt,
             lastSeenAt: nowIso,
             activations: Number(existing.activations) || 1,
@@ -337,13 +381,14 @@ export default {
       }
 
       const boundAt = String(existing.boundAt || nowIso);
-      const signature = await signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt);
+      const useV2 = Boolean(profileHash);
+      const signature = await signBindReceipt(env, licenseKeyHash, hwidHash, boundAt, receiptExpiresAt, useV2 ? profileHash : '');
 
-      return jsonResponse(200, {
+      const payload = {
         ok: true,
         status: 'bound',
         firstActivation,
-        schemaVersion: 1,
+        schemaVersion: useV2 ? 2 : 1,
         product: 'soulforge',
         licenseKeyHash,
         hwidHash,
@@ -351,7 +396,11 @@ export default {
         receiptExpiresAt,
         alg: 'RS256',
         signature,
-      });
+      };
+      if (useV2) {
+        payload.profileHash = profileHash;
+      }
+      return jsonResponse(200, payload);
     }
 
     if (request.method === 'GET' && url.pathname === '/v1/license/bindings') {

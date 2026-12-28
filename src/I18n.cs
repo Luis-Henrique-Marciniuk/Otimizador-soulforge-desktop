@@ -185,6 +185,7 @@ namespace SoulForgeDesktop
             d["upd.banner.deferred"] = "Update ({0}) adiado — recarregando automaticamente em {1} min.";
             d["upd.banner.waitingQueue"] = "Aguardando fim da Fila de Aprovação para recarregar {0}...";
             d["upd.banner.exeReady"] = "Nova versão do app ({0}) disponível.";
+            d["upd.banner.exeUpdating"] = "Atualizando OtimizadorSoulForge.exe para {0} (reiniciará automaticamente)...";
             d["upd.btn.reloadNow"] = "Recarregar agora";
             d["upd.btn.defer"] = "Adiar (5 min)";
             d["upd.btn.updateExe"] = "Atualizar .exe";
@@ -213,9 +214,9 @@ namespace SoulForgeDesktop
             d["lic.dialog.binding.unbound"] = "Sem trava de PC (legado v1)";
             d["lic.dialog.binding.mismatch"] = "Vinculada a outro PC";
             d["lic.dialog.activation"] = "Ativação:";
-            d["lic.dialog.activation.bound"] = "Ativada neste computador";
+            d["lic.dialog.activation.bound"] = "Ativada neste PC e conta";
             d["lic.dialog.activation.pending"] = "Ativação automática pendente";
-            d["lic.dialog.activation.used"] = "Já ativada em outro computador";
+            d["lic.dialog.activation.used"] = "Já ativada em outro PC/conta";
             d["lic.dialog.hwid"] = "ID deste PC (HWID):";
             d["lic.dialog.path"] = "Arquivo local:";
             d["lic.dialog.keyLabel"] = "Chave de licença (license.key):";
@@ -227,6 +228,7 @@ namespace SoulForgeDesktop
             d["lic.reason.key_mismatch"] = "A chave informada não corresponde ao manifesto assinado.";
             d["lic.reason.hwid_mismatch"] = "Esta licença já está vinculada a outro computador.";
             d["lic.reason.already_used"] = "Esta licença já foi ativada em outro computador.";
+            d["lic.reason.already_used_account"] = "Esta licença já está ativada em outra conta/aba.";
             d["lic.reason.activation_offline"] = "Sem conexão para confirmar a ativação única e sem recibo local válido.";
             d["lic.reason.activation_invalid"] = "Recibo de ativação inválido ou adulterado.";
             d["lic.reason.expired"] = "Licença expirada.";
@@ -333,6 +335,7 @@ namespace SoulForgeDesktop
             d["upd.banner.deferred"] = "Update ({0}) deferred — auto-reloading in {1} min.";
             d["upd.banner.waitingQueue"] = "Waiting for Approval Queue to finish before reloading {0}...";
             d["upd.banner.exeReady"] = "New desktop app version ({0}) available.";
+            d["upd.banner.exeUpdating"] = "Updating OtimizadorSoulForge.exe to {0} (will restart automatically)...";
             d["upd.btn.reloadNow"] = "Reload now";
             d["upd.btn.defer"] = "Defer (5 min)";
             d["upd.btn.updateExe"] = "Update .exe";
@@ -361,9 +364,9 @@ namespace SoulForgeDesktop
             d["lic.dialog.binding.unbound"] = "No PC lock (legacy v1)";
             d["lic.dialog.binding.mismatch"] = "Bound to another PC";
             d["lic.dialog.activation"] = "Activation:";
-            d["lic.dialog.activation.bound"] = "Activated on this computer";
+            d["lic.dialog.activation.bound"] = "Activated on this PC & account";
             d["lic.dialog.activation.pending"] = "Automatic activation pending";
-            d["lic.dialog.activation.used"] = "Already activated on another computer";
+            d["lic.dialog.activation.used"] = "Already activated on another PC/account";
             d["lic.dialog.hwid"] = "This PC ID (HWID):";
             d["lic.dialog.path"] = "Local file:";
             d["lic.dialog.keyLabel"] = "License key (license.key):";
@@ -375,6 +378,7 @@ namespace SoulForgeDesktop
             d["lic.reason.key_mismatch"] = "The provided key does not match the signed manifest.";
             d["lic.reason.hwid_mismatch"] = "This license is already bound to another computer.";
             d["lic.reason.already_used"] = "This license has already been activated on another computer.";
+            d["lic.reason.already_used_account"] = "This license is already activated on another account/tab.";
             d["lic.reason.activation_offline"] = "Offline with no valid local activation receipt.";
             d["lic.reason.activation_invalid"] = "Invalid or tampered activation receipt.";
             d["lic.reason.expired"] = "License expired.";

@@ -394,10 +394,11 @@
       const tdHwid = document.createElement('td');
       const binding = state.bindings && r.licenseKeyHash ? state.bindings[r.licenseKeyHash] : null;
       if (binding) {
-        tdHwid.appendChild(makePill('Ativada (1 PC)', 'ok'));
+        tdHwid.appendChild(makePill('Ativada (PC+Conta)', 'ok'));
         const dtSpan = document.createElement('span');
         dtSpan.className = 'cell-note mono';
-        dtSpan.textContent = binding.boundAt ? `desde ${formatDatePtBr(binding.boundAt)}` : 'travada';
+        const profTxt = binding.profile ? `perfil: ${binding.profile} · ` : '';
+        dtSpan.textContent = binding.boundAt ? `${profTxt}desde ${formatDatePtBr(binding.boundAt)}` : `${profTxt}travada`;
         tdHwid.appendChild(dtSpan);
       } else if (r.hwidBound) {
         tdHwid.appendChild(makePill('Travada (v2)', 'ok'));
@@ -668,6 +669,7 @@
       rows: [
         ['Usuário (local)', row.customerRef || '-'],
         ['LicenseId', row.licenseId || '-'],
+        ['Perfil/Conta', binding && binding.profile ? binding.profile : '-'],
         ['Ativada desde', binding && binding.boundAt ? formatDatePtBr(binding.boundAt) : '-'],
       ],
       confirmLabel: 'Resetar PC',
