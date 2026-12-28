@@ -192,8 +192,6 @@ namespace SoulForgeDesktop
 
             string localPath = Path.Combine(appDir, ScriptFileName);
             string localSha = File.Exists(localPath) ? ComputeSha256(localPath) : string.Empty;
-            string localExePath = Path.Combine(appDir, ExeFileName);
-            string localExeSha = File.Exists(localExePath) ? ComputeSha256(localExePath) : string.Empty;
 
             res.Repo = repo;
             res.RemoteVersion = remoteVersion;
@@ -204,7 +202,7 @@ namespace SoulForgeDesktop
             res.LocalSha256 = localSha;
             res.RemoteExeUrl = remoteExeUrl;
             res.RemoteExeSha256 = remoteExeSha;
-            res.LocalExeSha256 = localExeSha;
+            res.LocalExeSha256 = string.Empty;
             return res;
         }
 
@@ -241,10 +239,7 @@ namespace SoulForgeDesktop
 
             bool available = !hasLocalFile || (cmp > 0 && shaDiffers);
             bool hashDiffersSameVersion = hasLocalFile && shaDiffers && cmp == 0;
-            bool binaryAvailable = !string.IsNullOrEmpty(fetch.RemoteExeUrl)
-                && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
-                && CompareVersions(fetch.RemoteVersion, AppVersion) > 0
-                && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
+            bool binaryAvailable = false;
             string releasePageUrl = BuildReleasePageUrl(fetch.Repo, fetch.RemoteVersion);
 
             string message;
@@ -323,10 +318,7 @@ namespace SoulForgeDesktop
             string remoteSha = fetch.RemoteSha256;
             string localPath = fetch.LocalPath;
             string localSha = fetch.LocalSha256;
-            bool binaryAvailable = !string.IsNullOrEmpty(fetch.RemoteExeUrl)
-                && !string.IsNullOrEmpty(fetch.RemoteExeSha256)
-                && CompareVersions(remoteVersion, AppVersion) > 0
-                && !string.Equals(fetch.LocalExeSha256, fetch.RemoteExeSha256, StringComparison.OrdinalIgnoreCase);
+            bool binaryAvailable = false;
             string releasePageUrl = BuildReleasePageUrl(fetch.Repo, remoteVersion);
 
             string localVersion = ExtractLocalScriptVersion(localPath);
