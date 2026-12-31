@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      2.1.7
+// @version      2.1.8
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '2.1.7'; // app/optimizer release version
+  const VERSION = '2.1.8'; // app/optimizer release version
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -226,6 +226,9 @@
         maxWeeklyElos: 2,
         eloIntervalSec: 18000,
       },
+      uniqueCountsInSet: true,
+      depthsSeasonChangeUtc: '2027-01-01T18:00:00Z',
+      blindadoPostSeason: { phys: 1.3, magic: 0.85 },
     },
     reforgePriorityWeights: {
       dps: {
@@ -996,7 +999,7 @@
   const reforgePriorityDesc = (mode = getReforgePriority()) => (mode === 'balanced'
     ? L('Mantém o dano como base, mas pontua HP, Defesa, Resistências, Esquiva e Sustentação conforme o papel do herói.', 'Keeps damage as base while also scoring HP, Defense, Resistances, Evasion and Sustain by hero role.')
     : L('Prioriza exclusivamente atributos que aumentam dano líquido (ATQ, Crítico, Dano Crítico, Vel. de Ataque, etc.), com peso zero para sobrevivência.', 'Prioritizes only attributes that increase net damage (ATK, Crit, Crit DMG, Attack Speed, etc.), with zero weight on survivability.'));
-  let CROSS_BUS = { updatedAt: 0, accounts: {} }, CROSS_MATCHES = { outgoing: [], incoming: [], peerCount: 0 };
+  let CROSS_BUS = { updatedAt: 0, accounts: {} }, CROSS_MATCHES = { outgoing: [], incoming: [], peerCount: 0, rejectedEquip: 0, rejectedSim: 0, stalePeers: [] };
   let SHOP_LIST = null, DUNGEON_GOAL = 'biblioteca', SMITH_PLAN = null, NIMA_PLAN = null, IMPROVE_TEAM_BUSY = false, PREVIEW_BUSY = false, SMITH_BUSY = false;
   let FUSION_SIM = null, FUSION_BUSY = false, NIMA_BUSY = false;
   let ASC_SIM = null, ASC_BUSY = false;
@@ -2692,23 +2695,44 @@
       return null;
     }
     if (!indexRaw) return null;
-    const refs = new Set();
-    for (const m of indexRaw.matchAll(/(?:from\s*|import\s*\(\s*)["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
-    for (const m of indexRaw.matchAll(/["'](\.\/[\w-]+\.js)["']/g)) refs.add(m[1]);
+    const collectRefs = (txt) => {
+      const s = new Set();
+      for (const m of txt.matchAll(/(?:from\s*|import\s*\(\s*)["'](\.\/[\w-]+\.js)["']/g)) s.add(m[1]);
+      for (const m of txt.matchAll(/["'](\.\/[\w-]+\.js)["']/g)) s.add(m[1]);
+      return [...s];
+    };
     const rank = (r) => (/store-/i.test(r) ? 0 : /game|engine|worker|main/i.test(r) ? 1 : 2);
-    const list = [...refs].sort((a, b) => rank(a) - rank(b));
-    for (const rel of list) {
-      const chunkUrl = new URL(rel, base).href;
+    const visited = new Set();
+    const firstHop = collectRefs(indexRaw).sort((a, b) => rank(a) - rank(b));
+    const checkChunk = async (chunkUrl, hop) => {
+      if (visited.has(chunkUrl)) return null;
+      visited.add(chunkUrl);
       const chunkTxt = await fetchJsText(chunkUrl);
-      if (!chunkTxt) continue;
+      if (!chunkTxt) return null;
       const wm = chunkTxt.match(/worker-[\w-]+\.js/);
-      if (!wm) continue;
-      const url = new URL('/assets/' + wm[0], base).href;
-      const raw = await fetchJsText(url);
-      if (raw) {
-        GAME_WORKER_CACHE = { indexSrc: indexSrc || '', name: wm[0], url, raw };
-        return GAME_WORKER_CACHE;
+      if (wm) {
+        const url = new URL('/assets/' + wm[0], base).href;
+        const raw = await fetchJsText(url);
+        if (raw) {
+          GAME_WORKER_CACHE = { indexSrc: indexSrc || '', name: wm[0], url, raw };
+          return GAME_WORKER_CACHE;
+        }
+        return null;
       }
+      if (hop < 2) {
+        const nextRefs = collectRefs(chunkTxt).sort((a, b) => rank(a) - rank(b));
+        for (const nrel of nextRefs) {
+          const nextUrl = new URL(nrel, chunkUrl).href;
+          const found = await checkChunk(nextUrl, hop + 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    for (const rel of firstHop) {
+      const chunkUrl = new URL(rel, base).href;
+      const found = await checkChunk(chunkUrl, 1);
+      if (found) return found;
     }
     return null;
   }
@@ -2801,11 +2825,14 @@
    */
   let SELF_FAIL = [];
   const KNOWN_SPECIAL_MATS = new Set(['brasa_da_origem', 'fragmento_de_brasa', 'semente_de_traco', 'conversor_elemental', 'trofeu_de_chefe', 'pedra_de_ascensao', 'minerio_de_refino', 'po_de_forja']);
-  const NON_MAP_MAT_RX = /^(runa|pergaminho|tomo|bau|ovo|livro|fragmento|trofeu|bilhete|brasa|semente|conversor|essencia|gema|chave|selo|nucleo|coracao|marca)(?:_|$)/i;
+  const NON_MAP_MAT_RX = /^(runa|pergaminho|tomo|bau|ovo|livro|fragmento|trofeu|bilhete|brasa|semente|conversor|essencia|gema|chave|selo|nucleo|coracao|marca|garra|bolsa|biscoito|presente|inc_parte|a_primeira_via)(?:_|$)/i;
   function checkMapMaterialsSelfTest(s) {
     if (!GAME || !GAME.mapRaw || !GAME.mapTr) return "the game's per-map material list wasn't found";
     const allMaps = [...new Set([...(s.unlockedMaps || []), ...Object.keys(GAME.MAPS || {})])];
     const known = new Set([...allMaps.flatMap((m) => elevMats(m)), ...KNOWN_SPECIAL_MATS, ...((GAME.KNOWN_MATS && [...GAME.KNOWN_MATS]) || [])]);
+    if (GAME.MATS && typeof GAME.MATS === 'object') {
+      for (const mk of Object.keys(GAME.MATS)) known.add(mk);
+    }
     for (const mon of Object.values(GAME.MON || {})) {
       for (const d of ((mon && mon.drops) || [])) {
         if (d && d.id) { known.add(d.id); }
@@ -2818,7 +2845,7 @@
     return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
   }
   async function selfTest(force) {
-    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st6';
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION + '|st7';
     const prev = lsGet('sfo.selfTest', null);
     if (!force && prev && prev.key === key && !(prev.fails && prev.fails.length) && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = []; return prev; }
     const s = liveSave(); if (!s || !GAME) return null;
@@ -2828,9 +2855,10 @@
     await t('hero stats and gear', () => { const p = optimize(s, roles, focus); return Number.isFinite(teamScore(p.after, p.role)) ? null : 'score is not a number'; });
     await t('elevate rules', () => {
       if (!GAME.UX || !GAME.Cae || !GAME.wae) return 'functions not found';
-      const it = worn.find((x) => [...Array(20).keys()].some((i) => GAME.UX(x.defId, i)));
+      const maxMapTry = Math.max(30, Object.keys(GAME.MAPS || {}).length);
+      const it = worn.find((x) => [...Array(maxMapTry).keys()].some((i) => GAME.UX(x.defId, i)));
       if (!it) return null; // nothing can be elevated right now
-      const i = [...Array(20).keys()].find((k) => GAME.UX(it.defId, k)), c = GAME.Cae(it, i);
+      const i = [...Array(maxMapTry).keys()].find((k) => GAME.UX(it.defId, k)), c = GAME.Cae(it, i);
       return c && Array.isArray(c.steps) && c.steps.every((x) => Number.isFinite(x.materials) && x.mapId) && GAME.wae(it, i) ? null : 'cost or result unreadable';
     });
     await t('map materials', () => checkMapMaterialsSelfTest(s));
@@ -3116,25 +3144,54 @@
     catch (e) { try { names.normTac = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=e\.tactics,r=[\w$]+\(e\);if\(!n\)return\{\.\.\.t,skillOrder:/g, 'tactics')[1]; } catch (e2) { console.warn('[Optimizer]', e2.message); } }
     // optional (growth features): translator, fusion odds/costs, level transfer, trait inheritance, partner lists
     const opt = (re, what, f) => { try { f(pick(re, what)); } catch (e) { console.warn('[Optimizer]', e.message); } };
+    const optAny = (res, what, f) => {
+      let lastErr = null;
+      for (const re of res) {
+        try { f(pick(re, what)); return true; } catch (e) { lastErr = e; }
+      }
+      if (lastErr) console.warn('[Optimizer]', lastErr.message);
+      return false;
+    };
     // (Dec 15 shapes first; the older ones stay as fallbacks)
-    opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(\);if\(n===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(n,e\);|if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\])/g, 'translator', (m) => { names.tr = m[1]; });
+    // translator may live inside a split Rolldown chunk (guilda-*.js), so miss here is silent until findGameTranslator runs
+    try {
+      const mTr = pick(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(\);if\(n===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(n,e\);|if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\])/g, 'translator');
+      names.tr = mTr[1];
+    } catch (_) { /* resolved via findGameTranslator below */ }
+    // materials table & unique-in-set membership (Dec 31 update: 5 set pieces + subclass Unique = 6pc bonus)
+    optAny([
+      /([\w$]+)=\{fragmento_de_brasa:\{id:`fragmento_de_brasa`/g,
+      /([\w$]+)=\{pelo_de_fuligem:\{id:`pelo_de_fuligem`/g,
+    ], 'materials table', (m) => { names.MATS = m[1]; });
+    optAny([
+      /function ([\w$]+)\(e\)\{if\(e\?\.setId&&([\w$]+)\[e\.setId\]\)return\{id:e\.setId,tier:e\.tier\?\?0,unique:!1\};let t=e\?\.unique&&e\.subclassId\?([\w$]+)\[e\.subclassId\]:void 0;return t\?\{id:t,tier:[\w$]+\(e\.region-100\),unique:!0\}:null\}/g,
+    ], 'set membership (unique in set)', (m) => { names.setMember = m[1]; names.SETS_BY_ID = m[2]; names.SET_BY_SUB = m[3]; });
     // hero odds, the Dec 2026 pity (each failure from Legendary up adds a little to the next try at that tier), pet odds, cost
     opt(/([\w$]+)=(\[[\d.,]+\]),(?:([\w$]+)=(\[[\d.e,-]+\]);function [\w$]+\(e,t=0\)\{[^}]*\}(?:const |var |let ))?[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,(?:[\w$]+=\[[\d.e,]+\],)*([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(?:(\d+)\*\*e|[\w$]+\((\d+),e\))\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePity = m[4] || '[]'; names.fusePet = m[6]; names.fuseCost = m[7]; });
-    opt(/([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0[;,]/g, 'level transfer', (m) => { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; });
-    if (!names.xferResult) opt(/function ([\w$]+)\(e,t\)\{let n=\{\.\.\.t\},r=[\w$]+\(n,Math\.floor\([\w$]+\(e\)\*[\w$]+\)\);return\{level:n\.baseLevel,xp:n\.baseXp,gained:r\.base\}\}function ([\w$]+)\(e,t,n\)\{return t\.uid===n\.uid\?`Escolha dois heróis diferentes`:[\s\S]{0,400}?e\.gold<([\w$]+)\(t\)/g, 'level transfer (worker)', (m) => { names.xferResult = m[1]; names.xferCheck = m[2]; names.xferCost = m[3]; });
+    optAny([
+      /([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0[;,]/g,
+      /function ([\w$]+)\(e,t\)\{let n=\{\.\.\.t\},r=[\w$]+\(n,Math\.floor\([\w$]+\(e\)\*[\w$]+\)\);return\{level:n\.baseLevel,xp:n\.baseXp,gained:r\.base\}\}function ([\w$]+)\(e,t,n\)\{return t\.uid===n\.uid\?`Escolha dois heróis diferentes`:[\s\S]{0,400}?e\.gold<([\w$]+)\(t\)/g,
+    ], 'level transfer', (m) => {
+      if (m.length >= 9) { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; }
+      else { names.xferResult = m[1]; names.xferCheck = m[2]; names.xferCost = m[3]; }
+    });
     opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;(?:let i=([\w$]+)\(e,t\);if\(|if\(([\w$]+)\(e,t\),)r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2] || m[3]; names.inheritMax = m[4]; });
     opt(/(?:let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,|([\w$]+)=Object\.fromEntries\(([\w$]+)\.map\(e=>\[e\.id,e\]\)\),[\w$]+=\4,[\w$]+=\{comum:\{name:`Comum`)/g, 'traits', (m) => { names.TRAITS = m[1] || m[3]; });
     opt(/function ([\w$]+)\(e,t\)\{return e\.roster\.filter\(e=>e\.uid!==t\.uid&&e\.rarity===t\.rarity\)\.sort/g, 'fusion partners', (m) => { names.heroPartners = m[1]; });
     // the Trait Altar: how likely each trait tier is per hero rarity, and the Souls a roll costs (the reroll tool's odds)
     opt(/function ([\w$]+)\(e\)\{return e>=3\?\{comum:/g, 'trait tiers', (m) => { names.traitTiers = m[1]; });
-    opt(/pergaminho_de_traco\?\?0,[\w$]+=([\w$]+)\[t\.rarity\]/g, 'trait roll cost', (m) => { names.traitCost = m[1]; });
-    if (!names.traitCost) opt(/([\w$]+)=\[[\d.,e]+\],[\w$]+=`pergaminho_de_traco`/g, 'trait roll cost (worker)', (m) => { names.traitCost = m[1]; });
+    optAny([
+      /pergaminho_de_traco\?\?0,[\w$]+=([\w$]+)\[t\.rarity\]/g,
+      /([\w$]+)=\[[\d.,e]+\],[\w$]+=`pergaminho_de_traco`/g,
+    ], 'trait roll cost', (m) => { names.traitCost = m[1]; });
     // the Trait Seed's gold price for the 2nd trait, per hero rarity (Dec 17: Legendary 250M, Immortal 500M, Arcane+ 1B)
     opt(/[\w$]+=`semente_de_traco`,([\w$]+)=\[[\d.e,]+\]/g, 'trait seed cost', (m) => { names.seedCost = m[1]; });
     // (Dec 16 update: the owned-pet set is built once first, `let n=X(e);return e.pets.filter(e=>…&&!n.has(…`)
     opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(e\);)?return e\.pets\.filter\(([\w$])=>\2\.uid!==t\.uid&&\2\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
-    opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
-    if (!names.SPECIES) opt(/([\w$]+)=\{salamandra_de_brasa:\{id:`salamandra_de_brasa`/g, 'pet species fallback', (m) => { names.SPECIES = m[1]; });
+    optAny([
+      /label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g,
+      /([\w$]+)=\{salamandra_de_brasa:\{id:`salamandra_de_brasa`/g,
+    ], 'pet species', (m) => { names.SPECIES = m[1]; });
     // what a pet gives at a rarity (farm bonuses; combat from Legendary)
     // (the Dec 2026 update put an elemental-pet branch before the loop: elemental species give elemental damage only)
     opt(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[e\],r=\{\};if\(!n\)return r;(?:if\(n\.element\)\{[\s\S]{0,240}?,r\})?for\(let\[e,i\]of Object\.entries\(n\.util\)\)/g, 'pet bonuses', (m) => { names.petStats = m[1]; });
@@ -3213,8 +3270,14 @@
       }
     } catch (_) { /* optional known material scan */ }
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
-    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'petStatsOf', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
+    for (const k of ['MATS', 'setMember', 'SETS_BY_ID', 'SET_BY_SUB', 'tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'petStatsOf', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
+    }
+    if (GAME.MATS && typeof GAME.MATS === 'object') {
+      for (const [mk, mv] of Object.entries(GAME.MATS)) {
+        GAME.KNOWN_MATS.add(mk);
+        if (mv && mv.name && !GAME.MAT_NAMES[mk]) GAME.MAT_NAMES[mk] = String(mv.name);
+      }
     }
     if (typeof GAME.tr !== 'function') {
       try { GAME.tr = await findGameTranslator(indexRaw, indexSrc); } catch (e) { console.warn('[Optimizer] translator fallback', e.message); }
@@ -3226,6 +3289,21 @@
 
   // <score-core> (lines down to </score-core> also run in the scoring workers: same source, pure functions only;
   // what they read from outside is CFG, GAME, SLOTS, LS, MOVE_E/isMelee/moveE, log, lsGet, store and yieldNow)
+  // Dec 31 update: a hero's subclass Unique piece counts towards that subclass's set (5 set + Unique = 6pc bonus)
+  function effectiveSetId(d) {
+    if (!d) return '';
+    try {
+      if (GAME && typeof GAME.setMember === 'function') {
+        const m = GAME.setMember(d);
+        if (m && m.id) return String(m.id);
+      }
+    } catch (_) { /* ignore */ }
+    if (d.setId) return String(d.setId);
+    if (d.unique && d.subclassId && GAME && GAME.SET_BY_SUB && GAME.SET_BY_SUB[d.subclassId]) {
+      return String(GAME.SET_BY_SUB[d.subclassId]);
+    }
+    return '';
+  }
   // ---------------------------------------------- monster elements
   // the game's elemental advantage: strong ×1.3, weak ×0.75
   // (a lookup table per game version: the planner asks this millions of times; same answers as the array scan)
@@ -3576,38 +3654,55 @@
     // see it. For each hero and each set, tries equipping combinations of 2+ items together (from the bag or already his).
     const setPass = function* () {
       let any = false;
+      const key = (x) => (x.rarity || 0) * 100 + (x.refine || 0) * 3 + (x.stars || 0);
       for (let i = 0; i < H.length; i++) {
         if (!active[i]) continue;
         const bySet = new Map();
+        const uniqBySet = new Map();
         for (const c of pool) {
           const d = B[c.defId];
-          if (!d || !d.setId || !SLOTS.includes(d.slot) || locked(i, d.slot) || !canUse(i, c)) continue;
+          const sid = d ? effectiveSetId(d) : '';
+          if (!d || !sid || !SLOTS.includes(d.slot) || locked(i, d.slot) || !canUse(i, c)) continue;
           const j = holder(c.uid);
           if (j >= 0 && j !== i) continue;
-          const m = bySet.get(d.setId) || {};
-          const o = m[d.slot];
-          const key = (x) => (x.rarity || 0) * 100 + (x.refine || 0) * 3 + (x.stars || 0);
-          if (!o || key(c) > key(o)) m[d.slot] = c;
-          bySet.set(d.setId, m);
-        }
-        for (const m of bySet.values()) {
-          const slots = Object.keys(m);
-          if (slots.length < 2) continue;
-          let best = null;
-          for (let mask = 1; mask < (1 << slots.length); mask++) {
-            const pick = slots.filter((_, b) => mask & (1 << b));
-            if (pick.length < 2 || pick.every((sl) => eq[i][sl] && eq[i][sl].uid === m[sl].uid)) continue;
-            const old = {};
-            for (const sl of pick) { old[sl] = eq[i][sl]; eq[i][sl] = m[sl]; }
-            const sts = cur.map((r) => r.st);
-            sts[i] = stOf(i);
-            evals++;
-            const rs = evalAll(sts), t = total(rs);
-            for (const sl of pick) eq[i][sl] = old[sl];
-            if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { pick, t, rs };
-            if (late(clk)) yield;
+          if (d.unique) {
+            const um = uniqBySet.get(sid) || {};
+            const uo = um[d.slot];
+            if (!uo || key(c) > key(uo)) um[d.slot] = c;
+            uniqBySet.set(sid, um);
+          } else {
+            const m = bySet.get(sid) || {};
+            const o = m[d.slot];
+            if (!o || key(c) > key(o)) m[d.slot] = c;
+            bySet.set(sid, m);
           }
-          if (best) { for (const sl of best.pick) eq[i][sl] = m[sl]; cur = best.rs; curTotal = best.t; any = true; }
+        }
+        const allSetIds = new Set([...bySet.keys(), ...uniqBySet.keys()]);
+        for (const sid of allSetIds) {
+          const mapsToTry = [];
+          const reg = bySet.get(sid);
+          const unq = uniqBySet.get(sid);
+          if (reg) mapsToTry.push(reg);
+          if (unq) mapsToTry.push(Object.assign({}, reg || {}, unq));
+          for (const m of mapsToTry) {
+            const slots = Object.keys(m);
+            if (slots.length < 2) continue;
+            let best = null;
+            for (let mask = 1; mask < (1 << slots.length); mask++) {
+              const pick = slots.filter((_, b) => mask & (1 << b));
+              if (pick.length < 2 || pick.every((sl) => eq[i][sl] && eq[i][sl].uid === m[sl].uid)) continue;
+              const old = {};
+              for (const sl of pick) { old[sl] = eq[i][sl]; eq[i][sl] = m[sl]; }
+              const sts = cur.map((r) => r.st);
+              sts[i] = stOf(i);
+              evals++;
+              const rs = evalAll(sts), t = total(rs);
+              for (const sl of pick) eq[i][sl] = old[sl];
+              if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { pick, t, rs };
+              if (late(clk)) yield;
+            }
+            if (best) { for (const sl of best.pick) eq[i][sl] = m[sl]; cur = best.rs; curTotal = best.t; any = true; }
+          }
         }
       }
       return any;
@@ -5759,6 +5854,8 @@
     color:var(--sf-text);font-weight:800;font-size:13px;line-height:1;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:7px;
     box-shadow:0 4px 12px #0008;transition:filter .12s,border-color .15s}
   #sfo-btn{position:fixed;left:12px;bottom:12px;touch-action:none;user-select:none;z-index:99999;padding:9px 14px;font-size:14px;color:var(--sf-accent2)}
+  #sfo-btn.sfo-dock-top{padding:5px 12px;font-size:12.5px;border-top:0;border-radius:0 0 8px 8px;background:#14121CF2;box-shadow:0 4px 14px #000a;cursor:pointer}
+  #sfo-btn.sfo-dock-top #sfo-rbtn{top:0;height:100%;border-top:0;border-radius:0 0 8px 8px;padding:0 9px;background:#14121CF2}
   #sfo-btn svg.sfo-i{width:18px;height:18px}
   #sfo-btn:hover,#sfo-tac button:hover{filter:brightness(1.15);border-color:var(--sf-accent2)}
   #sfo-tac{position:fixed;z-index:99999;display:flex;gap:6px}
@@ -6024,6 +6121,20 @@
     });
   }
 
+  const BTN_DOCK_KEY = 'sfo.btnDock';
+  const btnDockProfileKey = () => `${BTN_DOCK_KEY}.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
+  function isBtnDockedTop() {
+    try { return lsGet(btnDockProfileKey(), 'top') !== 'free'; } catch (_) { return true; }
+  }
+  function setBtnDockedTop(on) {
+    try { lsSet(btnDockProfileKey(), on ? 'top' : 'free'); } catch (_) { /* ignore */ }
+    try {
+      if (typeof placeBtn === 'function') placeBtn();
+      if (typeof posStat === 'function') posStat();
+    } catch (_) { /* ignore */ }
+    return !!on;
+  }
+
   const btn = document.createElement('button');
   btn.id = 'sfo-btn';
   btn.title = 'Click: open · Drag: move · Alt+click: back to the corner';
@@ -6108,7 +6219,10 @@
     if (stIcon.dataset.s !== st) { stIcon.dataset.s = st; stIcon.innerHTML = st === 'stop' ? ST_STOP : st === 'play' ? ST_PLAY : ST_PAUSE; }
     const tt = stopped ? 'Stopped: ' + (GUARD.reason || 'open in another window') + '. Click to resume.' : pend ? `${pend} ação(ões) aguardando aprovação.` : assist ? 'Modo Assistente ativo (somente leitura).' : live ? (window.__sfoWork ? 'Automatic play is on and working now. Click to pause it.' : 'Automatic play is on. Click to pause it.') : 'Automatic play is paused. Click to resume.';
     if (stIcon.title !== tt) stIcon.title = tt;
-    btn.title = 'Click: open · Drag: move · Alt+click: back to the corner' + '\n' + 'Auto-optimize: ' + (lsGet(LS.auto, true) ? 'on' : 'off') + ' · Auto-forge: ' + (lsGet(LS.autoForge, false) ? 'on' : 'off') + (assist ? '\nModo Assistente: ON (read-only)' : '');
+    const posHint = isBtnDockedTop()
+      ? L('Clique: abrir · Preso no topo (mude para Solto no painel)', 'Click: open · Pinned at top (switch to Free in panel)')
+      : L('Clique: abrir · Arraste: mover · Alt+clique: voltar ao canto', 'Click: open · Drag: move · Alt+click: back to the corner');
+    btn.title = posHint + '\n' + 'Auto-optimize: ' + (lsGet(LS.auto, true) ? 'on' : 'off') + ' · Auto-forge: ' + (lsGet(LS.autoForge, false) ? 'on' : 'off') + (assist ? '\nModo Assistente: ON (read-only)' : '');
     const deskState = stopped ? 'stopped' : pend ? 'pending' : assist ? 'assistant' : live ? 'running' : 'paused';
     const deskText = stopped ? (GUARD.reason || 'paused') : pend ? `${pend} ação(ões) pendente(s)` : assist ? 'Modo Assistente ativo' : live ? 'Monitorando' : 'Pausado';
     const sig = deskState + '|' + deskText;
@@ -6640,8 +6754,10 @@
     const headPill = legacyOn
       ? `<button class="pill${paused ? '' : ' on'}" data-act="pause" title="${paused ? 'Automatic play is paused. Click to resume.' : 'Automatic play is on. Click to pause everything.'}">${paused ? ic('play') : '<span class="dot on" aria-hidden="true"></span>'}${paused ? 'Paused' : 'Running'}</button>`
       : `<span class="pill${isAssistantMode() ? '' : ' on'}">${isAssistantMode() ? L('Somente leitura', 'Read-only') : L('Modo Local', 'Local Mode')}</span>`;
+    const dockedTop = isBtnDockedTop();
     let html = `<div class="hd"><h3>${ICON_SWORDS}Optimizer<span class="ver">v${VERSION}</span>${isAssistantMode() ? `<span class="badge-assist">${L('Assistente', 'Assistant')}</span>` : ''}</h3>`
       + headPill
+      + `<button class="pill${dockedTop ? ' on' : ''}" data-act="toggle-btn-dock" title="${L('Alternar botão Optimizer: Preso no topo vs. Solto (arrastável)', 'Toggle Optimizer button: Pinned at top vs. Free (draggable)')}">${dockedTop ? L('Preso: Topo', 'Pinned: Top') : L('Solto', 'Free')}</button>`
       + (inDesktopShell ? '' : `<button class="pill" data-act="toggle-lang" title="${L('Alternar idioma PT-BR / EN', 'Switch language PT-BR / EN')}">${curLang === 'en' ? 'EN' : 'PT-BR'}</button>`)
       + (legacyOn && creator ? `<button class="x${tab === 'users' ? ' on' : ''}" data-act="userstab" title="Who uses the app (only you see this)" aria-label="Who uses the app">${ic('users')}</button>` : '')
       + `<button class="x" data-act="x" title="${L('Fechar', 'Close')}" aria-label="${L('Fechar', 'Close')}">${ICON_X}</button></div>`
@@ -6769,6 +6885,7 @@
         + `<label class="sw"><div><b>${L('Modo Assistente (apenas sugerir)', 'Assistant Mode (suggest only)')}</b><span>${L('Bloqueia todo envio ao jogo; apenas calcula e mostra recomendações.', 'Blocks all game commands; only computes and suggests.')}</span></div><input type="checkbox" class="tg" data-opt="assistant"${assistOn ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Pré-visualizar antes de agir automaticamente', 'Preview before acting automatically')}</b><span>${L('Coloca lotes automáticos na fila abaixo para você aprovar antes.', 'Queues batches below for review before executing.')}</span></div><input type="checkbox" class="tg" data-opt="approval"${apvOn ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Auto-Equipe ao trocar de time', 'Auto-equip on party swap')}</b><span>${L('Equipa o melhor item livre após trocar o trio (respeita travas e sets).', 'Equips best free gear after swapping heroes (respects locks and sets).')}</span></div><input type="checkbox" class="tg" data-opt="autoEquipSwap"${autoEqOn ? ' checked' : ''}></label>`
+        + `<label class="sw"><div><b>${L('Botão Optimizer preso no topo', 'Pin Optimizer button at top')}</b><span>${L('Fixa o botão no topo central da tela (desligue para deixar solto e arrastável).', 'Pins the button at top-center of the screen (turn off to drag freely).')}</span></div><input type="checkbox" class="tg" data-opt="btnDockTop"${isBtnDockedTop() ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Telemetria de uso (Beta)', 'Usage telemetry (Beta)')}</b><span>${L('Ativa por padrão no beta para melhorar o app (conta, perfil, versão, aba e ação). Você pode desligar aqui. Nunca envia chaves, tokens, senhas ou save.', 'Enabled by default in beta to improve the app (account, profile, version, tab and action). You can disable anytime. Never sends keys, tokens, passwords or save.')}</span></div><input type="checkbox" class="tg" data-opt="telemetryConsent"${telOn ? ' checked' : ''}></label>`
         + `</div>`
         + `<div class="acts" style="margin-top:6px;align-items:center"><span class="sfo-badge ${telOn ? 'good' : ''}">${L('Log local', 'Local log')}: ${usageSummary.totalEvents} ${L('evento(s)', 'event(s)')}</span><button type="button" class="b sm" data-act="telemetry-copy">${L('Copiar log JSON', 'Copy JSON log')}</button>${usageSummary.endpointConfigured ? `<span class="sfo-badge good">${L('Endpoint OK', 'Endpoint OK')}</span>` : `<span class="sfo-badge">${L('Só local', 'Local only')}</span>`}</div>`
@@ -7022,24 +7139,38 @@
         : '';
       html += pane('teams', apvCard + depthsRedirectCard + recCard + liveModePetsCard + skillsFoldCard + tipsFoldCard);
     }
-    // ---- Troca (Contas) (real tab, SOMENTE itens livres)
+    // ---- Troca (Contas) (real tab, SOMENTE itens livres + checagem de classe/nível + simulação real)
     if (tab === 'swap') {
       const allowUp = isCrossAllowUpgraded();
       const outCnt = CROSS_MATCHES.outgoing.length;
       const inCnt = CROSS_MATCHES.incoming.length;
+      const rejEquip = Number(CROSS_MATCHES.rejectedEquip || 0);
+      const rejSim = Number(CROSS_MATCHES.rejectedSim || 0);
+      const rejTotal = rejEquip + rejSim;
+      const stalePeers = Array.isArray(CROSS_MATCHES.stalePeers) ? CROSS_MATCHES.stalePeers : [];
+      const fmtCrossDelta = (m) => {
+        const parts = [`<span class="up">+${Number(m.gainPct || 0).toFixed(1)}% ${esc(m.metricLabel || 'DPS líq.')}</span>`];
+        if (m.candRefine !== m.curRefine && Number.isFinite(Number(m.nowDeltaPct))) {
+          const nd = Number(m.nowDeltaPct);
+          parts.push(`<span class="muted">${L('atual', 'now')}: ${nd >= 0 ? '+' : ''}${nd.toFixed(1)}% · ${L('ref. máx', 'max ref')} +${Number(m.candMaxRef || 0)}</span>`);
+        }
+        return parts.join(' · ');
+      };
       const crossCard = `<div class="card"><div class="ch"><b>${L('Troca entre Contas (Local)', 'Cross-Account Swap (Local)')}</b><span>[${esc(LOCAL_PROFILE())}]</span></div>`
         + `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">`
         + `<span class="sfo-badge ${CROSS_MATCHES.peerCount ? 'good' : ''}">${CROSS_MATCHES.peerCount} ${L('par(es)', 'peer(s)')}</span>`
         + `<span class="sfo-badge ${outCnt ? 'good' : ''}">${L('Enviar', 'Send')}: ${outCnt}</span>`
         + `<span class="sfo-badge ${inCnt ? 'warn' : ''}">${L('Receber', 'Receive')}: ${inCnt}</span>`
+        + (rejTotal ? `<span class="sfo-badge" title="${esc(L(`Incompatíveis (classe/subclasse/nível): ${rejEquip} · Sem ganho real na simulação: ${rejSim}`, `Incompatible (class/subclass/level): ${rejEquip} · No simulated gain: ${rejSim}`))}">${L('Filtrados', 'Filtered')}: ${rejTotal}</span>` : '')
         + `</div>`
         + `<div class="sfo-opts" style="margin-bottom:6px"><label class="sw"><div><b>${L('Permitir itens já upados (+refino/★)', 'Allow upgraded items (+refine/★)')}</b><span>${L('Desligado por padrão para evitar enviar itens em progresso.', 'Off by default to prevent mailing upgraded gear.')}</span></div><input type="checkbox" class="tg" data-opt="crossAllowUp"${allowUp ? ' checked' : ''}></label></div>`
-        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="cross-sync">${ic('refresh')}${L('Sincronizar contas', 'Sync accounts')}</button><span class="hint">${L('Somente itens livres da mochila.', 'Free bag items only.')}</span></div>`
+        + `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="cross-sync">${ic('refresh')}${L('Sincronizar contas', 'Sync accounts')}</button><span class="hint">${L('Somente itens livres + compatíveis + ganho real simulado.', 'Free + compatible + simulated upgrade only.')}</span></div>`
+        + (stalePeers.length ? `<div class="sfo-badge warn" style="display:block;margin-bottom:6px;white-space:normal">⚠ ${L('Snapshot antigo em', 'Stale snapshot on')}: <b>${esc(stalePeers.join(', '))}</b>. ${L('Clique em <b>Sincronizar contas</b> nessa(s) aba(s) para ativar validação de classe e simulação.', 'Click <b>Sync accounts</b> in those tab(s) to enable class validation and simulation.')}</div>` : '')
         + (outCnt ? `<div class="muted small" style="margin-bottom:5px">⚠ ${L('Verifique taxa de ouro e vínculo do correio antes de aprovar os envios.', 'Check mail gold fee and bind rules before approving outgoing mails.')}</div>` : '')
         + (outCnt || inCnt
-          ? (CROSS_MATCHES.outgoing.slice(0, 12).map((m, i) => `<div class="apv-item"><div class="m"><div><span class="sfo-badge good">${L('ENVIAR', 'SEND')}</span> <b>${esc(m.fromProfile)} → ${esc(m.toProfile)}</b></div><div class="d">${esc(m.itemName)} → ${esc(m.heroName)} (${esc(SLOT_NAME[m.slot] || m.slot)}) · <span class="up">+${m.gainPct.toFixed(1)}% score</span></div></div><button class="b sm" data-cross-send="${i}">${L('Enviar p/ Fila', 'Queue Mail')}</button></div>`).join('')
-            + CROSS_MATCHES.incoming.slice(0, 8).map((m) => `<div class="apv-item"><div class="m"><div><span class="sfo-badge warn">${L('RECEBER', 'RECEIVE')}</span> <b>${esc(m.fromProfile)} → ${esc(m.toProfile)}</b></div><div class="d">${esc(m.itemName)} → ${esc(m.heroName)} (${esc(SLOT_NAME[m.slot] || m.slot)}) · <span class="up">+${m.gainPct.toFixed(1)}% score</span></div></div></div>`).join(''))
-          : `<div class="muted small">${L('Abra outra conta em uma nova aba (<b>+</b>) e clique em <b>Sincronizar contas</b>. Itens equipados, locked, bound, skins, reforja e expedições são bloqueados.', 'Open another account in a new tab (<b>+</b>) and click <b>Sync accounts</b>. Equipped, locked, bound, skins, reforge and expedition items are always blocked.')}</div>`)
+          ? (CROSS_MATCHES.outgoing.slice(0, 12).map((m, i) => `<div class="apv-item"><div class="m"><div><span class="sfo-badge good">${L('ENVIAR', 'SEND')}</span> <b>${esc(m.fromProfile)} → ${esc(m.toProfile)}</b> <span class="sfo-badge good">✓ ${L('Pode usar', 'Usable')}</span> <span class="sfo-badge">${m.inParty ? 'Party' : 'Roster'}</span></div><div class="d"><b>${esc(m.heroName)}</b> (${esc(m.heroClassLabel || '')} · Nv ${Number(m.heroLevel || 1)}) · ${esc(SLOT_NAME[m.slot] || m.slot)}</div><div class="d">${L('Atual', 'Current')}: ${esc(m.curItemName || L('vazio', 'empty'))} → <b>${esc(m.itemName)}</b></div><div class="d">${fmtCrossDelta(m)}</div></div><button class="b sm" data-cross-send="${i}">${L('Enviar p/ Fila', 'Queue Mail')}</button></div>`).join('')
+            + CROSS_MATCHES.incoming.slice(0, 8).map((m) => `<div class="apv-item"><div class="m"><div><span class="sfo-badge warn">${L('RECEBER', 'RECEIVE')}</span> <b>${esc(m.fromProfile)} → ${esc(m.toProfile)}</b> <span class="sfo-badge good">✓ ${L('Pode usar', 'Usable')}</span> <span class="sfo-badge">${m.inParty ? 'Party' : 'Roster'}</span></div><div class="d"><b>${esc(m.heroName)}</b> (${esc(m.heroClassLabel || '')} · Nv ${Number(m.heroLevel || 1)}) · ${esc(SLOT_NAME[m.slot] || m.slot)}</div><div class="d">${L('Atual', 'Current')}: ${esc(m.curItemName || L('vazio', 'empty'))} → <b>${esc(m.itemName)}</b></div><div class="d">${fmtCrossDelta(m)}</div></div></div>`).join(''))
+          : `<div class="muted small">${L('Abra outra conta em uma nova aba (<b>+</b>) e clique em <b>Sincronizar contas</b>. Itens equipados, locked, bound, skins, reforja, expedições, incompatíveis por classe/nível ou sem ganho real na simulação são bloqueados.', 'Open another account in a new tab (<b>+</b>) and click <b>Sync accounts</b>. Equipped, locked, bound, skins, reforge, expedition, class/level-incompatible or no-gain items are always blocked.')}</div>`)
         + `</div>`;
       html += pane('swap', apvCard + crossCard);
     }
@@ -7047,11 +7178,12 @@
     if (tab === 'dungeons') {
       const dgCfg = loadDungeonsConfig();
       const dgApvOn = !!dgCfg.requireApproval;
-      const totalRuns = (DUNGEONS_STATE.runsDone.masmorras || 0) + (DUNGEONS_STATE.runsDone.expedicoes || 0) + (DUNGEONS_STATE.runsDone.incursao || 0);
+      const totalRuns = (DUNGEONS_STATE.runsDone.masmorras || 0) + (DUNGEONS_STATE.runsDone.expedicoes || 0) + (DUNGEONS_STATE.runsDone.incursao || 0) + (DUNGEONS_STATE.runsDone.profundezas || 0);
       const selectedModes = [
         dgCfg.autoExpedicoes && L('Expedições', 'Expeditions'),
         dgCfg.autoMasmorras && L('Masmorras', 'Dungeons'),
         dgCfg.autoIncursao && L('Incursão', 'Incursion'),
+        dgCfg.autoProfundezas && L('Profundezas', 'Depths'),
       ].filter(Boolean);
       const dGoals = [
         ['biblioteca', L('Biblioteca', 'Library')],
@@ -7079,12 +7211,13 @@
         + `<button class="b sm" data-act="dg-sim-all"${DUNGEONS_STATE.busy ? ' disabled' : ''}>${ic('refresh')}${L('Simular tudo', 'Simulate all')}</button>`
         + `</div>`
         + (DUNGEONS_STATE.lastBlockReason ? `<div class="muted small" style="margin-top:5px">⚠ ${esc(DUNGEONS_STATE.lastBlockReason)}</div>` : '')
-        + `<details class="grp" data-fold="dg-auto" style="margin-top:6px"${dgAutoOpen ? ' open' : ''}><summary><b>${L('Opções de Auto-Dungeons', 'Auto-Dungeons options')}</b><span class="cnt">${selectedModes.length}/3</span><span class="chev">${ic('chevronDown')}</span></summary><div class="body">`
+        + `<details class="grp" data-fold="dg-auto" style="margin-top:6px"${dgAutoOpen ? ' open' : ''}><summary><b>${L('Opções de Auto-Dungeons', 'Auto-Dungeons options')}</b><span class="cnt">${selectedModes.length}/4</span><span class="chev">${ic('chevronDown')}</span></summary><div class="body">`
         + `<div class="sfo-opts">`
         + `<label class="sw"><div><b>${L('Aprovação em Dungeons', 'Dungeons Approval')}</b><span>${dgApvOn ? L('Envia para Fila antes de executar.', 'Queues for review before running.') : L('Executa direto quando livre.', 'Runs directly when ready.')}</span></div><input type="checkbox" class="tg" data-dg-auto="requireApproval"${dgApvOn ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Auto: Expedições', 'Auto: Expeditions')}</b><span>${L('#1 · usa heróis livres do Roster.', '#1 · uses free Roster heroes.')}</span></div><input type="checkbox" class="tg" data-dg-auto="autoExpedicoes"${dgCfg.autoExpedicoes ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Auto: Masmorras', 'Auto: Dungeons')}</b><span>${L('#2 · maior dificuldade segura.', '#2 · highest safe difficulty.')}</span></div><input type="checkbox" class="tg" data-dg-auto="autoMasmorras"${dgCfg.autoMasmorras ? ' checked' : ''}></label>`
         + `<label class="sw"><div><b>${L('Auto: Incursão (Raids)', 'Auto: Incursion (Raids)')}</b><span>${L('#3 · farm contínuo sem trava de ticket.', '#3 · continuous farm without ticket lock.')}</span></div><input type="checkbox" class="tg" data-dg-auto="autoIncursao"${dgCfg.autoIncursao ? ' checked' : ''}></label>`
+        + `<label class="sw"><div><b>${L('Auto: Profundezas', 'Auto: Depths')}</b><span>${L('#4 · sempre empurra o máximo que der (retoma ao ficar mais forte).', '#4 · always pushes maximum floors (resumes when stronger).')}</span></div><input type="checkbox" class="tg" data-dg-auto="autoProfundezas"${dgCfg.autoProfundezas ? ' checked' : ''}></label>`
         + `</div>`
         + `<div class="muted small" style="margin-top:4px">${L('Pausa automaticamente com aba oculta. Isolado por perfil.', 'Pauses when tab is hidden. Isolated per profile.')}</div>`
         + `</div></details></div>`);
@@ -7169,13 +7302,21 @@
       } else {
         activeDgCard = safeSection(L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker'), () => {
           const wb = (GAME && GAME.B) ? (DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(save, roles)) : null;
+          const dpDepths = DUNGEONS_STATE.depthsPlan;
+          const dStall = isDepthsPushStalled(save);
+          const depthsActionHtml = `<div class="acts" style="margin-bottom:6px"><button class="b pri sm" data-act="dg-run-depths"${(DUNGEONS_STATE.busy || DUNGEON_RUN_LOCK) ? ' disabled' : ''}>${DUNGEONS_STATE.busy ? `<span class="sfo-btn-spin" aria-hidden="true"></span>${L('Executando…', 'Running…')}` : `${ic('play')}${dgApvOn || assistOn ? L('Profundezas (fila)', 'Depths (queue)') : L('Executar Profundezas', 'Run Depths')}`}</button>`
+            + (dStall.stalled ? `<button class="b sm" data-act="dg-depths-retry">${ic('refresh')}${L('Tentar novamente', 'Retry')}</button>` : '')
+            + `<span class="hint">${DUNGEONS_STATE.runsDone.profundezas || 0} run(s)</span></div>`
+            + (dStall.stalled ? `<div class="sfo-cmp" style="margin-bottom:6px"><span class="sfo-badge warn">${L(`Teto no andar ${dStall.floor} · retoma ao upar`, `Ceiling at floor ${dStall.floor} · resumes on upgrade`)}</span></div>` : '')
+            + (dpDepths ? `<div class="sfo-cmp" style="margin-bottom:6px"><span class="sfo-badge ${dpDepths.safe ? 'good' : 'bad'}">${dpDepths.safe ? L('Liberado', 'Ready') : L('Bloqueado', 'Blocked')}</span> ${esc(dpDepths.summary)}</div>` : '');
           if (!wb) {
-            return `<div class="card"><div class="ch"><b>${ic('hammer')} ${L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker')}</b></div><div class="muted small">${L('Aguardando definições do jogo ou histórico de Profundezas para diagnosticar o andar atual.', 'Waiting for game definitions or Depths state to diagnose the current floor.')}</div></div>`;
+            return `<div class="card"><div class="ch"><b>${ic('hammer')} ${L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker')}</b></div>${depthsActionHtml}<div class="muted small">${L('Aguardando definições do jogo ou histórico de Profundezas para diagnosticar o andar atual.', 'Waiting for game definitions or Depths state to diagnose the current floor.')}</div></div>`;
           }
           const dCls = wb.diagnosis === 'surv' ? 'warn' : 'bad';
           const recRf = wb.recommendedReforge;
           const recTag = reforgePriorityTag(wb.recommendedReforgeMode || 'dps');
           return `<div class="card"><div class="ch"><b>${ic('hammer')} ${L('Quebra de Parede — Profundezas', 'Depths Wall-Breaker')} (${L('Andar', 'Floor')} ${wb.floor})</b><span class="sfo-badge ${dCls}">${esc(wb.diagnosisLabel)}</span></div>`
+            + depthsActionHtml
             + `<div class="d" style="margin-bottom:5px">${esc(wb.reason)}</div>`
             + `<div class="sfo-cmp" style="margin-bottom:5px"><div><b>${L('Pets (Roster/estoque):', 'Pets (Roster/stock):')}</b> ${wb.petPlan ? esc(wb.petPlan.summary) : '—'}</div>`
             + `<div><b>${L('Reforja [DPS]:', 'Reforge [DPS]:')}</b> ${wb.reforgeDps ? `${esc(stripTags(wb.reforgeDps.name || ''))} (+${Number(wb.reforgeDps.targetNetDpsPct || wb.reforgeDps.expDpsRawPct || 0).toFixed(1)}%)` : '—'}</div>`
@@ -7479,6 +7620,12 @@
     });
     act('copy-drift', () => { copyDriftDiagnostic(); });
     act('dismiss-drift', () => { if (LAST_DRIFT_REPORT) DRIFT_DISMISSED_SIG = LAST_DRIFT_REPORT.driftKey || ''; render(); });
+    act('toggle-btn-dock', () => {
+      const next = setBtnDockedTop(!isBtnDockedTop());
+      setBtn();
+      render();
+      setStatus(next ? L('Botão Optimizer preso no topo.', 'Optimizer button pinned at top.') : L('Botão Optimizer solto (arrastável).', 'Optimizer button free (draggable).'));
+    });
     act('toggle-lang', () => { setLang(getLang() === 'en' ? 'pt-BR' : 'en', false); });
     act('pause', () => { toggleAuto(); render(); });
     act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
@@ -7504,6 +7651,8 @@
     act('apply-mode-pets', () => queueModePetSwaps(REC_MODE));
     act('depths-apply-pets', () => { const wb = DEPTHS_WALL_STATE || evaluateDepthsWallBreaker(liveSave(), loadRoles()); return queueModePetSwaps('depths', wb && wb.petPlan); });
     act('depths-apply-reforge', () => queueDepthsWallReforge());
+    act('dg-run-depths', () => runSelectedDungeonsCycle({ onlyMode: 'profundezas', force: true }));
+    act('dg-depths-retry', () => { resetDepthsPushStall(); runSelectedDungeonsCycle({ onlyMode: 'profundezas', force: true }); });
     act('dg-run-sel', () => runSelectedDungeonsCycle({ force: true }));
     act('dg-sim-masm', () => {
       const cfg = loadDungeonsConfig();
@@ -7535,6 +7684,7 @@
         buildDungeonPlanByGoal(liveSave(), cfg.runAllDungeonsAtOnce ? 'all' : cfg.goal, cfg.difficulty).catch(() => null),
         Promise.resolve().then(() => buildExpeditionSimulation(liveSave(), { focus: cfg.expFocus, hours: cfg.expHours, simulateAfterCollect: true })),
         Promise.resolve().then(() => buildIncursionSimulation(liveSave(), { raidMode: cfg.raidMode, raidDiff: cfg.raidDiff })),
+        cfg.autoProfundezas ? buildDungeonPlanByGoal(liveSave(), 'profundezas', 'auto').catch(() => null) : Promise.resolve(null),
       ]).then(() => { setStatus(L('Simulações de Dungeons atualizadas.', 'Dungeons simulations updated.')); })
         .finally(() => { DUNGEONS_STATE.busy = false; if (box && box.style.display !== 'none') render(); });
     });
@@ -7718,6 +7868,10 @@
         buildCrossAccountMatches(liveSave(), CROSS_BUS.accounts);
         render();
         setStatus(el.checked ? L('Itens já upados (+refino/★) liberados para inspeção.', 'Upgraded items (+refine/★) allowed for inspection.') : L('Itens já upados bloqueados na troca entre contas.', 'Upgraded items blocked from account swap.'));
+      } else if (el.dataset.opt === 'btnDockTop') {
+        const next = setBtnDockedTop(el.checked);
+        setBtn(); render();
+        setStatus(next ? L('Botão Optimizer preso no topo.', 'Optimizer button pinned at top.') : L('Botão Optimizer solto (arrastável).', 'Optimizer button free (draggable).'));
       } else if (el.dataset.opt === 'telemetryConsent') {
         setTelemetryConsent(el.checked);
         render();
@@ -9731,13 +9885,28 @@
   if (!localStorage.getItem('sfOtim.btnAnchorV1')) { localStorage.setItem('sfOtim.btnAnchorV1', '1'); localStorage.removeItem(BTN_POS); } // old spots sat on the Souls orb
   let ANCHOR_KEY = '';
   setInterval(() => { // the game's bar can move or appear late: follow it (one layout read every 3 s, only when anchored)
-    if (drag || lsGet(BTN_POS, null)) return;
+    if (drag || isBtnDockedTop() || lsGet(BTN_POS, null)) return;
     const a = hudAnchor(), k = a ? Math.round(a.right) + ',' + Math.round(a.bottom) : '';
     if (k !== ANCHOR_KEY) { ANCHOR_KEY = k; placeBtn(); posStat(); }
   }, 3000);
   const placeBtn = () => {
     const vw = Math.max(320, window.innerWidth || 1280);
     const vh = Math.max(240, window.innerHeight || 720);
+    const dockedTop = isBtnDockedTop();
+    btn.classList.toggle('sfo-dock-top', dockedTop);
+    if (dockedTop) {
+      const eye = document.getElementById('sfo-rbtn');
+      const gw = (btn.offsetWidth || 150) + (eye ? (eye.offsetWidth || 36) + 7 : 0);
+      btn.style.left = Math.max(8, Math.round((vw - gw) / 2)) + 'px';
+      btn.style.top = '0px';
+      btn.style.bottom = 'auto';
+      btn.style.right = 'auto';
+      btn.style.cursor = 'pointer';
+      placeAround();
+      if (typeof placeRender === 'function') placeRender();
+      return;
+    }
+    btn.style.cursor = lsGet(BTN_LOCK, false) ? 'pointer' : 'grab';
     let p = lsGet(BTN_POS, null);
     if (p && (typeof p !== 'object' || !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < -20 || p.y < -20 || p.x > vw - 20 || p.y > vh - 20)) {
       localStorage.removeItem(BTN_POS);
@@ -9772,7 +9941,7 @@
   let downOnSt = false; // pointer capture retargets the click, so where the press began is noted here
   btn.addEventListener('pointerdown', (e) => {
     downOnSt = !!(e.target.closest && e.target.closest('.sfo-st'));
-    if (e.button !== 0 || lsGet(BTN_LOCK, false)) return;
+    if (e.button !== 0 || lsGet(BTN_LOCK, false) || isBtnDockedTop()) return;
     const r = btn.getBoundingClientRect();
     drag = { dx: e.clientX - r.left, dy: e.clientY - r.top, sx: e.clientX, sy: e.clientY };
     dragged = false;
@@ -10661,7 +10830,8 @@
   const PAGE_T0 = Date.now(); // this page's start: a Depths run older than it was cut by the reload
   const DEPTHS_SNAP = 'sfOtim.depthsSnap';
   function planDepths(...a) { return simTurn(() => planDepthsNow(...a)); }
-  async function planDepthsNow(say) {
+  async function planDepthsNow(say, opts) {
+    const maxPush = !!(opts && opts.maxPush);
     const sim = await loadSim();
     if (!sim.depths) throw new Error("this game version's Depths aren't supported yet");
     const save = liveSave(), floor = save.depthsFloor || 0;
@@ -10691,28 +10861,29 @@
     // your rule (Dec 16, as for dungeons): no ready lineup without the leveling hero (its stand-in may be away on an
     // expedition, or there's none): the party goes as it is, leveling hero included, and the sims decide if it climbs enough
     if (!cands.length && curLow) cands.push({ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true });
-    if (!cands.length) { DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal: 1, need: 0, pick: null, why: 'a hero in the party is leveling' }; return DEPTHS; }
+    if (!cands.length) { DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal: 1, need: 0, pick: null, bestCand: null, why: 'a hero in the party is leveling' }; return DEPTHS; }
     for (const c of cands.slice(0, 1 + CFG.depthsLineups)) {
       await sim.setSave(c.vs);
       const r = await eta(say, `Depths from floor ${floor + 1}: ${c.cur ? 'current party' : c.names.join(', ')}…`, 'depths', seeds.length, () => sim.depths(seeds, CFG.depthsMaxGain));
       const err = r.find((x) => x && x.err);
       if (err) { c.err = err.err; continue; }
       const g = r.map((x) => x.gain).sort((a, b) => a - b);
-      c.gains = g; c.median = g[Math.floor((g.length - 1) / 2)]; c.min = g[0]; c.sec = r.reduce((a, x) => a + x.sec, 0) / r.length;
+      c.gains = g; c.median = g[Math.floor((g.length - 1) / 2)]; c.min = g[0]; c.max = g[g.length - 1]; c.sec = r.reduce((a, x) => a + x.sec, 0) / r.length;
       // the floor the climb really starts from: a new Depths season (every 14 days) sends the floors back to 1, but the
       // game only applies it when a climb starts (the sims read it there, Dec 18 fix: they measured from the old floor)
       if (r[0] && Number.isFinite(r[0].f0)) c.from = r[0].f0;
     }
     await sim.setSave(liveSave());
     const ok = cands.filter((c) => c.gains);
-    // best: the most floors in the worse half of the runs, then the safest; the current party wins ties (no swap)
-    ok.sort((a, b) => b.median - a.median || b.min - a.min || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
-    // a trip only for a real climb: the worse half of the runs, scaled by how real runs compared with sims so far
-    // (depthsCal), must clear CFG.depthsMinFloors new floors, twice that after two poor runs in a row
-    const cal = advCfg('depthsCal', 1), poor = advCfg('depthsPoor', 0);
-    const need = CFG.depthsMinFloors * (poor >= 2 ? 2 : 1);
-    for (const c of ok) c.expect = Math.floor(c.median * cal);
-    DEPTHS = { at: Date.now(), floor: ok[0] && ok[0].from != null ? ok[0].from : floor, best: save.depthsBest || 0, cands, cal, need, pick: ok[0] && ok[0].expect >= need ? ok[0] : null };
+    // best: the most floors in the worse half of the runs, then max, then safest; the current party wins ties (no swap)
+    ok.sort((a, b) => b.median - a.median || (b.max || 0) - (a.max || 0) || b.min - a.min || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
+    const cal = maxPush ? 1 : advCfg('depthsCal', 1), poor = maxPush ? 0 : advCfg('depthsPoor', 0);
+    const need = maxPush ? 1 : (CFG.depthsMinFloors * (poor >= 2 ? 2 : 1));
+    for (const c of ok) c.expect = maxPush ? Math.max(c.median, c.max || 0) : Math.floor(c.median * cal);
+    const pick = maxPush
+      ? (ok[0] && (ok[0].median >= 1 || (ok[0].max || 0) >= 1) ? ok[0] : null)
+      : (ok[0] && ok[0].expect >= need ? ok[0] : null);
+    DEPTHS = { at: Date.now(), floor: ok[0] && ok[0].from != null ? ok[0].from : floor, best: save.depthsBest || 0, cands, cal, need, pick, bestCand: ok[0] || null, maxPush };
     return DEPTHS;
   }
   // gear of a planned lineup, as apply() changes
@@ -10873,8 +11044,8 @@
   function awayHeroes(s) { return ((s && s.expeditions && s.expeditions.runs) || []).flatMap((r) => r.heroes || []); }
   const EXP_FOCUS = { auto: 'Auto', xp: 'Hero training', gold: 'Gold', loot: 'Loot' };
   const expFocus = () => (EXP_FOCUS[lsGet('sfo.expFocus', 'auto')] ? lsGet('sfo.expFocus', 'auto') : 'auto');
-  const EXP_TICKET = /^bilhete_expedicao_([1-4])_([1-6])$/, TICKET_PCT = [0, 25, 40, 60, 75, 90, 100];
-  const TICKET_FUSE_GOLD = (region, rarity) => [0, 1e5, 4e5, 16e5, 6e6, 2e7][rarity] * [1, 3, 8, 20][region - 1];
+  const EXP_TICKET = /^bilhete_expedicao_(\d+)_([1-6])$/, TICKET_PCT = [0, 25, 40, 60, 75, 90, 100];
+  const TICKET_FUSE_GOLD = (region, rarity) => ([0, 1e5, 4e5, 16e5, 6e6, 2e7][rarity] || 0) * ([1, 3, 8, 20, 45, 100][region - 1] || 20);
   const expReady = () => !!(GAME && GAME.expPrev && GAME.expSlots && GAME.expMissions);
   const expRuns = (s) => (s && s.expeditions && s.expeditions.runs) || [];
   function expDue(s) {
@@ -10883,7 +11054,52 @@
     if (GAME.expPts && GAME.expPts(s) > 0 && Date.now() > advCfg('expPostNext', 0)) return true;
     return expRuns(s).length < GAME.expSlots(s) && Date.now() > advCfg('expNext', 0);
   }
-  const expTickets = (s) => Object.entries(s.materials || {}).map(([id, n]) => { const m = EXP_TICKET.exec(id); return m && n > 0 ? { id, n, region: +m[1], rarity: +m[2] } : null; }).filter(Boolean);
+  const expTickets = (s) => Object.entries((s && s.materials) || {}).map(([id, n]) => { const m = EXP_TICKET.exec(id); return m && n > 0 ? { id, n, region: +m[1], rarity: +m[2] } : null; }).filter(Boolean);
+  function getExpeditionMapRegion(save, mapId, mapLv) {
+    let idx = -1;
+    try {
+      if (GAME && typeof GAME.lt === 'function' && mapId) {
+        const ltIdx = Number(GAME.lt(mapId));
+        if (Number.isFinite(ltIdx) && ltIdx >= 0) idx = Math.floor(ltIdx);
+      }
+    } catch (_) { /* fallback below */ }
+    if (idx < 0 && mapId) {
+      try {
+        const order = typeof MAP_ORDER === 'function' ? MAP_ORDER() : [];
+        if (Array.isArray(order)) idx = order.indexOf(mapId);
+      } catch (_) { /* fallback below */ }
+    }
+    if (idx < 0 && Number.isFinite(Number(mapLv)) && Number(mapLv) > 0) {
+      idx = Math.max(0, Math.round((Number(mapLv) - 3) / 5));
+    }
+    return idx >= 0 ? Math.max(1, Math.floor(idx / 5) + 1) : 1;
+  }
+  function pickValidExpeditionTicket(save, opts) {
+    const sv = save || liveSave();
+    if (!sv || !sv.materials) return null;
+    const o = opts || {};
+    const ordered = expTickets(sv)
+      .filter((t) => t && t.n > 0 && Number((sv.materials || {})[t.id] || 0) >= 1)
+      .sort((a, b) => b.rarity - a.rarity || a.region - b.region);
+    if (!ordered.length) return null;
+    if (GAME && typeof GAME.expPrev === 'function' && o.mapId && Array.isArray(o.heroUids) && o.heroUids.length) {
+      for (const t of ordered) {
+        try {
+          const pv = GAME.expPrev(sv, {
+            mapId: o.mapId,
+            focus: o.focus || 'xp',
+            hours: o.hours || 8,
+            heroUids: o.heroUids,
+            ticket: t.id,
+          });
+          if (pv && typeof pv !== 'string') return t;
+        } catch (_) { /* try next ticket */ }
+      }
+      return null;
+    }
+    const reg = getExpeditionMapRegion(sv, o.mapId, o.mapLv);
+    return ordered.find((t) => t.region >= reg) || null;
+  }
   async function expRun(parts, say, dry) { // dry: only lists the teams it would send (tests)
     if ((!dry && !setOn('expeditions')) || !expReady()) return;
     let s = liveSave(); if (!s) return;
@@ -10984,10 +11200,16 @@
       if (top > 0 && !dry && (!mem || top >= mem.v || Date.now() - mem.t >= 24 * 3600e3)) advSet('expBest', { v: top, t: Date.now(), f: tf });
       for (const pick of picks.sort((x, y) => (y.focus === tf) - (x.focus === tf) || y.score - x.score)) {
         const team = pick.team, uids = team.map((h) => h.uid), best = pick.best, focus = pick.focus;
-        // the ticket: the biggest bonus this map takes (its own region or a later one), from the earliest region
-        const idx = Math.max(0, Math.round((best.pv.level - 3) / 5)), reg = Math.max(1, Math.min(4, Math.floor(idx / 5) + 1));
-        const tk = focus === tf && pick.score >= bar ? expTickets(liveSave()).filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] : null;
-        const r = dry ? {} : await sendCmd({ type: 'expSend', mapId: best.mapId, focus, hours: H, heroUids: uids, ...(tk ? { ticket: tk.id } : {}) });
+        // the ticket: validated live via GAME.expPrev (fallback region check), highest bonus from earliest valid region
+        let tk = focus === tf && pick.score >= bar
+          ? pickValidExpeditionTicket(liveSave(), { mapId: best.mapId, mapLv: best.pv.level, focus, hours: H, heroUids: uids })
+          : null;
+        let r = dry ? {} : await sendCmd({ type: 'expSend', mapId: best.mapId, focus, hours: H, heroUids: uids, ...(tk ? { ticket: tk.id } : {}) });
+        if (!dry && r && r.error && tk && /bilhete|ticket/i.test(String(r.error))) {
+          forgeLogAdd(`Expedição (${mapName(best.mapId)}): bilhete inválido (${tk.id}), reenviando sem bilhete.`);
+          tk = null;
+          r = await sendCmd({ type: 'expSend', mapId: best.mapId, focus, hours: H, heroUids: uids });
+        }
         if (r.error) { parts.push('Expedition not sent: ' + gameMsg(r.error)); break; }
         sent.push(`${team.map((h) => h.name).join(', ')} → ${mapName(best.mapId)} (${EXP_FOCUS[focus]}${tk ? `, ticket +${TICKET_PCT[tk.rarity]}%` : ''})${dry ? ` [L${team.map((h) => h.baseLevel).join('/')}, map Lv ${best.pv.level}, ${Math.round(best.v).toLocaleString('en-US')} ${focus === 'xp' ? 'XP each' : focus}, power ${best.pv.power}/${best.pv.recommended}]` : ''}`);
         free--;
@@ -12131,8 +12353,22 @@
     const plan = [];
     s0.heroes.forEach((h0, hi) => {
       const sets = new Map();
-      const add = (it, m) => { const d = B[it.defId]; if (!d || !d.setId || d.subclassId !== h0.subclassId || !SLOTS.includes(d.slot) || !usable(h0, it)) return;
-        const e = sets.get(d.setId) || { bag: {}, all: {} }; if (!m && key(it) > key(e.bag[d.slot])) e.bag[d.slot] = it; if (key(it) > key(e.all[d.slot])) e.all[d.slot] = it; sets.set(d.setId, e); };
+      const add = (it, m) => {
+        const d = B[it.defId];
+        const sid = d ? effectiveSetId(d) : '';
+        if (!d || !sid || d.subclassId !== h0.subclassId || !SLOTS.includes(d.slot) || !usable(h0, it)) return;
+        const e = sets.get(sid) || { bag: {}, all: {} };
+        const preferUnique = (cur, next) => {
+          if (!cur) return true;
+          const cd = B[cur.defId] || {};
+          if (d.unique && !cd.unique) return true;
+          if (!d.unique && cd.unique) return false;
+          return key(next) > key(cur);
+        };
+        if (!m && preferUnique(e.bag[d.slot], it)) e.bag[d.slot] = it;
+        if (preferUnique(e.all[d.slot], it)) e.all[d.slot] = it;
+        sets.set(sid, e);
+      };
       for (const it of [...(s0.bag || []), ...Object.values(h0.equipment || {}).filter(Boolean)]) add(it, false);
       for (const o of mk) add(o.item, true);
       for (const [setId, e] of sets) if (Object.keys(e.all).length >= 2) plan.push({ hi, uid: h0.uid, name: h0.name, setId, ...e });
@@ -14808,7 +15044,7 @@
     const setCounts = {};
     for (const it of Object.values(eq)) {
       if (!it || !GAME || !GAME.B || !GAME.B[it.defId]) continue;
-      const sid = GAME.B[it.defId].setId;
+      const sid = effectiveSetId(GAME.B[it.defId]);
       if (sid) setCounts[sid] = (setCounts[sid] || 0) + 1;
     }
     const simSv = withMaxRefineSave(sv);
@@ -15396,6 +15632,292 @@
     if (d.classId && Array.isArray(CFG.cleanKeepClasses) && CFG.cleanKeepClasses.includes(d.classId)) return false;
     return true;
   }
+  function compactCrossItem(it) {
+    if (!it || typeof it !== 'object') return null;
+    const affixes = Array.isArray(it.affixes)
+      ? it.affixes.filter((a) => a && a.stat).map((a) => ({ stat: String(a.stat), value: Number(a.value || 0) }))
+      : [];
+    const effects = Array.isArray(it.effects)
+      ? it.effects.filter((e) => e && e.id).map((e) => {
+        const out = { id: String(e.id), value: Number(e.value || 0) };
+        if (e.asc != null) out.asc = Number(e.asc);
+        return out;
+      })
+      : [];
+    const res = {
+      uid: it.uid,
+      defId: String(it.defId || ''),
+      rarity: Number(it.rarity || 0),
+      refine: Number(it.refine || 0),
+      stars: Number(it.stars || 0),
+      affixes,
+      effects,
+    };
+    if (it.element) res.element = String(it.element);
+    if (it.elementBase) res.elementBase = String(it.elementBase);
+    return res;
+  }
+  function crossClassLabel(classId, subclassId) {
+    const cid = String(classId || '').trim();
+    const sid = String(subclassId || '').trim();
+    const cName = (cid && GAME && GAME.F && GAME.F[cid] && GAME.F[cid].name) ? GAME.F[cid].name : cid;
+    if (!sid) return cName || L('Desconhecida', 'Unknown');
+    const sLabel = sid.replace(/_/g, ' ');
+    return cName ? `${cName} · ${sLabel}` : sLabel;
+  }
+  function canHeroEquipCrossItem(heroObj, candItem, expectedSlot) {
+    if (!heroObj || typeof heroObj !== 'object' || !candItem || typeof candItem !== 'object') {
+      return { ok: false, reason: L('Herói ou item ausente.', 'Missing hero or item.') };
+    }
+    if (candItem.locked || candItem.bound || candItem.ascendOffer || isVisualOrSkin(candItem)) {
+      return { ok: false, reason: L('Item bloqueado/vinculado/skin.', 'Item locked/bound/skin.') };
+    }
+    const def = (GAME && GAME.B && candItem.defId) ? GAME.B[candItem.defId] : null;
+    const itemSlot = String((def && def.slot) || candItem.slot || '').trim();
+    if (!itemSlot || (expectedSlot && itemSlot !== expectedSlot)) {
+      return { ok: false, reason: L(`Slot incompatível (${itemSlot || '?'} vs ${expectedSlot || '?'}).`, `Slot mismatch (${itemSlot || '?'} vs ${expectedSlot || '?'}).`) };
+    }
+    const heroClassId = String(heroObj.classId || '').trim();
+    const heroSubclassId = String(heroObj.subclassId || '').trim();
+    const heroLevel = Number(heroObj.baseLevel != null ? heroObj.baseLevel : (heroObj.level || 1));
+    const reqClassId = String((def && def.classId) || candItem.classId || '').trim();
+    const reqClasses = Array.isArray(def && def.classes)
+      ? def.classes.map((x) => String(x || '').trim()).filter(Boolean)
+      : (Array.isArray(candItem.classes) ? candItem.classes.map((x) => String(x || '').trim()).filter(Boolean) : []);
+    const reqSubclassId = String((def && def.subclassId) || candItem.subclassId || '').trim();
+    const reqSubclasses = Array.isArray(def && def.subclasses)
+      ? def.subclasses.map((x) => String(x || '').trim()).filter(Boolean)
+      : (Array.isArray(candItem.subclasses) ? candItem.subclasses.map((x) => String(x || '').trim()).filter(Boolean) : []);
+    const reqLevel = Number((def && def.reqLevel != null ? def.reqLevel : candItem.reqLevel) || 1);
+
+    if (reqClassId && (!heroClassId || heroClassId !== reqClassId)) {
+      const want = crossClassLabel(reqClassId, '');
+      const got = heroClassId ? crossClassLabel(heroClassId, '') : L('desconhecida', 'unknown');
+      return { ok: false, reason: L(`Exclusivo de ${want} (herói é ${got}).`, `Exclusive to ${want} (hero is ${got}).`) };
+    }
+    if (reqClasses.length && (!heroClassId || !reqClasses.includes(heroClassId))) {
+      return { ok: false, reason: L(`Exclusivo de classes: ${reqClasses.join(', ')}.`, `Exclusive to classes: ${reqClasses.join(', ')}.`) };
+    }
+    if (reqSubclassId && (!heroSubclassId || heroSubclassId !== reqSubclassId)) {
+      return { ok: false, reason: L(`Exclusivo da subclasse ${reqSubclassId}.`, `Exclusive to subclass ${reqSubclassId}.`) };
+    }
+    if (reqSubclasses.length && (!heroSubclassId || !reqSubclasses.includes(heroSubclassId))) {
+      return { ok: false, reason: L(`Exclusivo de subclasses: ${reqSubclasses.join(', ')}.`, `Exclusive to subclasses: ${reqSubclasses.join(', ')}.`) };
+    }
+    if (heroLevel < reqLevel) {
+      return { ok: false, reason: L(`Requer nível ${reqLevel} (herói Nv ${heroLevel}).`, `Requires level ${reqLevel} (hero Lv ${heroLevel}).`) };
+    }
+    if (GAME && typeof GAME.req === 'function' && def) {
+      try {
+        const reqHero = Object.assign({}, heroObj, { baseLevel: heroLevel, classId: heroClassId, subclassId: heroSubclassId });
+        const reqMsg = GAME.req(reqHero, candItem);
+        if (reqMsg) {
+          return { ok: false, reason: String(reqMsg) };
+        }
+      } catch (e) {
+        return { ok: false, reason: L('Erro ao validar requisitos do item.', 'Failed to validate item requirements.') };
+      }
+    }
+    return {
+      ok: true,
+      reason: '',
+      heroClassLabel: crossClassLabel(heroClassId, heroSubclassId),
+      reqLevel,
+      heroLevel,
+    };
+  }
+  function reconstructCrossAccountHeroes(acc) {
+    if (!acc || !Array.isArray(acc.wantedSlots) || !acc.wantedSlots.length) {
+      return { heroes: [], staleSnapshot: false, mapId: '' };
+    }
+    const byUid = new Map();
+    let staleSnapshot = false;
+    let mapId = '';
+    for (const ws of acc.wantedSlots) {
+      if (!ws || ws.heroUid == null || !ws.slot) continue;
+      if (!(Number(ws.schemaVer || 0) >= 2) || !ws.classId) {
+        staleSnapshot = true;
+      }
+      const key = String(ws.heroUid);
+      let h = byUid.get(key);
+      if (!h) {
+        h = {
+          uid: ws.heroUid,
+          name: String(ws.heroName || ''),
+          inParty: ws.inParty !== false,
+          classId: String(ws.classId || ''),
+          subclassId: String(ws.subclassId || ''),
+          element: String(ws.element || ''),
+          baseLevel: Number(ws.level != null ? ws.level : 1),
+          rarity: Number(ws.rarity != null ? ws.rarity : 0),
+          evolved: !!ws.evolved,
+          equipment: {},
+          role: '',
+          traits: [],
+          skillPts: {},
+          equippedSkills: null,
+          technique: 0,
+          petUid: null,
+          pet: null,
+        };
+        byUid.set(key, h);
+      }
+      if (ws.heroProfile && typeof ws.heroProfile === 'object') {
+        const hp = ws.heroProfile;
+        if (hp.role) h.role = String(hp.role);
+        if (Array.isArray(hp.traits)) h.traits = hp.traits.slice();
+        if (hp.skillPts && typeof hp.skillPts === 'object') h.skillPts = Object.assign({}, hp.skillPts);
+        if (Array.isArray(hp.equippedSkills)) h.equippedSkills = hp.equippedSkills.slice();
+        if (hp.technique != null) h.technique = Number(hp.technique || 0);
+        if (hp.petUid != null) h.petUid = hp.petUid;
+        if (hp.pet && typeof hp.pet === 'object') h.pet = Object.assign({}, hp.pet);
+        if (hp.mapId && !mapId) mapId = String(hp.mapId);
+      }
+      if (ws.currentItem && typeof ws.currentItem === 'object' && ws.currentItem.defId) {
+        h.equipment[ws.slot] = Object.assign({}, ws.currentItem);
+      }
+    }
+    const heroes = [...byUid.values()];
+    if (!heroes.length) staleSnapshot = true;
+    return { heroes, staleSnapshot, mapId };
+  }
+  function evalCrossHeroMetric(vSave, heroObj, role) {
+    try {
+      if (!GAME || typeof GAME.X5 !== 'function' || !vSave || !heroObj) return null;
+      const st = GAME.X5(vSave, heroObj);
+      if (!st || typeof st !== 'object') return null;
+      const r = role === 'heal' || role === 'tank' ? role : 'dps';
+      const eff = heroDpsEfficiency(heroObj, st, r);
+      const effDps = Number(eff && eff.effectiveDps || 0);
+      let val = effDps;
+      if (r === 'heal') {
+        const healBase = Math.max(1, Number(st.matk || 0)) * Math.max(0.2, Number(st.aspd || 1)) * (1 + Math.max(0, Number((st.fx && st.fx.healBonus) || 0)));
+        const hpTerm = Math.pow(Math.max(1, Number(st.maxHp || 1) * (100 + Number(st.def || 0)) / 100), 0.3);
+        val = healBase * hpTerm + 0.25 * effDps;
+      } else if (r === 'tank') {
+        const evade = Math.min(0.75, Math.max(0, Number(st.evade || 0)));
+        const dmgRed = Math.min(0.75, Math.max(0, Number(st.dmgRed || (st.fx && st.fx.dmgRed) || 0)));
+        const effHp = Math.max(1, Number(st.maxHp || 1) * (100 + Number(st.def || 0)) / 100) / Math.max(0.25, 1 - evade) / Math.max(0.25, 1 - dmgRed);
+        val = Math.pow(effHp, 0.65) * Math.pow(Math.max(1, effDps), 0.35);
+      }
+      return (Number.isFinite(val) && val > 0) ? val : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function simulateCrossAccountUpgrade(targetHero, candItem, slot, peerHeroes, peerMapId) {
+    const chk = canHeroEquipCrossItem(targetHero, candItem, slot);
+    if (!chk.ok) {
+      return { ok: false, equipBlocked: true, reason: chk.reason };
+    }
+    const role = (targetHero.role === 'heal' || targetHero.role === 'tank')
+      ? targetHero.role
+      : (targetHero.classId === 'knight' ? 'tank' : targetHero.classId === 'healer' ? 'heal' : 'dps');
+    const metricLabel = role === 'heal' ? L('cura/DPS', 'heal/DPS') : (role === 'tank' ? L('EHP/DPS', 'EHP/DPS') : L('DPS líq.', 'net DPS'));
+    const curItem = (targetHero.equipment && targetHero.equipment[slot]) || null;
+    const curItemName = curItem ? stripTags(itemName(curItem)) : L('vazio', 'empty');
+    const candRefine = Number(candItem.refine || 0);
+    const curRefine = curItem ? Number(curItem.refine || 0) : 0;
+    const candMaxRef = maxRefineForItem(candItem);
+    const curMaxRef = curItem ? maxRefineForItem(curItem) : 0;
+
+    const baseHero = Object.assign({}, targetHero, { equipment: Object.assign({}, targetHero.equipment || {}) });
+    const cloneWithItem = (h, sl, it) => {
+      const eq = Object.assign({}, h.equipment || {});
+      if (it) eq[sl] = Object.assign({}, it);
+      else delete eq[sl];
+      return Object.assign({}, h, { equipment: eq });
+    };
+    const pets = [];
+    for (const h of [baseHero, ...(Array.isArray(peerHeroes) ? peerHeroes : [])]) {
+      if (h && h.pet && h.pet.uid != null && !pets.some((p) => p.uid === h.pet.uid)) pets.push(h.pet);
+    }
+    const allPeerParty = Array.isArray(peerHeroes)
+      ? peerHeroes.filter((h) => h && h.inParty).map((h) => (h.uid === baseHero.uid ? baseHero : Object.assign({}, h, { equipment: Object.assign({}, h.equipment || {}) })))
+      : [];
+    const buildVSave = (heroVariant, partyVariants) => ({
+      heroes: partyVariants && partyVariants.length ? partyVariants : [heroVariant],
+      roster: [],
+      pets,
+      bag: [],
+      materials: {},
+      mapId: peerMapId || (liveSave() && liveSave().mapId) || 'campos_de_cinza',
+    });
+
+    const maxBaseEq = {};
+    for (const [k, v] of Object.entries(baseHero.equipment || {})) maxBaseEq[k] = v ? withMaxRefineItem(v) : v;
+    const maxHeroBefore = Object.assign({}, baseHero, { equipment: maxBaseEq });
+    const maxHeroAfter = cloneWithItem(maxHeroBefore, slot, withMaxRefineItem(candItem));
+    const nowHeroAfter = cloneWithItem(baseHero, slot, candItem);
+
+    const nowBefore = evalCrossHeroMetric(buildVSave(baseHero), baseHero, role);
+    const nowAfter = evalCrossHeroMetric(buildVSave(nowHeroAfter), nowHeroAfter, role);
+    const maxBefore = evalCrossHeroMetric(buildVSave(maxHeroBefore), maxHeroBefore, role);
+    const maxAfter = evalCrossHeroMetric(buildVSave(maxHeroAfter), maxHeroAfter, role);
+
+    if (nowBefore == null || nowAfter == null || maxBefore == null || maxAfter == null) {
+      return { ok: false, simBlocked: true, reason: L('Simulação indisponível (GAME.X5).', 'Simulation unavailable (GAME.X5).') };
+    }
+
+    const nowDeltaPct = ((nowAfter - nowBefore) / nowBefore) * 100;
+    const maxRefDeltaPct = ((maxAfter - maxBefore) / maxBefore) * 100;
+
+    let teamDeltaPct = null;
+    if (baseHero.inParty && allPeerParty.length > 1) {
+      try {
+        const partyBefore = allPeerParty.map((h) => {
+          const eq = {};
+          for (const [k, v] of Object.entries(h.equipment || {})) eq[k] = v ? withMaxRefineItem(v) : v;
+          return Object.assign({}, h, { equipment: eq });
+        });
+        const partyAfter = partyBefore.map((h) => (h.uid === baseHero.uid ? maxHeroAfter : h));
+        const svB = buildVSave(maxHeroBefore, partyBefore);
+        const svA = buildVSave(maxHeroAfter, partyAfter);
+        const tTarget = (typeof liveTargetForMode === 'function') ? liveTargetForMode(svB, 'farm', null) : null;
+        const tBefore = Number((analyzeTeamLive(partyBefore, 'farm', tTarget, svB) || {}).net || 0);
+        const tAfter = Number((analyzeTeamLive(partyAfter, 'farm', tTarget, svA) || {}).net || 0);
+        if (tBefore > 0 && Number.isFinite(tAfter)) {
+          teamDeltaPct = ((tAfter - tBefore) / tBefore) * 100;
+        }
+      } catch (_) { teamDeltaPct = null; }
+    }
+
+    let ok = false;
+    let gainPct = maxRefDeltaPct;
+    let reason = '';
+    if (!curItem) {
+      ok = maxAfter > 0;
+      gainPct = Math.max(10, maxRefDeltaPct);
+      if (!ok) reason = L('Sem ganho positivo em slot vazio.', 'No positive gain on empty slot.');
+    } else if (candRefine >= curRefine) {
+      ok = maxRefDeltaPct >= 1.5 && nowDeltaPct > 0;
+      if (!ok) reason = L(`Sem ganho real (atual: ${nowDeltaPct.toFixed(1)}%, ref. máx: ${maxRefDeltaPct.toFixed(1)}%).`, `No real gain (now: ${nowDeltaPct.toFixed(1)}%, max ref: ${maxRefDeltaPct.toFixed(1)}%).`);
+    } else {
+      ok = maxRefDeltaPct >= 2.0;
+      if (!ok) reason = L(`Ganho insuficiente no refino máximo (${maxRefDeltaPct.toFixed(1)}% < 2.0%).`, `Insufficient max-refine gain (${maxRefDeltaPct.toFixed(1)}% < 2.0%).`);
+    }
+    if (ok && teamDeltaPct != null && teamDeltaPct <= 0) {
+      ok = false;
+      reason = L(`Não melhora o DPS líquido do time (${teamDeltaPct.toFixed(1)}%).`, `Does not improve team net DPS (${teamDeltaPct.toFixed(1)}%).`);
+    }
+    return {
+      ok,
+      simVerified: true,
+      reason,
+      gainPct: +Number(gainPct || 0).toFixed(1),
+      nowDeltaPct: +Number(nowDeltaPct || 0).toFixed(1),
+      maxRefDeltaPct: +Number(maxRefDeltaPct || 0).toFixed(1),
+      teamDeltaPct: teamDeltaPct != null ? +Number(teamDeltaPct).toFixed(1) : null,
+      candRefine,
+      curRefine,
+      candMaxRef,
+      curMaxRef,
+      metricLabel,
+      role,
+      curItemName,
+      equipCheck: chk,
+    };
+  }
   function buildLocalRosterSnapshot(save) {
     const sv = save || liveSave();
     if (!sv || !GAME || !GAME.B) return null;
@@ -15407,7 +15929,9 @@
       if (!d || !SLOTS.includes(d.slot)) continue;
       const sc = quickItemPower(it);
       if (sc <= 0) continue;
-      bagUpgrades.push({
+      const compact = compactCrossItem(it);
+      const entry = {
+        schemaVer: 2,
         uid: it.uid,
         defId: it.defId,
         name: stripTags(itemName(it)),
@@ -15418,25 +15942,80 @@
         refine: Number(it.refine || 0),
         stars: Number(it.stars || 0),
         setId: d.setId || '',
+        affixes: compact ? compact.affixes : [],
+        effects: compact ? compact.effects : [],
         score: +sc.toFixed(1),
-      });
+      };
+      if (Array.isArray(d.classes) && d.classes.length) entry.classes = d.classes.slice();
+      if (d.subclassId) entry.subclassId = String(d.subclassId);
+      if (Array.isArray(d.subclasses) && d.subclasses.length) entry.subclasses = d.subclasses.slice();
+      if (d.forClass) entry.forClass = String(d.forClass);
+      if (it.element) entry.element = String(it.element);
+      if (it.elementBase) entry.elementBase = String(it.elementBase);
+      bagUpgrades.push(entry);
     }
     bagUpgrades.sort((a, b) => b.score - a.score);
+
+    const maxHeroes = Math.max(1, Math.floor(36 / Math.max(1, SLOTS.length)));
+    const partyList = Array.isArray(sv.heroes) ? sv.heroes.filter(Boolean) : [];
+    const partyUids = new Set(partyList.map((h) => h.uid));
+    const partySubs = new Set(partyList.map((h) => h.subclassId).filter(Boolean));
+    const pickedHeroes = partyList.slice(0, maxHeroes);
+    if (pickedHeroes.length < maxHeroes && Array.isArray(sv.roster)) {
+      const seenSubs = new Set(partySubs);
+      const rosterCands = sv.roster
+        .filter((h) => h && !partyUids.has(h.uid) && !h.incCopy && h.classId)
+        .slice()
+        .sort((a, b) => (Number(b.rarity || 0) - Number(a.rarity || 0)) || (Number(b.baseLevel || 0) - Number(a.baseLevel || 0)));
+      for (const h of rosterCands) {
+        if (pickedHeroes.length >= maxHeroes) break;
+        if (h.subclassId && seenSubs.has(h.subclassId)) continue;
+        if (h.subclassId) seenSubs.add(h.subclassId);
+        pickedHeroes.push(h);
+      }
+    }
+    const rl = (typeof loadRoles === 'function') ? (loadRoles() || {}) : {};
+    const petsArr = Array.isArray(sv.pets) ? sv.pets : [];
     const wantedSlots = [];
-    for (const h of (sv.heroes || [])) {
-      for (const sl of SLOTS) {
+    for (const h of pickedHeroes) {
+      const inParty = partyUids.has(h.uid);
+      const petObj = (h.petUid != null) ? (petsArr.find((p) => p && p.uid === h.petUid) || null) : null;
+      const hRole = (typeof roleOf === 'function') ? roleOf(h, rl) : (h.classId === 'knight' ? 'tank' : h.classId === 'healer' ? 'heal' : 'dps');
+      for (let si = 0; si < SLOTS.length; si++) {
+        const sl = SLOTS[si];
         const eq = (h.equipment || {})[sl];
         const ed = eq && GAME.B[eq.defId];
-        wantedSlots.push({
+        const ws = {
+          schemaVer: 2,
           heroUid: h.uid,
           heroName: h.name,
+          inParty,
           classId: h.classId || '',
+          subclassId: h.subclassId || '',
+          element: h.element || '',
           level: Number(h.baseLevel || 1),
+          rarity: Number(h.rarity || 0),
+          evolved: !!h.evolved,
           slot: sl,
           currentScore: eq ? +quickItemPower(eq).toFixed(1) : 0,
           currentRarity: eq ? Number(eq.rarity || 0) : -1,
+          currentName: eq ? stripTags(itemName(eq)) : '',
           setId: ed ? (ed.setId || '') : '',
-        });
+          currentItem: eq ? compactCrossItem(eq) : null,
+        };
+        if (si === 0) {
+          ws.heroProfile = {
+            role: hRole,
+            traits: Array.isArray(h.traits) ? h.traits.map((t) => (t && t.id ? { id: String(t.id) } : t)).filter(Boolean) : [],
+            skillPts: (h.skillPts && typeof h.skillPts === 'object') ? Object.assign({}, h.skillPts) : {},
+            equippedSkills: Array.isArray(h.equippedSkills) ? h.equippedSkills.slice() : null,
+            technique: Number(h.technique || 0),
+            petUid: h.petUid != null ? h.petUid : null,
+            pet: petObj ? { uid: petObj.uid, speciesId: petObj.speciesId, rarity: Number(petObj.rarity || 0), name: petObj.name || '' } : null,
+            mapId: String(sv.mapId || ''),
+          };
+        }
+        wantedSlots.push(ws);
       }
     }
     return {
@@ -15454,102 +16033,170 @@
     const me = accounts[myProf] || buildLocalRosterSnapshot(sv);
     const peers = Object.values(accounts).filter((a) => a && a.profile && a.profile.toLowerCase() !== myProf.toLowerCase() && (Date.now() - (a.updatedAt || 0)) < 24 * 3600e3);
     const outgoing = [], incoming = [];
+    const stalePeersSet = new Set();
+    let rejectedEquip = 0, rejectedSim = 0;
+
     const evalPair = (fromAcc, toAcc, targetArr, checkLocalFree) => {
       if (!fromAcc || !toAcc) return;
       const allowUp = isCrossAllowUpgraded();
+      const { heroes: peerHeroes, staleSnapshot, mapId: peerMapId } = reconstructCrossAccountHeroes(toAcc);
+      if (staleSnapshot || !peerHeroes.length) {
+        if (toAcc.profile) stalePeersSet.add(toAcc.profile);
+        return;
+      }
       for (const it of (fromAcc.bagUpgrades || [])) {
         if (!it || it.locked || it.bound || it.costume) continue;
         if (!allowUp && ((it.refine || 0) > 0 || (it.stars || 0) > 0)) continue;
+        let evalItem = it;
         if (checkLocalFree && sv) {
           const liveBagItem = (sv.bag || []).find((x) => x && x.uid === it.uid);
           if (!liveBagItem || !isItemFreeForCrossSwap(sv, liveBagItem, { allowUpgraded: allowUp })) continue;
+          evalItem = liveBagItem;
         }
+        const def = (GAME && GAME.B && evalItem.defId) ? GAME.B[evalItem.defId] : null;
+        const itemSlot = String((def && def.slot) || evalItem.slot || it.slot || '').trim();
+        if (!itemSlot) continue;
+
         let best = null;
-        for (const ws of (toAcc.wantedSlots || [])) {
-          if (!ws || ws.slot !== it.slot) continue;
-          if (it.classId && ws.classId && it.classId !== ws.classId) continue;
-          if ((it.reqLevel || 1) > (ws.level || 1)) continue;
-          const base = Math.max(10, Number(ws.currentScore || 0));
-          const gainPct = ((Number(it.score || 0) - base) / base) * 100;
-          if (gainPct >= 3 && (!best || gainPct > best.gainPct)) {
+        let anyEquipOk = false, anyEquipFail = false, anySimFail = false;
+        for (const h of peerHeroes) {
+          const sim = simulateCrossAccountUpgrade(h, evalItem, itemSlot, peerHeroes, peerMapId);
+          if (sim.equipBlocked) { anyEquipFail = true; continue; }
+          anyEquipOk = true;
+          if (!sim.ok) { anySimFail = true; continue; }
+          const betterPriority = !best
+            || (h.inParty && !best.inParty)
+            || (h.inParty === best.inParty && sim.gainPct > best.gainPct);
+          if (betterPriority) {
             best = {
               fromProfile: fromAcc.profile,
               fromPlayer: fromAcc.playerName || fromAcc.profile,
               toProfile: toAcc.profile,
               toPlayer: toAcc.playerName || toAcc.profile,
-              uid: it.uid,
-              itemName: it.name || it.defId,
-              slot: it.slot,
-              heroName: ws.heroName,
-              gainPct: +gainPct.toFixed(1),
+              uid: evalItem.uid,
+              itemName: it.name || stripTags(itemName(evalItem)) || evalItem.defId,
+              slot: itemSlot,
+              heroUid: h.uid,
+              heroName: h.name,
+              inParty: !!h.inParty,
+              heroClassLabel: sim.equipCheck.heroClassLabel,
+              heroLevel: sim.equipCheck.heroLevel,
+              targetHeroSnap: Object.assign({}, h),
+              curItemName: sim.curItemName,
+              gainPct: sim.gainPct,
+              nowDeltaPct: sim.nowDeltaPct,
+              maxRefDeltaPct: sim.maxRefDeltaPct,
+              teamDeltaPct: sim.teamDeltaPct,
+              candRefine: sim.candRefine,
+              curRefine: sim.curRefine,
+              candMaxRef: sim.candMaxRef,
+              metricLabel: sim.metricLabel,
+              simVerified: true,
             };
           }
         }
-        if (best) targetArr.push(best);
+        if (best) {
+          targetArr.push(best);
+        } else if (!anyEquipOk && anyEquipFail) {
+          rejectedEquip++;
+        } else if (anySimFail) {
+          rejectedSim++;
+        }
       }
     };
     for (const p of peers) {
       evalPair(me, p, outgoing, true);
       evalPair(p, me, incoming, false);
     }
-    outgoing.sort((a, b) => b.gainPct - a.gainPct);
-    incoming.sort((a, b) => b.gainPct - a.gainPct);
-    const res = { outgoing: outgoing.slice(0, 15), incoming: incoming.slice(0, 15), peerCount: peers.length };
+    const sortMatches = (a, b) => (Number(!!b.inParty) - Number(!!a.inParty)) || (b.gainPct - a.gainPct);
+    outgoing.sort(sortMatches);
+    incoming.sort(sortMatches);
+    const res = {
+      outgoing: outgoing.slice(0, 15),
+      incoming: incoming.slice(0, 15),
+      peerCount: peers.length,
+      rejectedEquip,
+      rejectedSim,
+      stalePeers: [...stalePeersSet],
+    };
     CROSS_MATCHES = res;
     return res;
   }
-  function publishRosterSnapshot() {
-    if (document.hidden) return false;
+  function publishRosterSnapshot(force = false) {
+    if (!force && document.hidden) return false;
     const sv = liveSave();
     if (!sv || !GAME) return false;
     const snap = buildLocalRosterSnapshot(sv);
     if (!snap) return false;
-    const sig = `${snap.profile}|${snap.bagUpgrades.map((x) => x.uid + ':' + x.score).join(',')}|${snap.wantedSlots.map((x) => x.heroUid + ':' + x.slot + ':' + x.currentScore).join(',')}`;
-    if (sig === LAST_ROSTER_PUB_SIG) return false;
+    const sig = `v2|${snap.profile}|${snap.bagUpgrades.map((x) => x.uid + ':' + x.score + ':' + (x.refine || 0) + ':' + (x.stars || 0)).join(',')}|${snap.wantedSlots.map((x) => x.heroUid + ':' + (x.subclassId || '') + ':' + x.slot + ':' + x.currentScore).join(',')}`;
+    if (!force && sig === LAST_ROSTER_PUB_SIG) return false;
     LAST_ROSTER_PUB_SIG = sig;
     postDesktop('roster_sync_publish', { snapshot: snap });
     return true;
   }
   function syncCrossAccountNow() {
-    if (!publishRosterSnapshot()) {
-      setStatus('Aguarde o jogo carregar para sincronizar contas.');
+    if (!liveSave() || !GAME) {
+      setStatus(L('Aguarde o jogo carregar para sincronizar contas.', 'Wait for the game to load before syncing accounts.'));
       return;
     }
+    publishRosterSnapshot(true);
     postDesktop('roster_sync_pull', {});
     buildCrossAccountMatches(liveSave(), CROSS_BUS.accounts);
-    setStatus('Sincronização local de contas solicitada (roster-sync.json).');
+    setStatus(L('Sincronização local de contas solicitada (roster-sync.json).', 'Local account sync requested (roster-sync.json).'));
     if (box && box.style.display !== 'none') render();
   }
   function queueCrossAccountMail(idx) {
     const m = CROSS_MATCHES && CROSS_MATCHES.outgoing && CROSS_MATCHES.outgoing[idx];
     if (!m) return;
+    if (!m.simVerified || !(Number(m.gainPct || 0) > 0)) {
+      setStatus(L('Envio bloqueado: sem simulação positiva verificada.', 'Send blocked: no verified positive simulation.'));
+      return;
+    }
     const svNow = liveSave();
     const itNow = svNow && (svNow.bag || []).find((x) => x && x.uid === m.uid);
     if (!itNow || !isItemFreeForCrossSwap(svNow, itNow)) {
       setStatus(L('Item bloqueado: equipado, travado, vinculado, em uso ou upado.', 'Item blocked: equipped, locked, bound, busy or upgraded.'));
       return;
     }
+    const eqChkNow = canHeroEquipCrossItem(m.targetHeroSnap, itNow, m.slot);
+    if (!eqChkNow.ok) {
+      setStatus(`${L('Item incompatível com o herói destino', 'Item incompatible with target hero')}: ${eqChkNow.reason}`);
+      return;
+    }
+    const metricLbl = m.metricLabel || L('DPS líq.', 'net DPS');
+    const simLine = (m.candRefine !== m.curRefine && Number.isFinite(Number(m.nowDeltaPct)))
+      ? `${L('Simulação', 'Simulation')}: +${m.gainPct.toFixed(1)}% ${metricLbl} (${L('ref. máx', 'max ref')} +${Number(m.candMaxRef || 0)} · ${L('atual', 'now')}: ${m.nowDeltaPct >= 0 ? '+' : ''}${m.nowDeltaPct.toFixed(1)}%)`
+      : `${L('Simulação', 'Simulation')}: +${m.gainPct.toFixed(1)}% ${metricLbl}`;
     queueApprovalItem({
       category: 'cross_mail_' + m.uid,
       categoryLabel: L('Troca entre Contas', 'Account Swap'),
       title: `${m.fromProfile} → ${m.toProfile}: ${m.itemName}`,
       details: [
-        `${L('Destinatário', 'Recipient')}: ${m.toPlayer} (${L('herói', 'hero')}: ${m.heroName}, slot: ${SLOT_NAME[m.slot] || m.slot})`,
+        `✓ ${L('Compatível', 'Compatible')}: ${m.heroName} (${m.heroClassLabel || ''} · Nv ${Number(m.heroLevel || 1)}) · slot ${SLOT_NAME[m.slot] || m.slot}`,
+        `${L('Troca', 'Swap')}: ${m.curItemName || L('vazio', 'empty')} → ${m.itemName}`,
+        simLine,
         `⚠ ${L('Regras/taxa do correio: verifique taxa de ouro cobrada pelo jogo e confirme que o item não é vinculado/travado antes de aprovar.', 'Mail rules/fee: check the gold fee charged by the game and verify the item is not bound/locked before approving.')}`,
       ],
       cost: L('taxa de correio do jogo', 'game mail fee'),
-      gainTxt: `+${m.gainPct.toFixed(1)}% score`,
+      gainTxt: `+${m.gainPct.toFixed(1)}% ${metricLbl}`,
       execute: async () => {
         const sv = liveSave();
         const it = (sv.bag || []).find((x) => x && x.uid === m.uid);
         if (!it || !isItemFreeForCrossSwap(sv, it)) {
           throw new Error(L('Item bloqueado: equipado em herói/roster, travado, vinculado, skin, reforja, expedição, protegido ou upado.', 'Item blocked: equipped, locked, bound, skin, reforge, expedition, protected or upgraded.'));
         }
+        const eqChk = canHeroEquipCrossItem(m.targetHeroSnap, it, m.slot);
+        if (!eqChk.ok) {
+          throw new Error(`${L('Item incompatível com', 'Item incompatible with')} ${m.heroName}: ${eqChk.reason}`);
+        }
+        if (!m.simVerified || !(Number(m.gainPct || 0) > 0)) {
+          throw new Error(L('Envio bloqueado: sem simulação positiva verificada.', 'Send blocked: no verified positive simulation.'));
+        }
         const key = Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('');
         const r = await sendCmd({
           type: 'mailSend', key, to: m.toPlayer,
           subject: 'Upgrade Cross-Account',
-          text: `Upgrade sugerido (+${m.gainPct.toFixed(1)}% score) para ${m.heroName}.`,
+          text: `Upgrade simulado (+${m.gainPct.toFixed(1)}% ${metricLbl}) para ${m.heroName}.`,
           items: [m.uid], materials: [], heroes: [], pets: [], gold: 0, souls: 0,
         });
         if (r && r.error) throw new Error(gameMsg(r.error));
@@ -15575,16 +16222,20 @@
           try { setStatus(L(`Novo optimizer.user.js (${ver}) baixado. Use "Recarregar agora" ou "Adiar" na barra superior.`, `New optimizer.user.js (${ver}) downloaded. Use "Reload now" or "Defer" in the top bar.`)); } catch (_) { /* UI not ready */ }
         } else if (msg.type === 'focus_approval_queue') {
           if (box) {
-            box.style.display = 'flex';
-            lsSet('sfOtim.tab', 'home');
-            placeAround();
-            render();
-            const apv = box.querySelector('.card.apv');
-            const paneEl = box.querySelector('.pane');
-            if (apv && typeof apv.scrollIntoView === 'function') {
-              apv.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            } else if (paneEl) {
-              paneEl.scrollTop = 0;
+            if (box.style.display !== 'none' && APPROVAL_QUEUE.length === 0) {
+              closeBox();
+            } else {
+              box.style.display = 'flex';
+              lsSet('sfOtim.tab', 'home');
+              placeAround();
+              render();
+              const apv = box.querySelector('.card.apv');
+              const paneEl = box.querySelector('.pane');
+              if (apv && typeof apv.scrollIntoView === 'function') {
+                apv.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              } else if (paneEl) {
+                paneEl.scrollTop = 0;
+              }
             }
           }
         }
@@ -15600,6 +16251,7 @@
       publishRosterSnapshot();
       detectSchemaDrift(liveSave(), GAME);
       if (!BUSY && !APPROVAL_RUNNING) {
+        try { Promise.resolve(finalizeAutoDepthsIfEnded(liveSave())).catch(() => {}); } catch (_) { /* ignore */ }
         if (anyDungeonAutoOn()) runSelectedDungeonsCycle({ fromAutoTick: true });
       }
     }
@@ -16690,6 +17342,78 @@
     try { buildIncursionSimulation(sv, { raidMode: loadDungeonsConfig().raidMode, raidDiff: loadDungeonsConfig().raidDiff }); } catch (_) { /* ignore */ }
     return { steppedDown: false, losses: entry.losses, diff, el };
   }
+  const DEPTHS_PUSH_KEY = 'sfo.depthsPush';
+  const DEPTHS_MAX_ZERO_RUNS = 2;
+  const depthsPushProfileKey = () => `${DEPTHS_PUSH_KEY}.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
+  function loadDepthsPushState() {
+    try {
+      const raw = lsGet(depthsPushProfileKey(), null);
+      if (raw && typeof raw === 'object') {
+        return {
+          stalledFloor: raw.stalledFloor == null ? null : Number(raw.stalledFloor),
+          stalledSig: typeof raw.stalledSig === 'string' ? raw.stalledSig : '',
+          zeroRuns: Number(raw.zeroRuns) || 0,
+          lastGain: Number(raw.lastGain) || 0,
+          lastRunAt: Number(raw.lastRunAt) || 0,
+        };
+      }
+    } catch (_) { /* ignore */ }
+    return { stalledFloor: null, stalledSig: '', zeroRuns: 0, lastGain: 0, lastRunAt: 0 };
+  }
+  function saveDepthsPushState(st) {
+    try { lsSet(depthsPushProfileKey(), st || { stalledFloor: null, stalledSig: '', zeroRuns: 0, lastGain: 0, lastRunAt: 0 }); } catch (_) { /* ignore */ }
+    return st;
+  }
+  function resetDepthsPushStall() {
+    const cur = loadDepthsPushState();
+    const next = Object.assign({}, cur, { stalledFloor: null, stalledSig: '', zeroRuns: 0 });
+    return saveDepthsPushState(next);
+  }
+  function isDepthsPushStalled(save) {
+    const st = loadDepthsPushState();
+    if (st.zeroRuns < DEPTHS_MAX_ZERO_RUNS || st.stalledFloor == null) return { stalled: false };
+    const sv = save || liveSave();
+    const curFloor = (sv && Number(sv.depthsFloor)) || 0;
+    let curSig = '';
+    try { curSig = (sv && typeof depthsSig === 'function') ? depthsSig(sv) : ''; } catch (_) { curSig = ''; }
+    if (curFloor !== st.stalledFloor || (curSig && st.stalledSig && curSig !== st.stalledSig)) {
+      resetDepthsPushStall();
+      return { stalled: false, resumed: true };
+    }
+    return { stalled: true, floor: curFloor, zeroRuns: st.zeroRuns };
+  }
+  async function finalizeAutoDepthsIfEnded(save) {
+    const run = advCfg('depthsRun', null);
+    const sv = save || liveSave();
+    if (!run || !sv || sv.dungeon) return null;
+    const f0 = Number(run.f0 || 0);
+    const runT = Number(run.t || 0);
+    const parts = [];
+    await depthsDone(parts, setStatus);
+    const curSv = liveSave() || sv;
+    const curFloor = Number(curSv.depthsFloor || 0);
+    const gained = Math.max(0, curFloor - f0);
+    if (parts.length) {
+      try { forgeLogAdd(parts.join(' · ')); } catch (_) { /* ignore */ }
+    }
+    if (typeof PAGE_T0 !== 'undefined' && PAGE_T0 > runT) {
+      return { gained, curFloor, interrupted: true };
+    }
+    if (gained > 0) {
+      saveDepthsPushState({ stalledFloor: null, stalledSig: '', zeroRuns: 0, lastGain: gained, lastRunAt: Date.now() });
+      if (DUNGEONS_STATE && DUNGEONS_STATE.lastModeAt) DUNGEONS_STATE.lastModeAt.profundezas = 0;
+    } else {
+      const prev = loadDepthsPushState();
+      const zeroRuns = (prev.stalledFloor === curFloor ? prev.zeroRuns : 0) + 1;
+      let curSig = '';
+      try { curSig = typeof depthsSig === 'function' ? depthsSig(curSv) : ''; } catch (_) { curSig = ''; }
+      saveDepthsPushState({ stalledFloor: curFloor, stalledSig: curSig, zeroRuns, lastGain: 0, lastRunAt: Date.now() });
+      if (zeroRuns >= DEPTHS_MAX_ZERO_RUNS) {
+        try { forgeLogAdd(L(`Profundezas: teto atingido no andar ${curFloor} (${zeroRuns} tentativas sem subir) — retoma automaticamente ao ficar mais forte.`, `Depths: ceiling reached at floor ${curFloor} (${zeroRuns} attempts with no gain) — resumes automatically when stronger.`)); } catch (_) { /* ignore */ }
+      }
+    }
+    return { gained, curFloor };
+  }
   const DUNGEONS_CFG_DEFAULT = {
     goal: 'biblioteca',
     difficulty: 'auto',
@@ -16697,6 +17421,7 @@
     autoMasmorras: false,
     autoExpedicoes: false,
     autoIncursao: false,
+    autoProfundezas: false,
     requireApproval: true,
     expFocus: 'xp',
     expHours: 8,
@@ -16710,11 +17435,12 @@
   const DUNGEONS_STATE = {
     busy: false,
     lastAutoAt: 0,
-    lastModeAt: { expedicoes: 0, masmorras: 0, incursao: 0 },
-    modeCooldownMs: { expedicoes: 45000, masmorras: 45000, incursao: 45000 },
-    runsDone: { masmorras: 0, expedicoes: 0, incursao: 0 },
+    lastModeAt: { expedicoes: 0, masmorras: 0, incursao: 0, profundezas: 0 },
+    modeCooldownMs: { expedicoes: 45000, masmorras: 45000, incursao: 45000, profundezas: 15000 },
+    runsDone: { masmorras: 0, expedicoes: 0, incursao: 0, profundezas: 0 },
     lastBlockReason: '',
     dungeonPlan: null,
+    depthsPlan: null,
     raidSim: null,
   };
   const dungeonsProfileKey = () => `${DUNGEONS_CFG_KEY}.${typeof LOCAL_PROFILE === 'function' ? LOCAL_PROFILE() : 'default'}`;
@@ -16737,6 +17463,7 @@
         autoMasmorras: !!raw.autoMasmorras,
         autoExpedicoes: !!raw.autoExpedicoes,
         autoIncursao: !!raw.autoIncursao,
+        autoProfundezas: !!raw.autoProfundezas,
         requireApproval,
         expFocus,
         expHours,
@@ -16763,6 +17490,7 @@
     next.autoMasmorras = !!next.autoMasmorras;
     next.autoExpedicoes = !!next.autoExpedicoes;
     next.autoIncursao = !!next.autoIncursao;
+    next.autoProfundezas = !!next.autoProfundezas;
     next.requireApproval = next.requireApproval == null ? true : !!next.requireApproval;
     try { lsSet(dungeonsProfileKey(), next); } catch (_) { /* ignore */ }
     if (typeof DUNGEON_GOAL !== 'undefined') DUNGEON_GOAL = next.goal;
@@ -16772,7 +17500,7 @@
   }
   function anyDungeonAutoOn() {
     const c = loadDungeonsConfig();
-    return !!(c.autoMasmorras || c.autoExpedicoes || c.autoIncursao);
+    return !!(c.autoMasmorras || c.autoExpedicoes || c.autoIncursao || c.autoProfundezas);
   }
   function resolveBestRaidElement(save, preferredEl) {
     if (preferredEl) return preferredEl;
@@ -16931,17 +17659,20 @@
     const diffPref = difficulty != null ? String(difficulty) : cfg.difficulty;
     const isAll = goal === 'all';
     if (goal === 'profundezas') {
-      const D = await planDepths(setStatus);
+      const D = await planDepths(setStatus, { maxPush: true });
       const safe = !!(D && D.pick);
+      const curFl = (D && D.floor != null ? D.floor : (sv.depthsFloor || 0)) + 1;
       const res = {
         goal: 'profundezas', difficulty: diffPref, label: 'Profundezas', raw: D, safe,
         fallbackApplied: false, fallbackNote: '',
         wipeRisk: safe ? 'low' : 'high',
-        wipeWarning: safe ? '' : L('Nenhum time seguro encontrado para Profundezas (risco de wipe).', 'No safe team found for Depths (wipe risk).'),
+        wipeWarning: safe ? '' : L(`Teto atual no andar ${curFl}: 0 andares ganhos na simulação.`, `Current ceiling at floor ${curFl}: 0 floors gained in simulation.`),
         entriesLeft: null,
-        summary: safe ? `Time: ${(D.pick.names || []).join(', ')} · mediana +${D.pick.median} andar(es)` : L('Nenhum time seguro encontrado para Profundezas.', 'No safe team found for Depths.'),
+        summary: safe
+          ? `Time: ${(D.pick.names || []).join(', ')} · proj. +${D.pick.median} andar(es)${(D.pick.max || 0) > D.pick.median ? ` (máx +${D.pick.max})` : ''} (push máximo)`
+          : L(`Teto atual no andar ${curFl}: 0 andares ganhos na simulação.`, `Current ceiling at floor ${curFl}: 0 floors gained in simulation.`),
       };
-      DUNGEONS_STATE.dungeonPlan = res;
+      DUNGEONS_STATE.depthsPlan = res;
       return res;
     }
     const pd = await planDungeons(setStatus);
@@ -17009,12 +17740,16 @@
     const doExp = o.onlyMode ? o.onlyMode === 'expedicoes' : cfg.autoExpedicoes;
     const doMasm = o.onlyMode ? o.onlyMode === 'masmorras' : cfg.autoMasmorras;
     const doRaid = o.onlyMode ? o.onlyMode === 'incursao' : cfg.autoIncursao;
-    if (!doExp && !doMasm && !doRaid) {
+    const doDepths = o.onlyMode ? o.onlyMode === 'profundezas' : cfg.autoProfundezas;
+    if (!doExp && !doMasm && !doRaid && !doDepths) {
       DUNGEONS_STATE.lastBlockReason = L('nenhum modo selecionado', 'no mode selected');
       return { ran: false, skipped: true, reason: 'none_selected' };
     }
-    if (!DUNGEONS_STATE.lastModeAt) DUNGEONS_STATE.lastModeAt = { expedicoes: 0, masmorras: 0, incursao: 0 };
-    if (!DUNGEONS_STATE.modeCooldownMs) DUNGEONS_STATE.modeCooldownMs = { expedicoes: 45000, masmorras: 45000, incursao: 45000 };
+    if (!DUNGEONS_STATE.lastModeAt) DUNGEONS_STATE.lastModeAt = { expedicoes: 0, masmorras: 0, incursao: 0, profundezas: 0 };
+    if (DUNGEONS_STATE.lastModeAt.profundezas == null) DUNGEONS_STATE.lastModeAt.profundezas = 0;
+    if (!DUNGEONS_STATE.modeCooldownMs) DUNGEONS_STATE.modeCooldownMs = { expedicoes: 45000, masmorras: 45000, incursao: 45000, profundezas: 15000 };
+    if (DUNGEONS_STATE.modeCooldownMs.profundezas == null) DUNGEONS_STATE.modeCooldownMs.profundezas = 15000;
+    if (DUNGEONS_STATE.runsDone && DUNGEONS_STATE.runsDone.profundezas == null) DUNGEONS_STATE.runsDone.profundezas = 0;
     const modeReady = (m) => !o.fromAutoTick || o.force || (now - (DUNGEONS_STATE.lastModeAt[m] || 0)) >= (DUNGEONS_STATE.modeCooldownMs[m] || DUNGEONS_AUTO_COOLDOWN_MS);
     DUNGEONS_STATE.busy = true;
     const actions = [];
@@ -17028,6 +17763,9 @@
       if (box && box.style.display !== 'none') render();
     }
     try {
+      if (sv && !sv.dungeon && typeof advCfg === 'function' && advCfg('depthsRun', null)) {
+        try { await finalizeAutoDepthsIfEnded(sv); sv = liveSave() || sv; } catch (_) { /* ignore */ }
+      }
       if (sv && (!GAME || !GAME.B) && typeof loadGame === 'function') {
         try { await loadGame(() => {}); sv = liveSave() || sv; } catch (_) { /* continue with fallback */ }
       }
@@ -17112,14 +17850,29 @@
                     logBits.push(`${L('Ignorado (nível mínimo / fora do Roster)', 'Skipped (min level / not in Roster)')}: ${rec.mapName} (Nv ${reqMin}+)`);
                     continue;
                   }
+                  let liveTk = pickValidExpeditionTicket(curSv, { mapId: rec.mapId, mapLv: rec.mapLevel, focus: rec.focus, hours: rec.hours, heroUids: uids });
                   if (GAME && typeof GAME.expPrev === 'function') {
-                    const pvCheck = GAME.expPrev(curSv, { mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids });
+                    const pvCheck = GAME.expPrev(curSv, { mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids, ...(liveTk ? { ticket: liveTk.id } : {}) });
                     if (typeof pvCheck === 'string') {
-                      logBits.push(`${L('Bloqueado pelo jogo', 'Blocked by game')}: ${pvCheck}`);
-                      continue;
+                      if (liveTk && /bilhete|ticket/i.test(pvCheck)) {
+                        liveTk = null;
+                        const pvNoTk = GAME.expPrev(curSv, { mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids });
+                        if (typeof pvNoTk === 'string') {
+                          logBits.push(`${L('Bloqueado pelo jogo', 'Blocked by game')}: ${pvNoTk}`);
+                          continue;
+                        }
+                      } else {
+                        logBits.push(`${L('Bloqueado pelo jogo', 'Blocked by game')}: ${pvCheck}`);
+                        continue;
+                      }
                     }
                   }
-                  const sr = await sendCmd({ type: 'expSend', mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids, ...(rec.ticket ? { ticket: rec.ticket.id } : {}) });
+                  let sr = await sendCmd({ type: 'expSend', mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids, ...(liveTk ? { ticket: liveTk.id } : {}) });
+                  if (sr && sr.error && liveTk && /bilhete|ticket/i.test(String(sr.error))) {
+                    forgeLogAdd(`Expedição (${rec.mapName}): bilhete inválido (${liveTk.id}), reenviando sem bilhete.`);
+                    liveTk = null;
+                    sr = await sendCmd({ type: 'expSend', mapId: rec.mapId, focus: rec.focus, hours: rec.hours, heroUids: uids });
+                  }
                   if (sr && sr.error) {
                     logBits.push(`${L('Envio falhou', 'Dispatch failed')} (${rec.mapName}): ${gameMsg(sr.error)}`);
                     continue;
@@ -17226,6 +17979,51 @@
             });
           }
         } catch (e) { blocked.push(`Incursão: ${e && e.message || e}`); }
+      }
+      // Priority #4: Profundezas (always pushes maximum floors, pauses at ceiling & auto-resumes on upgrade)
+      if (doDepths && modeReady('profundezas')) {
+        if (o.force) resetDepthsPushStall();
+        const stall = o.force ? { stalled: false } : isDepthsPushStalled(sv);
+        if (stall.stalled) {
+          blocked.push(`Profundezas: ${L(`teto no andar ${stall.floor} (aguardando upgrade do time ou nova temporada)`, `ceiling at floor ${stall.floor} (waiting for team upgrade or new season)`)}`);
+        } else if (DUNGEON_RUN_LOCK || (sv && sv.dungeon) || fightOn()) {
+          blocked.push(`Profundezas: ${L('run ativa em andamento / lock anti-reentrância', 'active run in progress / anti-reentrancy lock')}`);
+        } else {
+          try {
+            const dp = await buildDungeonPlanByGoal(sv, 'profundezas', 'auto');
+            if (!dp.safe) {
+              blocked.push(`Profundezas: ${dp.wipeWarning || dp.summary}`);
+            } else {
+              actions.push({
+                mode: 'profundezas',
+                category: 'dungeon_profundezas',
+                categoryLabel: L('Profundezas', 'Depths'),
+                title: L('Profundezas (push máximo)', 'Depths (max push)'),
+                details: [
+                  dp.summary,
+                  L('Sempre tenta subir o máximo de andares possível; pausa ao atingir teto e retoma ao upar o time.', 'Always pushes maximum floors; pauses at ceiling and resumes on team upgrade.'),
+                ],
+                cost: L('0 entradas (livre)', '0 entries (free)'),
+                gainTxt: dp.summary,
+                effPct: 100,
+                execute: async () => {
+                  if (DUNGEON_RUN_LOCK || (liveSave() && liveSave().dungeon) || fightOn()) {
+                    return `${L('Profundezas adiada', 'Depths deferred')}: ${L('há outra masmorra em execução', 'another dungeon run is active')}`;
+                  }
+                  DUNGEON_RUN_LOCK = true;
+                  try {
+                    const parts = [];
+                    await runDepths(dp.raw, parts, setStatus);
+                    DUNGEONS_STATE.runsDone.profundezas = (DUNGEONS_STATE.runsDone.profundezas || 0) + 1;
+                    return `${L('Profundezas', 'Depths')} (runs: ${DUNGEONS_STATE.runsDone.profundezas}): ${parts.join(' · ') || 'OK'}`;
+                  } finally {
+                    DUNGEON_RUN_LOCK = false;
+                  }
+                },
+              });
+            }
+          } catch (e) { blocked.push(`Profundezas: ${e && e.message || e}`); }
+        }
       }
 
       if (o.fromAutoTick && !actions.length) {
@@ -17462,9 +18260,7 @@
       const winShare = (pv && Number.isFinite(pv.winShare)) ? pv.winShare : (successChancePct / 100);
       const estXp = base.xp ? Math.round(base.xp * winShare * mulVal) : Math.round(minLv * hours * 1200 * winShare);
       const estGold = base.gold ? Math.round(base.gold * winShare * mulVal) : Math.round(minLv * hours * 450 * winShare);
-      const idx = Math.max(0, Math.round((mapLv - 3) / 5));
-      const reg = Math.max(1, Math.min(4, Math.floor(idx / 5) + 1));
-      const tk = tickets.filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] || null;
+      const tk = pickValidExpeditionTicket(sv, { mapId, mapLv, focus, hours, heroUids: uids });
       const tkPct = tk && typeof TICKET_PCT === 'object' ? (TICKET_PCT[tk.rarity] || 0) : 0;
       const rewardScore = (focus === 'xp' ? estXp * team.length : focus === 'gold' ? estGold : mapLv * 1000) * (successChancePct / 100);
       const expectedReward = focus === 'xp'
@@ -17655,17 +18451,32 @@
       cost: rec.ticket ? `ticket +${rec.ticket.pct}%` : L('0 ouro (usa Roster)', '0 gold (uses Roster)'),
       gainTxt: `${rec.successChancePct}% · ${rec.expectedReward}`,
       execute: async () => {
-        const r = await sendCmd({
+        const curSv = liveSave() || sv;
+        let liveTk = rec.ticket
+          ? pickValidExpeditionTicket(curSv, { mapId: rec.mapId, mapLv: rec.mapLevel, focus: rec.focus, hours: rec.hours, heroUids: uids })
+          : null;
+        let r = await sendCmd({
           type: 'expSend',
           mapId: rec.mapId,
           focus: rec.focus,
           hours: rec.hours,
           heroUids: uids,
-          ...(rec.ticket ? { ticket: rec.ticket.id } : {}),
+          ...(liveTk ? { ticket: liveTk.id } : {}),
         });
+        if (r && r.error && liveTk && /bilhete|ticket/i.test(String(r.error))) {
+          forgeLogAdd(`Expedição (${rec.mapName}): bilhete inválido (${liveTk.id}), reenviando sem bilhete.`);
+          liveTk = null;
+          r = await sendCmd({
+            type: 'expSend',
+            mapId: rec.mapId,
+            focus: rec.focus,
+            hours: rec.hours,
+            heroUids: uids,
+          });
+        }
         if (r && r.error) throw new Error(gameMsg(r.error));
         EXP_SIM = null;
-        return `${L('Expedição enviada', 'Expedition dispatched')}: ${rec.team.map((h) => h.name).join(', ')} → ${rec.mapName} (${rec.focusLabel} · ${rec.hours}h · ${rec.successChancePct}%)`;
+        return `${L('Expedição enviada', 'Expedition dispatched')}: ${rec.team.map((h) => h.name).join(', ')} → ${rec.mapName} (${rec.focusLabel} · ${rec.hours}h · ${rec.successChancePct}%${liveTk ? ` · ticket +${TICKET_PCT[liveTk.rarity] || 0}%` : ''})`;
       },
     });
     setStatus(L(`Expedição para ${rec.mapName} enviada para a Fila de Aprovação.`, `Expedition to ${rec.mapName} queued for approval.`));
@@ -17902,12 +18713,13 @@
       eqStars = Number(eq.stars || 0);
       eqScore = +quickItemPower(eq).toFixed(1);
     }
-    // Check set bonus completion & key unique unlock (e.g. u_transbordar on support/healer)
+    // Check set bonus completion & key unique unlock (e.g. u_transbordar on support/healer; subclass Unique counts in set)
     let closesSetBonus = false, unlocksKeyUnique = false, keyUniqueName = '';
     if (heroObj && heroObj.equipment && def) {
-      if (def.setId) {
-        const otherSetPieces = Object.entries(heroObj.equipment).filter(([sl, it]) => sl !== slotId && it && B[it.defId] && B[it.defId].setId === def.setId).length;
-        const eqSameSetBetter = eq && B[eq.defId] && B[eq.defId].setId === def.setId && (eqTier >= newTier && eqRar >= craftRarity);
+      const craftSetId = effectiveSetId(def);
+      if (craftSetId) {
+        const otherSetPieces = Object.entries(heroObj.equipment).filter(([sl, it]) => sl !== slotId && it && B[it.defId] && effectiveSetId(B[it.defId]) === craftSetId).length;
+        const eqSameSetBetter = eq && B[eq.defId] && effectiveSetId(B[eq.defId]) === craftSetId && (eqTier >= newTier && eqRar >= craftRarity);
         if (otherSetPieces >= 1 && !eqSameSetBetter) closesSetBonus = true;
       }
       const heroFx = new Set(Object.values(heroObj.equipment).filter(Boolean).flatMap((it) => (it.effects || []).map((e) => String(e.id || ''))));
@@ -19843,7 +20655,7 @@
     }
   }, 2500);
 
-  window.__sfoDebug = { VERSION, getUsageStats, exportUsageJson, clearUsageStats, getTelemetryEndpoint, setTelemetryEndpoint, getTelemetryConsent: getTelemetryConsentState, setTelemetryConsent, flushTelemetryNow, TELEMETRY_KNOWN_FEATURES, getFarmPetFocus, setFarmPetFocus, refineProtectionMinLevel: () => loadRefineProtectionConfig().refineProtectionMinLevel, refineProtectionBlockedCount: () => REFINE_PROT_BLOCKED_COUNT, refineProtectionLastBlocked: () => REFINE_PROT_LAST_BLOCKED.slice(), loadRefineProtectionConfig, saveRefineProtectionConfig, evaluateRefineProtection, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, inspectCombatPetRanking, inspectGuildVeinState, classifyComparisonDelta, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, loadDepthsPushState, resetDepthsPushStall, isDepthsPushStalled, finalizeAutoDepthsIfEnded, isBtnDockedTop, setBtnDockedTop, getExpeditionMapRegion, pickValidExpeditionTicket, getUsageStats, exportUsageJson, clearUsageStats, getTelemetryEndpoint, setTelemetryEndpoint, getTelemetryConsent: getTelemetryConsentState, setTelemetryConsent, flushTelemetryNow, TELEMETRY_KNOWN_FEATURES, getFarmPetFocus, setFarmPetFocus, refineProtectionMinLevel: () => loadRefineProtectionConfig().refineProtectionMinLevel, refineProtectionBlockedCount: () => REFINE_PROT_BLOCKED_COUNT, refineProtectionLastBlocked: () => REFINE_PROT_LAST_BLOCKED.slice(), loadRefineProtectionConfig, saveRefineProtectionConfig, evaluateRefineProtection, getCollectableExpeditions, buildAllDungeonsPlan, DUNGEON_RUN_LOCK: () => DUNGEON_RUN_LOCK, getPetStatsSafe, computePartyBonusCaps, evaluatePetLoadoutForMode, inspectCombatPetRanking, inspectGuildVeinState, classifyComparisonDelta, queueModePetSwaps, evaluateDepthsWallBreaker, queueDepthsWallReforge, LIVE_SIM_STATE, DEPTHS_WALL_STATE: () => DEPTHS_WALL_STATE, runLiveModeSimulation, getReforgePriority, setReforgePriority, reforgeTeamScore, detectHeroReforgeCaps, evaluateReforgeAffixSaturation, getReforgeCapsDebug, reforgeCapsLast: () => LAST_REFORGE_CAP_REPORT, formatAffixList, loadDungeonsConfig, saveDungeonsConfig, loadRaidFallbackState, saveRaidFallbackState, recordIncursionOutcome, resetRaidFallback, RAID_MAX_CONSECUTIVE_LOSSES, resolveBestRaidElement, resolveHighestRaidDiff, getHeroLevel, getExpeditionMinLevel, buildBlacksmithPlanFull, buildBlacksmithQueueEntry, formatTransferDetail, buildIncursionSimulation, runSelectedDungeonsCycle, DUNGEONS_STATE, maxRefineForItem, withMaxRefineItem, withMaxRefineSave, getBagOccupancy, buildAutoSellBagFullPlan, checkAutoSellBagFull, triggerAutoSellCheck, AUTO_SELL_STATE, detectSchemaDrift, buildDriftDiagnosticJson, copyDriftDiagnostic, getDriftLog, clearDriftLog, BALANCE_CONFIG, getClassCap, effectiveStatCap, effectiveSetId, computeHeroWastedStatPenalty, heroDpsEfficiency, dpsCombinedScore, formatDpsDelta, isLegacyAuto, isFuseBondRuneOnlyLegendaryPlus, isAutoEquipOnPartySwap, planBestFreeEquipmentForParty, loadCleanPolicy, saveCleanPolicy, recommendCleanMode, buildTeamRecommendations, buildSkillRecommendations, buildHeroImprovements, analyzeTeamLive, wbBossInfo, applyPartyAtomic, planImproveTeam, evaluateActiveTrioCandidates, formatImproveTrioStatus, classifyPreviewGroup, getHomeImproveMode, setHomeImproveMode, captureTeamSnapshot, formatSwapGainHistory, evalEquippedTeamScore, MAX_TECHNIQUE_RANK, getMaxTechniqueRank, evaluateArmorRecommendations, inspectRosterHeroReadiness, buildExpeditionSimulation, buildLocalRosterSnapshot, buildCrossAccountMatches, canHeroEquipCrossItem, simulateCrossAccountUpgrade, reconstructCrossAccountHeroes, isItemFreeForCrossSwap, isCrossAllowUpgraded, collectBusyItemUids, checkMapMaterialsSelfTest, getLang, setLang, buildMarketShoppingList, buildDungeonPlanByGoal, buildBlacksmithPlan, buildNimaFerraoPlan, resolveItemLabel, resolveMaterialLabel, formatForgeSwapDetail, formatForgeActDetail, evaluateCraftItem, formatNimaFerraoCard, buildFusionSimulations, formatFusionCard, queueFusionCandidate, queueNimaFerraoCandidate, evaluateAscensionChoices, formatAscensionChoiceCard, queueAscensionChoice, isVoteOrExternalUrl, openExternalUrl, collectAccountFormations, isAscensionMarketItem, traitPick: (uid) => traitPick(uid), traitState: () => ({ sim: TL_SIM, res: TL_RES, top: (() => { const r = traitLabRows(); return r ? r.rows.slice(0, 6).map((x) => [traitName(x.t), +(x.g * 100).toFixed(1), x.full, +(x.p * 100).toFixed(1)]) : null; })() }), advTrace: () => ADV_TRACE || lsGet('sfo.advTrace', null), pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
